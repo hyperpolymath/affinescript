@@ -4,8 +4,8 @@
 // Freshness stamp — a real main-ancestor commit (survives squash-merge); advance
 // it (and --reseal) in any change that touches a soundness path. See "Keeping
 // this honest" and tools/check-soundness-ledger.sh (property 4).
-:ground-truth-sha: 70379fe
-:ground-truth-date: 2026-11-19
+:ground-truth-sha: ee211d3
+:ground-truth-date: 2026-11-30
 :stamp-verified-by: tools/check-soundness-ledger.sh
 :toc: macro
 :toclevels: 2
@@ -238,6 +238,15 @@ this reason until impl methods get distinct names.
 | `loud-fail`
 | `test_801_impl_methods_refused` (the AOT smoke pins `traits.affine`'s refusal
 in `expected_refusals`).
+
+| #826
+| A block's `let` bindings end with the block in the type checker, as they
+already did in the resolver. `let x = "s"; if c { let x = 1; } x + 1` used
+to type-check as an `Int` and return the string `"s1"` at run time; it is now
+a type error, and an outer binding's type is back after any block.
+| `fixed`
+| `test/test_block_scope.ml` (if, bare and while blocks; the converse; a
+builtin shadowed in a block; the inner binding in scope).
 |===
 
 == Still open — read before claiming "sound"
