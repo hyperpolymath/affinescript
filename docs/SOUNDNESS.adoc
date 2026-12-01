@@ -4,8 +4,8 @@
 // Freshness stamp — a real main-ancestor commit (survives squash-merge); advance
 // it (and --reseal) in any change that touches a soundness path. See "Keeping
 // this honest" and tools/check-soundness-ledger.sh (property 4).
-:ground-truth-sha: 70379fe
-:ground-truth-date: 2026-11-19
+:ground-truth-sha: ee211d3
+:ground-truth-date: 2026-12-01
 :stamp-verified-by: tools/check-soundness-ledger.sh
 :toc: macro
 :toclevels: 2
