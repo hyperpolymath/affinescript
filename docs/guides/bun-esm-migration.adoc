@@ -45,6 +45,16 @@ not silently turn into an optimistic JavaScript call. Other `extern fn` names
 retain the existing direct-ESM contract and lower to same-named host symbols;
 that facility is required for explicit webview bridges such as Gossamer.
 
+File and argument access for command-line tools is part of the same namespace:
+`bun_read_text_file`, `bun_write_text_file`, `bun_try_write_text_file`,
+`bun_path_exists` and `bun_args`. Reads and `bun_write_text_file` throw on a
+host error (fail loudly); `bun_try_write_text_file` returns `Bool` and
+`bun_path_exists` is total. `bun_run_capture` returns
+`{ status, stdout, stderr }` and never throws: a non-zero exit is returned in
+`status`, and a spawn failure (including an invalid argument such as an empty
+command, which Bun would otherwise throw for) is reported as status 1 with the
+host message in `stderr`.
+
 == Runtime-neutral core and compatibility
 
 `lib/codegen_deno.ml` currently owns the mature direct-ESM lowering machinery,
