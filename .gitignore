@@ -106,6 +106,7 @@ bisect*.coverage
 # Issue #734: generated native Bun-ESM acceptance outputs.
 /tests/codegen-bun/*.bun.js
 /tests/codegen-bun/backend-conflict.json
+/tests/codegen-bun/deno-removed.json
 # Local-only build workaround (see file header); never committed.
 /dune-workspace
 packages/affinescript-cli/deno.lock
