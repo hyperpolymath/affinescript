@@ -254,12 +254,18 @@ let rec expr_start_span (e : expr) : Span.t option =
 (** The error for calling [callee] whose type [ty] is not a function:
     [StatementContinued] when the callee is a statement `if`/`match`
     continued by `(` (#644), else [NotAFunction]; located when the
-    callee's start is known. *)
+    callee's start is known.
+
+    The evidence for "a statement was continued" is the callee's type: a
+    statement `if`/`match` has the value Unit. A value-position
+    `(if c { 1 } else { 2 })(3)` calls an Int and keeps [NotAFunction],
+    so it is not told to add a `;` it does not need. *)
 let not_a_function_error (callee : expr) (ty : ty) : type_error =
   let rec strip = function ExprSpan (e, _) -> strip e | e -> e in
+  let is_unit = (match ty with TCon "Unit" -> true | TTuple [] -> true | _ -> false) in
   let err = match strip callee with
-    | ExprIf _ -> StatementContinued { kind = "if"; ty }
-    | ExprMatch _ -> StatementContinued { kind = "match"; ty }
+    | ExprIf _ when is_unit -> StatementContinued { kind = "if"; ty }
+    | ExprMatch _ when is_unit -> StatementContinued { kind = "match"; ty }
     | _ -> NotAFunction ty
   in
   match expr_start_span callee with

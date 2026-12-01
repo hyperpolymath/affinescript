@@ -64,6 +64,18 @@ let continued_match_is_named_and_located () =
   | Typecheck.Located (Typecheck.StatementContinued { kind = "match"; _ }, _) -> ()
   | _ -> Alcotest.failf "expected StatementContinued match, got %s" (Typecheck.format_type_error e)
 
+(* A value-position `if` that is not Unit was not a continued statement:
+   plain E0104, located, with no `;` advice (CodeRabbit review on #862). *)
+let value_position_if_keeps_not_a_function () =
+  let e = expect_error
+      "pub fn f(c: Bool) -> Int {\n\
+      \  let y = (if c { 1 } else { 2 })(3);\n\
+      \  y\n\
+       }\n" in
+  match e with
+  | Typecheck.Located (Typecheck.NotAFunction _, _) -> ()
+  | _ -> Alcotest.failf "expected located NotAFunction, got %s" (Typecheck.format_type_error e)
+
 let the_documented_remedy_typechecks () =
   match typecheck
           "pub fn f(t: Int) -> (Int, Int) {\n\
@@ -106,6 +118,7 @@ let tests = [
   Alcotest.test_case "continued if: named and located" `Quick continued_if_is_named_and_located;
   Alcotest.test_case "continued match: named and located" `Quick continued_match_is_named_and_located;
   Alcotest.test_case "the ; remedy type-checks" `Quick the_documented_remedy_typechecks;
+  Alcotest.test_case "value-position if keeps NotAFunction" `Quick value_position_if_keeps_not_a_function;
   Alcotest.test_case "plain call on a non-function is located" `Quick plain_bad_call_is_located;
   Alcotest.test_case "text and JSON carry the location" `Quick text_and_json_carry_the_location;
   Alcotest.test_case "char_to_string : Char -> String" `Quick char_to_string_types;
