@@ -4,7 +4,7 @@
 :toc: macro
 :icons: font
 
-This audit follows the #830 fix. The Unicode thread (#829) found several ways
+This audit follows the #830 fix. Findings 5 and 6 were added after the #829 thread reported them. The Unicode thread (#829) found several ways
 the backends disagree. The owner asked whether any of the others needs the
 same at-source treatment as the wasm heap/literal overlap.
 
@@ -59,6 +59,16 @@ plausible-wrong result.
 | Loud divergence (the reference interpreter)
 | No
 | #833
+
+| A user fn named like a wasm-intercepted intrinsic is silently replaced
+| *Soundness hole*: silent wrong value
+| No
+| #836 (pinned `open (tracked)` in this PR)
+
+| An intrinsic used as a value (e.g. `len`) emits a bare name on Bun-ESM
+| Loud divergence, at the wrong phase
+| No
+| #837
 |===
 
 == 1. Core-wasm heap overlaps string literals (#830)
@@ -197,6 +207,55 @@ corpus. It catches the class, not just these instances.
 Outside the box::
 Move the CLI's interpreter role onto `solo_cesk`. That would also unblock
 #623.
+
+== 5. Wasm replaces a user function named like an intrinsic (#836)
+
+Reported by the #829 thread after the first version of this audit, and
+reproduced independently.
+
+Evidence::
+On `main`, `fn string_sub(s: String, a: Int, b: Int) -> Int { 7 }` called from
+`main` prints `7` on the interpreter and on Bun-ESM, but `1024` on core wasm
+(`1040` with #830). That number is the heap address of the intrinsic's
+substring. `wasm-tools print` shows the user's function compiled as func 1,
+which `main` never calls. Cause: `gen_expr` in `lib/codegen.ml` intercepts 20
+names by spelling (`ExprVar id when id.name = "…"`) before checking whether
+the name resolves to a user declaration.
+
+Classification::
+*Soundness hole*: a silent wrong value on a supported path. This PR pins it
+in `docs/SOUNDNESS.adoc` as `open (tracked)` with an xfail pin,
+`test_wasm_intrinsic_shadow_xfail`. With the `string_sub` intercept removed,
+the pin flips to XPASS, which confirms it detects the hole. It is not fixed
+here: some arms deliberately intercept stdlib `extern fn`s, so each of the 20
+arms needs auditing.
+
+Recommended fix (*most elegant and correct*)::
+Tag builtin calls at resolution and match on the tag in codegen, so a user
+declaration always shadows the builtin.
+
+Most dependable::
+Add a per-arm `not (is_user_defined …)` guard, with one run test per name.
+
+Stop-gap::
+Refuse a user top-level declaration that reuses an intercepted name on wasm.
+
+== 6. Intrinsics used as values on Bun-ESM (#837)
+
+Evidence::
+`apply(len, "abc")` prints `3` on the interpreter. On Bun-ESM it fails with
+`ReferenceError: len is not defined` at run time. Core wasm refuses it at
+compile time (`UnboundVariable "len"`).
+
+Classification::
+Loud divergence, at the wrong phase. This is the same class as #832.
+
+Recommended fix (*most elegant and correct*)::
+Eta-expand an intrinsic in value position in a shared pre-codegen pass, so
+it becomes first-class on every backend.
+
+Most dependable::
+Refuse it at codegen on Bun-ESM, as wasm already does.
 
 == Reaching beyond this repo
 
