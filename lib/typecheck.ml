@@ -1594,7 +1594,27 @@ and block_always_diverges (blk : block) : bool =
     | _ -> false
     end
 
+(* A block is a scope: the names its `let`s bind end with it. Without the
+   restore, a block-local `let x = 1` replaced the type of an outer `x` for
+   the rest of the function, so `let x = "s"; if c { let x = 1; } x + 1` was
+   accepted as an [Int] and returned "s1" at run time. *)
 and synth_block (ctx : context) (blk : block) : ty result =
+  let names =
+    List.sort_uniq compare
+      (List.concat_map (function
+         | StmtLet { sl_pat; _ } -> pattern_binders sl_pat
+         | _ -> []) blk.blk_stmts)
+  in
+  let saved = List.map (fun n -> (n, Hashtbl.find_opt ctx.name_types n)) names in
+  let restore () =
+    List.iter (fun (n, sc) ->
+      match sc with
+      | Some sc -> Hashtbl.replace ctx.name_types n sc
+      | None -> Hashtbl.remove ctx.name_types n) saved
+  in
+  Fun.protect ~finally:restore (fun () -> synth_block_body ctx blk)
+
+and synth_block_body (ctx : context) (blk : block) : ty result =
   (* Type-check each statement for side effects *)
   let* () = List.fold_left (fun acc stmt ->
     let* () = acc in
