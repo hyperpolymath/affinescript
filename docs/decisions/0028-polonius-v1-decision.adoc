@@ -247,6 +247,18 @@ Effort figures are estimates, not measurements. "Closes" refers to the 15 progra
 | Days to a week
 | None by itself; it is a validation instrument
 | None
+
+| G
+| Echo fibres as the *specification* of borrow soundness, with occupancy grades for liveness (a hypothesis put by the owner; assessed in <<opt-g>>)
+| A specification, not a checker: an Agda statement plus a model, weeks
+| None by itself; it states what "closed" means for all five classes
+| None
+
+| H
+| Quantity checking only: retire `lib/borrow.ml` and let QTT carry moves and parameter-mode borrows (a hypothesis put by the owner; assessed in <<opt-h>>)
+| Not estimable before the grade design exists; builds on E
+| All 15 if references are second-class and two new grades exist; measured today it either closes none or rejects almost everything
+| Depends on the grades
 |===
 
 === 4.1 Option A — finish ADR-022 before v1
@@ -320,19 +332,111 @@ Cost:: It removes a headline feature from v1, and the Rust-to-AffineScript migra
 
 Not a v1 option on its own. It answers the oracle problem of <<status>>: export `Borrow_extract` facts, solve them in Soufflé or Z3's fixedpoint engine, and compare with `Solve.solve`. That checks the solver. It does not check the extractor, which is where the missing constraints are.
 
-=== 4.8 Ratings
+[#opt-g]
+=== 4.8 Option G — echo fibres as the soundness specification, occupancy for liveness (hypothesis)
+
+Put by the owner as a hypothesis to verify or refute, not to adopt. Sources read: `hyperpolymath/echo-types` at `140002f` (`proofs/agda/Echo.agda`, `EchoLinear.agda`, README, `docs/retractions.adoc`), `hyperpolymath/occupancy-types` at `41f7905` (`src/occ/*.idr`, README, `ULTRAPLAN.md`), link:0023-finality-types.adoc[ADR-023], and the echo-types and occupancy-types rows of `docs/COMPLETION-PLAN.adoc`. No Agda was written or run for this record; a separate experiment is planned.
+
+==== The provenance half
+
+`Echo f y = Σ x. f x ≡ y` is the preimage fibre of `f` over `y`. Read `f` as "the loan a reference value was derived from" and `y` as the value held by `r` at a point. The candidate statement is then:
+
+____
+For every reference `r` and program point `P`, every loan in the provenance fibre of `r` at `P` is in the set the checker tracks for `r` at `P`.
+____
+
+Assessment:
+
+* *It unifies the five classes.* Each of the 15 programs is a counterexample to this one statement. In classes A, C and D the checker drops a "came from" edge when a reference is copied into an aggregate, captured, or returned inside one. In class E it drops the edge through `*r`. In class B it keeps one branch's edge where the fibre over the join is the union. So G answers "what is the lexical checker getting wrong" with one sentence, which the five-class list does not.
+* *It is the standard lemma, in a fixed vocabulary.* Origin-based accounts of borrow checking prove that origins over-approximate what a reference may point to. The fibre statement is that lemma. echo-types' own README says the construction is "the standard preimage fiber, not a new construction". So G supplies a precise statement and an Agda home under the estate's canonical flags. It does not supply proof leverage beyond Σ-types.
+* *The hard part is unchanged.* To state the fibre one needs a dynamic semantics for AffineScript references in which a reference value carries its loan, and a model of what the checker tracks. Neither exists. That is the same work P-3 already needs.
+* *As a checker it rejects nothing.* G closes none of the 15.
+
+==== The liveness half
+
+Polonius computes which loans are live at a point. The proposal is that this factors as provenance times liveness, with occupancy grades for the second factor.
+
+* *The caveat raised with the proposal holds.* `Occ` in occupancy-types indexes an action by `pre`, `post` and `peak`, three natural numbers, and peaks compose by `max`. That counts how much is live. Polonius needs which loans are live.
+* *What survives.* The verdict needs less than the full set. An access is an error when some live loan of a conflicting kind covers the place. A count per place and kind decides that. So a per-place occupancy vector could carry the verdict, while provenance says which loans die when a reference dies. That is a family of grades indexed by place, not one grade, and whether it stays within occupancy-types' rule that grades are static is untested.
+* *What does not transfer.* occupancy-types rejects use-after-free and double-free through Idris multiplicities, not through its occupancy indices; its own fixture comment says the indices "would accept this shape". AffineScript already has that mechanism in `lib/quantity.ml`. `Peek` there consumes its handle, so occupancy-types has no non-consuming read either. Its leak rejection is linear, which conflicts with AffineScript's affine-first identity (ADR-023).
+
+==== Limits that must travel with this option
+
+* echo-types' `LEcho`, `weaken` and `no-section-weaken` are proved only for `collapse : Bool → ⊤`. Generalising them is an open item in `docs/COMPLETION-PLAN.adoc`.
+* echo-types' README states that its results "do not establish runtime linearity", and that Echo "is not a resource instance". It keeps a retraction log; `EchoLinear.agda` opens with a retraction notice for earlier "graded comonad" and "universal property" wording.
+* occupancy-types' plan of record lists as permanent non-goals: "Not a surface language before a certificate checker has a user. Not dependent on K-CUT, Echo, epistemic, or secret types. No cross-kernel imports." So an echo-times-occupancy construction cannot live in occupancy-types, and AffineScript cannot be its surface language yet. The owner's relay reports that the certificate checker is currently broken; this repo's completion plan lists it as not building under its Lean pin. That last point was not re-verified here.
+* Cross-repository type connections belong in `hyperpolymath/nextgen-typing` `docs/TYPE-CONNECTIONS.adoc`, not in this ADR.
+* echo-types' `EchoEphapaxBridge` is Ephapax-only. Per the disambiguation rule, nothing from Ephapax is imported.
+
+==== Does G serve the recommended cut?
+
+Yes, as its specification, and that is where it is most useful.
+
+* Under option D a reference lives only in the binder it was created in, or in a direct copy. The provenance of a binder is then a finite set read off the program text, so the fibre is finite and membership is decidable. The "15 of 15 rejected" experiment is an approximation of the fibre statement on 15 points; the statement is what a proof would establish for all programs in the fragment.
+* Under option E there are no reference values, so the fibre is empty and the statement is vacuous. What remains is use-after-move, which is option H's ground.
+* For option A it would replace "agrees with the lexical checker" as the meaning of correct, which <<status>> shows is needed.
+
+What changes for users:: Nothing.
+Soundness exposure:: Unchanged until a checker is proved against it.
+Proof obligations:: It is a candidate statement for P-3, replacing the present Coq theorem that holds by definition. New obligation: an Agda module, under `--safe --without-K --cubical-compatible`, defining the provenance map for a small reference calculus and proving the tracked set contains the fibre.
+What the planned Agda experiment could change:: If the statement is provable for the second-class fragment, option D gains a real proof target and its dependability rank improves. If the experiment finds a program inside that fragment whose fibre escapes the tracked set, D fails and the recommendation moves to E. If aggregates turn out to be cheap to handle as a map over fibres, the constraint-design gap in option A narrows.
+
+[#opt-h]
+=== 4.9 Option H — quantity checking only (hypothesis)
+
+Put by the owner: if resources are tracked by QTT or affine types and used up, nothing needs to be reclaimed, so a borrow checker may be unnecessary.
+
+Measured, by running `Quantity.check_program_quantities` alone over the kit (<<repro>>, A.9):
+
+[cols="3,1,1,1",options="header"]
+|===
+| Kit | 15 unsound | 8 controls | 24 sound
+| As written (bindings default to ω) | accepts 15 | accepts 8 | accepts 24
+| Owners marked `@linear` (crude textual rewrite) | rejects 15 | rejects 7, accepts `K-5` | rejects 23
+|===
+
+Reading:
+
+* *The premise holds for consumption.* A value moved at quantity 1 is gone and needs no later check. QTT can carry the move-tracking that `lib/borrow.ml` does today.
+* *It fails for reads.* `{0, 1, ω}` cannot say "used, and still there". Every `&a` counts as a use, which is why 23 of 24 sound programs are rejected. A borrow is a use with no net change, and the semiring has no such grade.
+* *It cannot see lifetimes.* `K-5`, a reference to a dead local, uses the local once and passes.
+* *Unannotated code is unprotected.* Bindings default to ω, so today's use-after-move protection comes entirely from the borrow checker.
+
+When it becomes workable. Under option E the borrow checker's remaining job is moves, call-site exclusivity and nothing else. QTT could absorb that given:
+
+. a grade for "read without consuming" on `ref` and `mut` parameters;
+. an affine grade: the semiring has exactly-once and unrestricted, and no at-most-once;
+. the two open `lib/quantity.ml` holes fixed (a linear value consumed once per loop iteration; one dropped on one branch), since quantity checking would be the only guard;
+. a decision on the default: moving an unannotated value twice is an error today and would become a legal copy.
+
+Pointers from `hyperpolymath/mathesis` at `0ed22ce`, read as an index only (the home repositories were not opened except occupancy-types):
+
+* `resource-algebra` proves `MaxPlus` and `MinMax` instances in which alternatives combine by max or min and sequencing by plus. The two quantity holes read directly onto that distinction: the loop hole joins where it should sequence, and the branch hole tracks only an upper bound. An interval grade `[min, max]` would express linear as `[1,1]`, affine as `[0,1]` and unrestricted as `[0,∞]`.
+* mathesis records an owner ruling that AffineScript's `{0,1,ω}` laws go into `resource-algebra` "as a non-idempotent tier". A richer grade should be designed there.
+* `resource-algebra`'s `HWM` instance (peak, drift) looked like a candidate for the non-consuming grade: a borrow as peak 1, drift 0. occupancy-types, which uses that reading, has no non-consuming read (see 4.8), so this is weaker than it first appears and remains a guess.
+* A mathesis proposal lists AffineScript's `borrow_soundness` among theorems that pass a non-vacuity check only "as worded", and names a positive specification test pattern. That agrees with <<repro>> A.8.
+
+What changes for users:: Under E plus H, one checker and one set of error messages. Moves of unannotated values may become copies.
+Soundness exposure:: Rests on `lib/quantity.ml`, which has two known holes today.
+Proof obligations:: P-4 becomes the load-bearing obligation and P-3 falls away for second-class references. `formal/Qtt*.v` is a better starting point than the P-3 models.
+Safe if:: the four conditions above are met, then the kit and the corpus pass with the borrow checker switched off: 15 of 15 unsound rejected, 8 of 8 controls rejected, no corpus file outside the test directories changes verdict.
+Limit:: It does not reach first-class references. A reference that outlives its call needs lifetimes or a permission grading that nobody has designed here.
+
+=== 4.10 Ratings
 
 1 is best. Elegance and correctness asks which design is right if it works. Dependability and security asks which is most likely to give a true "zero known soundness bugs" claim on the v1 date.
 
 [cols="3,1,1,4",options="header"]
 |===
 | Option | Elegance / correctness | Dependability / security | Note
-| A — full ADR-022 | 1 | 4 | The right end state. Longest exposure, unproven solver, unsound oracle.
-| D — second-class references | 2 | 2 | One principled rule covers three classes. Needs the experiment.
-| E — withdraw reference expressions | 3 | 1 | Smallest trusted surface, largest feature cost.
-| B′ — per-class fences | 4 | 3 | Works if every patch holds; history says they slip.
-| C — wire the extractor | 5 | 5 | Closes 3 of 15.
-| B — cut as worded | 6 | 6 | Fails the bar.
+| A — full ADR-022 | 1 | 5 | The right end state for first-class references. Longest exposure, unproven solver, unsound oracle.
+| H — quantity checking only | 2 | 4 | One mechanism and one proof target, if the grades exist. Measured today it does not work.
+| D — second-class references | 3 | 2 | One principled rule covers three classes. Needs the experiment.
+| G — echo fibre as specification | 4 | 6 | Rated as a specification: it unifies the five classes and gives P-3 a real statement. It rejects nothing and depends on open upstream items.
+| E — withdraw reference expressions | 5 | 1 | Smallest trusted surface, largest feature cost.
+| B′ — per-class fences | 6 | 3 | Works if every patch holds; history says they slip.
+| C — wire the extractor | 7 | 7 | Closes 3 of 15.
+| B — cut as worded | 8 | 8 | Fails the bar.
 |===
 
 [#recommendation]
@@ -354,6 +458,11 @@ What has to be true for this to be safe:
 * the capability matrix, README and ADR-022 state the v1 restriction, and #553 is re-scoped to "lift R1–R3".
 
 What this recommendation does not claim: that the lexical checker is sound on the second-class fragment. It claims no known counterexample after four rounds, and it proposes a proof target small enough to attempt.
+
+Options G and H do not change the recommendation. They change what follows it.
+
+* *G* is adopted as the candidate statement of what D must satisfy, pending the Agda experiment. It is not a route to v1 by itself.
+* *H* is where option E leads if it is taken: once references are parameter modes only, a single quantity checker is the natural end state. It is not ready, because the quantity checker has two open holes and lacks the grades it would need.
 
 [#regardless]
 == 6. Needed whichever option is chosen
@@ -639,6 +748,49 @@ cd formal && for f in Siblings_Stated P3_BorrowSound P3_BorrowGraph; do coqc -Q 
 ----
 
 These confirm the models check. As `docs/PROOF-NEEDS.adoc` already notes, `borrow_ok` in both files is defined as the negation of the dynamic oracle, so the theorems say nothing about `lib/borrow.ml`.
+
+=== A.9 Quantity checker alone (section 4.9)
+
+Same throwaway-directory method as A.5, with a different program. `probe_harness_tmp/dune` names `q` and needs only `affinescript`.
+
+[source,ocaml]
+----
+open Affinescript
+let () = for i = 1 to Array.length Sys.argv - 1 do
+  let f = Sys.argv.(i) in
+  let r = try (let p = Parse_driver.parse_file f in
+    match Quantity.check_program_quantities p with Ok () -> "accept" | Error _ -> "REJECT")
+    with _ -> "crash" in
+  Printf.printf "%s\t%s\n" (Filename.basename f) r done
+----
+
+[source,sh]
+----
+bash kit.sh kit-out > /dev/null
+Q=./_build/default/probe_harness_tmp/q.exe
+$Q kit-out/*.affine                       # every program: accept
+mkdir kit-lin && for f in kit-out/*.affine; do
+  sed -E 's/let (mut )?(a|b|x)(: Int)? = /@linear let \1\2\3 = /g' "$f" > kit-lin/$(basename "$f")
+done
+$Q kit-lin/*.affine                       # U: 15 REJECT; K: 7 REJECT, K-5 accept; S: 23 REJECT, S-17 accept
+----
+
+The rewrite marks only the bindings named `a`, `b` and `x`, so the second run is indicative, not exact.
+
+=== A.10 Sources for options G and H
+
+[source,sh]
+----
+for r in echo-types occupancy-types mathesis; do
+  GIT_LFS_SKIP_SMUDGE=1 git clone --depth 1 https://github.com/hyperpolymath/$r
+done
+# echo-types 140002f, occupancy-types 41f7905, mathesis 0ed22ce
+sed -n 1,50p echo-types/proofs/agda/EchoLinear.agda          # retraction notice; LEcho over collapse only
+grep -n "runtime linearity\|not a new construction\|not.* a resource instance" echo-types/README.adoc
+sed -n 1,12p occupancy-types/src/occ/RejectUseAfterFree.idr  # "The state indices would accept this shape"
+grep -n "LBind\|Peek :" occupancy-types/src/occ/Occ.idr       # peaks by max; Peek consumes its handle
+grep -n "Quantities" -A4 mathesis/docs/proposals/mathesis-research-programme.adoc
+----
 
 == References
 
