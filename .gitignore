@@ -21,6 +21,8 @@ target/
 *.install
 # Idris2 build artifacts (nested, e.g. under formal-verification dirs)
 **/solo-core/build/
+# Agda interface files (formal/agda)
+*.agdai
 
 # Dependencies
 /node_modules/
