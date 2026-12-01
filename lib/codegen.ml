@@ -40,6 +40,12 @@ type context = {
   (** Top-level functions, externs and effect operations declared to return
       Unit. A block whose tail is a call to one emits the same code as the
       statement form `f(..);` (#601); see [expr_is_unit]. *)
+  user_fns : string list;
+  (** #836: top-level names the program itself *defines*: a [TopFn] with a
+      body or a [TopConst], here or imported from another module. An
+      `extern fn` (a declaration without a body) is deliberately absent:
+      several intrinsic arms of [gen_expr] are the lowering of such a
+      declaration. See [user_binds]. *)
   loop_depth : int;                  (** current loop nesting depth *)
   func_indices : (string * int) list;
   (** Top-level name environment shared by functions and constants.
@@ -191,6 +197,7 @@ let create_context () : context = {
   local_types = [];
   fn_ret_types = [];
   unit_fns = [];
+  user_fns = [];
   loop_depth = 0;
   func_indices = [];
   lambda_funcs = [];
@@ -314,6 +321,36 @@ let unit_fn_names (prog : program) : string list =
             ed.ed_ops
       | _ -> [])
     prog.prog_decls
+
+(** #836: names this module defines with a body ([TopFn] other than
+    `extern fn`) or as a constant. Imported definitions are added by
+    [gen_imports]. *)
+let user_fn_names (prog : program) : string list =
+  List.filter_map
+    (function
+      | TopFn fd when fd.fd_body <> FnExtern -> Some fd.fd_name.name
+      | TopConst tc -> Some tc.tc_name.name
+      | _ -> None)
+    prog.prog_decls
+
+(** #836: does the program itself define [name] — as a function with a body
+    or a constant (here or imported), or as a local? The intrinsic arms of
+    [gen_expr]'s [ExprApp] dispatch match a callee by spelling; a callee for
+    which this holds is the program's own and takes the ordinary call
+    instead, as it does on the interpreter and Bun-ESM. A name that is only
+    *declared* (`extern fn`, an effect operation) is not user-bound, so the
+    WASI lowerings of the stdlib externs keep working. *)
+let user_binds (ctx : context) (name : string) : bool =
+  List.mem name ctx.user_fns || List.mem_assoc name ctx.locals
+
+(** #836: the callee of a call, if it may be lowered as a compiler
+    intrinsic: a bare name the program does not itself bind. Every
+    name-matched intrinsic arm dispatches on this, never on the raw callee,
+    so an arm added later cannot reintroduce the hijack. *)
+let intrinsic_callee (ctx : context) (func_expr : expr) : ident option =
+  match func_expr with
+  | ExprVar id when not (user_binds ctx id.name) -> Some id
+  | _ -> None
 
 (** Is [e] provably Unit-valued? Conservative: a [false] keeps the tail
     value as emitted. A call whose callee name is a local (a closure) is
@@ -452,7 +489,9 @@ let rec is_string_concat_operand (e : expr) : bool =
     (* String-returning builtins (Int/Char-returning ones are excluded). *)
     List.mem id.name
       [ "int_to_string"; "float_to_string"; "to_lowercase"; "to_uppercase";
-        "trim"; "string_sub"; "string_slice"; "string_from_char_code"; "show" ]
+        "trim"; "string_sub"; "string_slice"; "string_from_char_code"; "show";
+        (* #836: the names Typecheck.elab_poly_builtin gives `slice`/`show`. *)
+        "__builtin:string_slice"; "__builtin:int_to_string" ]
   | ExprBinary (a, OpConcat, b) ->
     is_string_concat_operand a || is_string_concat_operand b
   | _ -> false
@@ -1207,9 +1246,11 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
     Ok (ctx_final3, closure_code)
 
   | ExprApp (func_expr, args) ->
-    (* Check for built-in WASI functions first *)
-    begin match func_expr with
-      | ExprVar id when id.name = "print" && List.length args = 1 ->
+    (* Check for built-in WASI functions first. The intrinsic arms match on
+       [intrinsic_callee], which is [None] for a name the program defines
+       itself (#836). *)
+    begin match intrinsic_callee ctx func_expr, func_expr with
+      | Some id, _ when id.name = "print" && List.length args = 1 ->
         (* print(x) - print integer without newline *)
         let* (ctx_with_arg, arg_code) = gen_expr ctx (List.hd args) in
 
@@ -1228,7 +1269,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
 
         Ok (ctx_with_heap, print_code)
 
-      | ExprVar id when id.name = "println" && List.length args = 0 ->
+      | Some id, _ when id.name = "println" && List.length args = 0 ->
         (* println() - print newline *)
         let (ctx_with_temp, temp_local) = alloc_local ctx "__println_temp" in
         (* Ensure heap pointer is initialized *)
@@ -1237,7 +1278,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         let println_code = Wasi_runtime.gen_println heap_idx fd_write_idx temp_local in
         Ok (ctx_with_heap, println_code)
 
-      | ExprVar id when id.name = "println" && List.length args = 1 ->
+      | Some id, _ when id.name = "println" && List.length args = 1 ->
         (* println(s) - print string and newline *)
         let* (ctx_with_arg, arg_code) = gen_expr ctx (List.hd args) in
         let (ctx_with_ptr, str_ptr) = alloc_local ctx_with_arg "__println_str_ptr" in
@@ -1253,7 +1294,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (ctx_with_heap, print_code)
 
-      | ExprVar id when id.name = "clock_now_ms" && List.length args = 1 ->
+      | Some id, _ when id.name = "clock_now_ms" && List.length args = 1 ->
         (* ADR-015 S4a (#180): clock_now_ms(clock_id) -> Int ms. Lowers
            to a `wasi_snapshot_preview1.clock_time_get` call; the import
            is added on-demand at module assembly (S4b refactor), and the
@@ -1277,7 +1318,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (ctx_with_heap, code)
 
-      | ExprVar id when id.name = "net_shutdown" && List.length args = 2 ->
+      | Some id, _ when id.name = "net_shutdown" && List.length args = 2 ->
         (* ADR-015 S6b (#180): net_shutdown(fd, how) -> Int errno.
            Lowers to a `wasi_snapshot_preview1.sock_shutdown` import
            (on-demand, via the same Effect_sites pre-scan as the S4
@@ -1292,7 +1333,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         let code = fd_code @ how_code @ [Call sock_func_idx] in
         Ok (ctx_how, code)
 
-      | ExprVar id when id.name = "file_open" && List.length args = 2 ->
+      | Some id, _ when id.name = "file_open" && List.length args = 2 ->
         (* ADR-015 S5 (#485): file_open(path, oflags) -> Int fd.
            Lowers to wasi_snapshot_preview1.path_open against dirfd 3
            (first --dir preopen). Failure returns -errno. *)
@@ -1316,7 +1357,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (ctx_h, code)
 
-      | ExprVar id when id.name = "file_fd_write" && List.length args = 2 ->
+      | Some id, _ when id.name = "file_fd_write" && List.length args = 2 ->
         (* ADR-015 S5 (#485): file_fd_write(fd, data) -> Int errno.
            Reuses the always-present fd_write import with a caller fd. *)
         let* (ctx_fd, fd_code) = gen_expr ctx (List.nth args 0) in
@@ -1337,7 +1378,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (ctx_h, code)
 
-      | ExprVar id when id.name = "file_read" && List.length args = 2 ->
+      | Some id, _ when id.name = "file_read" && List.length args = 2 ->
         (* ADR-015 S5 (#485): file_read(fd, max_len) -> String. *)
         let* (ctx_fd, fd_code) = gen_expr ctx (List.nth args 0) in
         let* (ctx_n, n_code) = gen_expr ctx_fd (List.nth args 1) in
@@ -1363,7 +1404,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (ctx_h, code)
 
-      | ExprVar id when id.name = "file_close" && List.length args = 1 ->
+      | Some id, _ when id.name = "file_close" && List.length args = 1 ->
         (* ADR-015 S5 (#485): file_close(fd) -> Int errno. *)
         let* (ctx_fd, fd_code) = gen_expr ctx (List.hd args) in
         let fd_close_idx =
@@ -1373,7 +1414,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         let code = fd_code @ Wasi_runtime.gen_file_close fd_close_idx in
         Ok (ctx_fd, code)
 
-      | ExprVar id when id.name = "net_recv" && List.length args = 2 ->
+      | Some id, _ when id.name = "net_recv" && List.length args = 2 ->
         (* #487: net_recv(fd, max_len) -> String. *)
         let* (ctx_fd, fd_code) = gen_expr ctx (List.nth args 0) in
         let* (ctx_n, n_code) = gen_expr ctx_fd (List.nth args 1) in
@@ -1399,7 +1440,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (ctx_h, code)
 
-      | ExprVar id when id.name = "net_send" && List.length args = 2 ->
+      | Some id, _ when id.name = "net_send" && List.length args = 2 ->
         (* #487: net_send(fd, data) -> Int errno. *)
         let* (ctx_fd, fd_code) = gen_expr ctx (List.nth args 0) in
         let* (ctx_s, str_code) = gen_expr ctx_fd (List.nth args 1) in
@@ -1419,7 +1460,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (ctx_h, code)
 
-      | ExprVar id when id.name = "net_accept" && List.length args = 1 ->
+      | Some id, _ when id.name = "net_accept" && List.length args = 1 ->
         (* #487: net_accept(fd) -> Int new_fd (or -errno). *)
         let* (ctx_fd, fd_code) = gen_expr ctx (List.hd args) in
         let (ctx1, fd_local) = alloc_local ctx_fd "__net_accept_fd" in
@@ -1437,7 +1478,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (ctx_h, code)
 
-      | ExprVar id when (id.name = "env_count" || id.name = "arg_count")
+      | Some id, _ when (id.name = "env_count" || id.name = "arg_count")
                         && List.length args = 1 ->
         (* ADR-015 S4b (#180): env_count(u: Unit) / arg_count(u: Unit)
            — i32 count returns. Lower to the matching
@@ -1465,7 +1506,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (ctx_with_heap, code)
 
-      | ExprVar id when (id.name = "string_length" || id.name = "len")
+      | Some id, _ when (id.name = "string_length" || id.name = "len")
                         && List.length args = 1 ->
         (* STDLIB-04e (#332) wasm-backend lowering. AS string layout is
            `[len: i32][bytes...]` at the pointer the arg evaluates to —
@@ -1486,7 +1527,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         let* (ctx_with_arg, arg_code) = gen_expr ctx (List.hd args) in
         Ok (ctx_with_arg, arg_code @ [I32Load (2, 0)])
 
-      | ExprVar id when id.name = "string_char_code_at"
+      | Some id, _ when id.name = "string_char_code_at"
                         && List.length args = 2 ->
         (* PHASE-F string-wall slice 1 (proposals/MIGRATION-PLAN.adoc
            §"The two walls"). String indexing on the read-side
@@ -1518,7 +1559,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (ctx4, code)
 
-      | ExprVar id when id.name = "char_to_int"
+      | Some id, _ when id.name = "char_to_int"
                         && List.length args = 1 ->
         (* PHASE-F string-wall slice 1. `char_to_int` is identity on the
            wasm value lattice: a Char is already an i32 byte code (cf. the
@@ -1530,7 +1571,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         let* (ctx_with_arg, arg_code) = gen_expr ctx (List.hd args) in
         Ok (ctx_with_arg, arg_code)
 
-      | ExprVar id when id.name = "string_from_char_code"
+      | Some id, _ when id.name = "string_from_char_code"
                         && List.length args = 1 ->
         (* PHASE-F string-wall slice 2: the write-side of the
            `[len: i32 LE][utf8 bytes...]` ABI. `string_from_char_code(n)`
@@ -1560,7 +1601,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (ctx_v, code)
 
-      | ExprVar id when id.name = "string_slice"
+      | Some id, _ when id.name = "__builtin:string_slice"
                         && List.length args = 3 ->
         (* #560: `slice(s, lo, hi)` on a String, after
            Typecheck.elaborate_string_concat picked the String case of the
@@ -1620,7 +1661,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (c10, code)
 
-      | ExprVar id when String.length id.name > 19
+      | Some id, _ when String.length id.name > 19
                         && String.sub id.name 0 19 = "__show_unsupported:" ->
         (* #560: `show` on a type whose rendering the backends do not agree
            on (the interpreter quotes Strings and Chars and prints Float 3.0
@@ -1633,7 +1674,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
            the type's own to-string function, e.g. float_to_string. (#560)"
           tname))
 
-      | ExprVar id when id.name = "string_sub"
+      | Some id, _ when id.name = "string_sub"
                         && List.length args = 3 ->
         (* PHASE-F string-wall slice 3: the runtime-length copy op.
            `string_sub(s, start, length)` returns the substring of `length`
@@ -1699,7 +1740,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (c11, code)
 
-      | ExprVar id when (id.name = "to_lowercase" || id.name = "to_uppercase")
+      | Some id, _ when (id.name = "to_lowercase" || id.name = "to_uppercase")
                         && List.length args = 1 ->
         (* PHASE-F string-wall slice 4: ASCII case-folding — a copy-with-
            transform over the runtime-length idiom established in slice 3
@@ -1759,7 +1800,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (c7, code)
 
-      | ExprVar id when id.name = "trim"
+      | Some id, _ when id.name = "trim"
                         && List.length args = 1 ->
         (* PHASE-F string-wall slice 5: `trim` — scan-for-bounds then copy,
            over the slice-3 runtime-length idiom. Matches the interp oracle
@@ -1825,7 +1866,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (c9, code)
 
-      | ExprVar id when id.name = "string_find"
+      | Some id, _ when id.name = "string_find"
                         && List.length args = 2 ->
         (* PHASE-F string-wall slice 6: substring search (read-side, no
            allocation). `string_find(haystack, needle)` returns the index of
@@ -1890,7 +1931,8 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (c10, code)
 
-      | ExprVar id when id.name = "int_to_string"
+      | Some id, _ when (id.name = "int_to_string"
+                         || id.name = "__builtin:int_to_string")
                         && List.length args = 1 ->
         (* PHASE-F string-wall slice 7: decimal rendering. `int_to_string(n)`
            produces the base-10 text of an i32 — matching the interp oracle
@@ -1963,7 +2005,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (c10, code)
 
-      | ExprVar id when id.name = "float_to_string"
+      | Some id, _ when id.name = "float_to_string"
                         && List.length args = 1 ->
         (* #643: shortest round-trip rendering, the same text as Bun's
            `String(x)` and the interpreter. The printer is emitted once per
@@ -1973,7 +2015,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         let (ctx2, _heap_idx) = ensure_heap_ptr ctx1 in
         Ok (ctx2, x_code @ [Call Wasm_dtoa.call_sentinel])
 
-      | ExprVar id when (id.name = "env_at" || id.name = "arg_at")
+      | Some id, _ when (id.name = "env_at" || id.name = "arg_at")
                         && List.length args = 1 ->
         (* ADR-015 S5 (#180): env_at(i) / arg_at(i) — fetch the i-th
            entry from the WASI environ/argv vector and return as a
@@ -2016,7 +2058,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (ctx_with_heap, code)
 
-      | ExprVar id when List.mem_assoc id.name ctx.variant_tags ->
+      | _, ExprVar id when List.mem_assoc id.name ctx.variant_tags ->
         (* Enum constructor called as a function: Circle(5), Rect({x:1,y:2}), etc.
            Layout: [tag: i32][field1: i32][field2: i32]...
            Reuses the same heap-boxing approach as ExprVariant with args. *)
@@ -4108,6 +4150,10 @@ let gen_imports ?(used : (string, unit) Hashtbl.t option)
              types = types_after;
              imports = ctx.imports @ [import];
              func_indices = (local_name, import_func_idx) :: ctx.func_indices;
+             (* #836: an imported function with a body is the program's own;
+                an imported `extern fn` stays an intrinsic's declaration. *)
+             user_fns = (if fd.fd_body <> FnExtern
+                         then local_name :: ctx.user_fns else ctx.user_fns);
              (* The alias carries the result type, so `let r = M.f()` declares
                 r f64 when f returns Float. *)
              fn_ret_types = (local_name,
@@ -4152,6 +4198,7 @@ let gen_imports ?(used : (string, unit) Hashtbl.t option)
         Ok { ctx' with
              globals = ctx'.globals @ [global];
              func_indices = (local_name, -(global_idx + 1)) :: ctx'.func_indices;
+             user_fns = local_name :: ctx'.user_fns;
            }
   in
   let expand_import imp : (string list * string * string option) list =
@@ -4307,7 +4354,9 @@ let generate_module ?loader (prog : program) : wasm_module result =
     | Some l -> l
     | None -> Module_loader.create (Module_loader.default_config ())
   in
-  let ctx = { (create_context ()) with unit_fns = unit_fn_names prog } in
+  let user_fns = user_fn_names prog in
+  let ctx = { (create_context ()) with unit_fns = unit_fn_names prog;
+                                       user_fns } in
 
   (* Add WASI fd_write import at index 0 *)
   let (fd_write_import, fd_write_type) = Wasi_runtime.create_fd_write_import () in
@@ -4332,6 +4381,9 @@ let generate_module ?loader (prog : program) : wasm_module result =
         | ExprApp (ExprVar id, _) -> id.name = builtin
         | _ -> false)
       false prog
+    (* #836: a program that defines [builtin] itself calls its own function,
+       so the WASI import would be unused. *)
+    && not (List.mem builtin user_fns)
   in
   let optional_wasi =
     (* (guest_builtin_name, wasi_import_name, factory) — canonical order.
