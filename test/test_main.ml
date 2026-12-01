@@ -35,6 +35,7 @@ let () =
       ("Module mut (#548)", Test_module_mut.tests);
       ("Int-div on JS-text backend (#478)", Test_int_div_js.tests);
       ("JS-text backend refuses unprovided builtins (#832)", Test_js_builtin_refusal.tests);
+      ("Bun-ESM let rebinding (#827)", Test_let_rebind_bun.tests);
       ("Deno builtins ↔ stdlib decls consistency", Test_deno_builtins_consistency.tests);
       ("Bun integer block scope", Test_int_scope_bun.tests);
       ("Same cube: faces compile alike (#601)", Test_same_cube.tests);
