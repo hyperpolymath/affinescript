@@ -1,0 +1,90 @@
+== Core Wasm: `+&mut+` and `+mut+` parameters copy the operand, so a write through the reference is silently lost
+
+____
+*Parked draft (2026-12-01).* No SPDX header added — owner-only per the
+no-automated-licence-edits directive; owner adds the standard
+issue-draft header (as on 01–08) and commits signed. Found while
+preparing `+docs/decisions/0028-polonius-v1-decision.adoc+`. Filing as a
+GitHub issue from that session was blocked by its permission policy.
+Suggested title: "codegen(wasm): &mut / mut-parameter writes are lost —
+references are lowered as copies (silent wrong result on an accepted
+program)".
+____
+
+____
+*STATUS: found, NOT fixed.* Reproduced on `+main+` at `+4248912+`.
+____
+
+=== Probe
+
+[source,affinescript]
+----
+module P;
+fn main() -> Int { let mut x = 5; let r = &mut x; *r = 100; x }
+----
+
+[cols="2,4",options="header"]
+|===
+| Path | Result
+| `+check+` | `+Type checking passed+`
+| core Wasm | compiles; `+main()+` returns `+5+`. Expected `+100+`.
+| interpreter (`+eval+`) | `+Runtime error: Type mismatch: Invalid unary operation+`
+| Bun-ESM | `+Bun-ESM codegen error: File "lib/codegen_deno.ml", line 1826 … Pattern matching failed+`
+| JS | `+JS codegen error+`
+|===
+
+A `+mut+` parameter behaves the same way on Wasm:
+
+[source,affinescript]
+----
+module P;
+fn set(mut m: Int) -> Int { m = 100; return 0; }
+fn main() -> Int { let mut x = 5; let _z = set(x); x }
+----
+
+Wasm returns `+5+`. The interpreter fails with
+`+Expected mutable reference+`. Bun-ESM compiles it and emits
+`+m = 100;+` on a by-value JavaScript parameter.
+
+=== Cause
+
+`+lib/codegen.ml+`, `+ExprUnary (OpRef | OpMutRef)+`: the operand is
+evaluated, a fresh 4-byte heap cell is allocated, the *value* is stored
+in it, and the cell's address is the reference. `+*r = e+` stores into
+that cell. Nothing writes back to the local the reference was taken
+from.
+
+=== Why it matters
+
+* It is a silent wrong result on a program the checker accepts, on the
+reference backend: the #555 class.
+* The interpreter, Bun-ESM and JS paths fail loudly but for unrelated
+reasons (an unimplemented deref-assign; an internal match failure), so
+no backend implements reference write-through.
+* It bears on #553: a sound, precise borrow checker would still not make
+`+&mut+` usable in v1.
+
+=== Reproduce
+
+[source,sh]
+----
+printf 'module P;\nfn main() -> Int { let mut x = 5; let r = &mut x; *r = 100; x }\n' > m1.affine
+A=./_build/default/bin/main.exe
+$A check m1.affine && $A compile m1.affine -o m1.wasm
+bun -e 'const m = new WebAssembly.Module(require("fs").readFileSync("m1.wasm"));
+const imp = {}; for (const i of WebAssembly.Module.imports(m)) { (imp[i.module] ??= {})[i.name] = () => 0; }
+console.log(String(new WebAssembly.Instance(m, imp).exports.main()));'
+----
+
+The module's only import is `+wasi_snapshot_preview1.fd_write+`, which
+`+main+` does not call.
+
+=== Handling (unverified suggestions)
+
+Either lower `+&mut local+` so the local lives in the heap cell for the
+reference's lifetime (or is written back when the loan ends), or fail
+loudly with `+UnsupportedFeature+` on `+OpMutRef+` and on assignment to
+a `+mut+` parameter until that exists. The second matches how #555 was
+fenced. Whichever is chosen needs a run-time fixture on every backend.
+
+Refs #553, #563, #555, #520.

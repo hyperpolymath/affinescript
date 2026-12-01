@@ -1,0 +1,652 @@
+= ADR-028: Borrow checking for v1 — implement ADR-022 (Polonius origins) or record a cut
+:toc:
+:toclevels: 2
+:icons: font
+
+// No SPDX header: licence and SPDX lines are owner-only (no automated licence
+// edits). The owner adds the standard docs header when signing, as on the
+// parked drafts in issues-drafts/.
+
+Status:: *Proposed* — draft decision record for the owner. Nothing here is decided, and no compiler code changes with it.
+Date:: 2026-12-01
+Issue:: https://github.com/hyperpolymath/affinescript/issues/553[#553] (ADR-022 implementation M1–M4); v1 ledger https://github.com/hyperpolymath/affinescript/issues/563[#563], T1 item 7
+Supersedes:: nothing. Amends the *options* open under link:0022-polonius-origin-variables.adoc[ADR-022]; ADR-022's design stands.
+Ground truth:: `main` at `4248912`, OCaml 4.14.1, `dune build` and `dune runtest` green. Every number below has a command in <<repro>>.
+
+== Summary
+
+The question put by #563 is: implement ADR-022's origin-based checker before v1 (estimated 6–12 weeks), or cut it and ship the current lexical checker "with #554 fixed and its over-rejection disclosed".
+
+The measurements change the question in three ways.
+
+. *The cut as worded is not available.* The lexical checker is not merely incomplete. It accepts 15 probe programs that use a value after a move, hold two live `&mut` to one place, write under a live shared borrow, or return a reference to a dead local (<<unsound>>). The repo's v1 bar is zero known soundness bugs, so shipping the lexical checker unchanged does not meet it.
+. *Over-rejection costs real programs nothing today.* Across 575 tracked `.affine` files the borrow checker rejects 33, all of them negative test fixtures. No file outside `test/` and `tests/` contains a `&` or `&mut` expression at all (<<corpus>>).
+. *The "Polonius" code in the tree is not yet origin-based.* M1 and M2 are plumbing that no verdict reads. The M3 extractor emits no subset constraints, works at top-level-statement granularity, reuses the lexical checker's own helpers, and catches 3 of the 15 unsound programs (<<status>>).
+
+Recommendation: *record a v1 cut, but a different one* — make references second-class for v1 (option D), with full removal of first-class reference expressions (option E) as the agreed fallback, and keep ADR-022 as the post-v1 route to first-class references. Reasons and conditions are in <<recommendation>>. Three actions are needed whichever option is chosen (<<regardless>>).
+
+[#corpus]
+== 1. Ground truth: what the current checker rejects
+
+=== 1.1 Whole-corpus sweep
+
+`affinescript check` over every tracked `.affine` file (575):
+
+[cols="3,1",options="header"]
+|===
+| Outcome | Files
+| Passes the full pipeline | 456
+| Parse or lexer error | 64
+| Resolution error | 10
+| Type (unification) error | 8
+| "Not implemented" | 3
+| Quantity error | 6
+| *Borrow error* | *28*
+|===
+
+The CLI stops at the first failing stage, so a file with a type error never reaches the borrow checker. Running `Borrow.check_program` directly on every file that parses and resolves (471 files) gives 33 borrow rejections: the 28 above plus 5 fixtures that fail type checking first.
+
+=== 1.2 Classification of the 33 rejections
+
+All 33 were read by hand (33 of 33, not a sample).
+
+[cols="4,1,3",options="header"]
+|===
+| Class | Count | Where
+| True error: a flow-sensitive checker must also reject it | 31 | 28 in `test/e2e/fixtures/`, 3 in `tests/borrow/`
+| Conservative by policy, unrelated to origins (`@linear` captured by a closure that is called once) | 2 | `slice_d_captured_linear_{let,param}_rejected.affine`
+| *False rejection that an origin-based checker would accept* | *0* | —
+|===
+
+Every rejected file is a fixture written to be rejected. There are no borrow rejections in `stdlib/`, `examples/`, the `affinescript-*` satellites, `proposals/`, `conformance/`, `bench/` or `docs/guides/`.
+
+=== 1.3 Why the number is zero: the corpus does not use references
+
+[cols="4,1,3",options="header"]
+|===
+| Construct (comments stripped) | Files | Where
+| `&e` or `&mut e` expression | 41 of 575 | 38 `test/e2e`, 1 `tests/borrow`, 2 `tests/codegen`
+| `&mut e` | 4 | all `test/e2e`
+| Function returning `ref T` / `mut T` | 25 | all `test/e2e`
+| `own` / `ref` / `mut` parameter modes | 53 | includes 3 in `stdlib/`, 2 in `examples/`
+|===
+
+Of the 209 `.affine` files outside `test/` and `tests/`, none contains a reference expression or a reference-returning function. Real code uses parameter modes only.
+
+This is evidence about the corpus, not about the language. Zero over-rejection here does not show the checker is precise. It shows nobody has written the programs that would test it. Two readings are both consistent with the data: authors do not need first-class references, or authors avoided them. The data cannot tell these apart.
+
+=== 1.4 Synthetic over-rejection probe
+
+To measure precision where the corpus is silent, 24 small sound programs were written (kit in <<repro>>, group `S`). A Rust-style flow-sensitive checker accepts 23 of them; `S-08` is sound only under a two-phase calling convention.
+
+[cols="3,1,4",options="header"]
+|===
+| Result on the lexical checker | Count | Programs
+| Accepted | 16 | —
+| Rejected: liveness precision (a loan outlives its last use because an unclaimed borrow lingers to block exit, or last-use is per top-level statement) | 6 | `S-03` `S-04` `S-11` `S-21` `S-23` `S-24`
+| Rejected: no field-sensitive places (`&mut p.x` with `&mut p.y`) | 1 | `S-09`
+| Rejected: needs two-phase borrows (`add(x, x)` with a `mut` parameter) | 1 | `S-08`
+|===
+
+ADR-022's design addresses the six liveness cases. It does not specify field-sensitive places or two-phase borrows, so `S-08` and `S-09` would stay rejected after M4 unless the ADR is extended.
+
+One accepted probe is accepted for the wrong reason. `S-13` (`let r2 = &mut *r`) passes because the checker records no loan for a deref-reborrow, which is the same gap as `U-E1` below.
+
+[#unsound]
+== 2. Unsound acceptances (T0)
+
+The task that produced this record asked for any program the current checker accepts that is unsound. There are 15, in five classes. Each prints `Type checking passed`. Each has a nearby control (`K-1`..`K-8`) that is correctly rejected, so the checker is active and these are false negatives of the same kind as #554.
+
+[cols="1,3,4,2",options="header"]
+|===
+| Id | Class | Program body (`pick` returns `&x` of its `ref` parameter; `consume` takes `own`) | Violation
+| `U-A1` | borrow copied out of its binder into a tuple | `let r = pick(a); let t = (r, 0); consume(a); *(t.0)` | use after move
+| `U-A2` | same, plain `&` | `let r = &a; let t = (r, 0); consume(a); *(t.0)` | use after move
+| `U-A3` | same, array | `let r = &a; let xs = [r]; consume(a); *(xs[0])` | use after move
+| `U-A4` | write under a live shared borrow | `let r = &a; let t = (r, 0); a = 9; *(t.0)` | shared XOR exclusive
+| `U-A5` | two live `&mut` | `let r = &mut x; let t = (r, 0); let s = &mut x; *s = 1; *(t.0)` | shared XOR exclusive
+| `U-A6` | dangling reference escapes | `fn leak() -> ref Int { let x = 5; let t = (&x, 0); return t.0; }` | borrow outlives owner
+| `U-B1` | ref binder reassigned inside a loop | `let mut r = &a; while … { r = &b; } consume(b); *r` | use after move
+| `U-B2` | reassigned inside `if` | `let mut r = pick(a); if c { r = pick(b); } consume(b); *r` | use after move
+| `U-B3` | reassigned inside a `match` arm | `let mut r = &a; match 1 { 1 => { r = &b; }, _ => { } } consume(b); *r` | use after move
+| `U-C1` | closure captures a ref binder | `let r = &a; let f = fn() -> Int { *r }; consume(a); f()` | use after move
+| `U-D1` | return-borrow summary misses an aggregate-wrapped borrow | `fn wrap(ref x: Int) -> ref Int { return (&x, 0).0; }` then `let r = wrap(a); consume(a); *r` | use after move
+| `U-D2` | same, tuple-typed return | `fn wrap(ref x: Int) -> (ref Int, Int) { return (&x, 0); }` | use after move
+| `U-E1` | deref-reborrow records no loan | `let r = &mut x; let r2 = &mut *r; *r2 = 99; *r = 100; *r2` | two live `&mut`
+| `U-E2` | same, launders a move | `let r = &mut x; let r2 = &mut *r; consume(x); *r2` | use after move
+| `U-E3` | same, shared | `let r = &x; let r2 = &*r; consume(x); *r2` | use after move
+|===
+
+=== 2.1 What was already known, and where
+
+* Classes A and B are described as accepted in the "Still deferred" trailer of `lib/borrow.ml`, as low-severity residuals for #553.
+* Classes D and E are holes 1 and 4 of `issues-drafts/09-round3-borrow-affine-soundness-probe.adoc` (parked 2026-06-16, "filed, NOT fixed"). No GitHub issue was found for them. They still reproduce.
+* Class C and probes `U-A4`..`U-A6` were not found recorded anywhere.
+* The same draft's holes 2 and 3 are in `lib/quantity.ml`: a `@linear` binding consumed once per loop iteration, and one dropped on one branch. Both still reproduce. They are outside the borrow checker and outside this decision, and they are T0 for #563 in their own right.
+* `lib/borrow.ml` also documents a self-recursive function with no base case getting an empty return-borrow summary. That one is not counted here: the function never returns, so no execution uses the moved value.
+
+=== 2.2 The ledger disagrees with the compiler
+
+link:../SOUNDNESS.adoc[`docs/SOUNDNESS.adoc`] says "There are no soundness-relevant holes outside this table" and names the interpreter non-tail resume as the one remaining residual. None of the 15 programs has a row or a pinned xfail. The ledger is the declared single source of truth, so this is the most consequential documentation drift found. This record does not edit the ledger: it is content-bound, its rows need pins, and the correction belongs with whoever fixes or fences the holes.
+
+A smaller drift in the same file: the #553 row says "7 known divergences" and "count pinned at 7"; the test's allowlist has 6 entries and prints `allowlisted-divergences=6`. `docs/COMPLETION-PLAN.adoc` already notes this.
+
+=== 2.3 Severity, stated carefully
+
+These are accepts-wrong-program defects, the class #563 places in T0. No memory corruption was demonstrated. That is not reassurance about the checker; it is a second defect:
+
+* On core Wasm, `&e` and `&mut e` allocate a fresh heap cell and *copy* the operand into it (`lib/codegen.ml`, `ExprUnary (OpRef | OpMutRef)`). A stale reference therefore reads a stale copy. It also means a write through `&mut` never reaches the original: `let mut x = 5; let r = &mut x; *r = 100; x` type-checks, compiles, and returns `5` on Wasm. A `mut` parameter behaves the same way.
+* The interpreter rejects that program at run time (`Invalid unary operation`), and the Bun-ESM and JS backends fail to compile it (an internal pattern-match failure in `lib/codegen_deno.ml`, not a designed refusal). Those are loud. Wasm is silent.
+
+So references have no working run-time semantics on any backend. A sound, precise checker would not by itself make them usable in v1.
+
+[#status]
+== 3. Status of the ADR-022 work
+
+[cols="1,3,2,2",options="header"]
+|===
+| Milestone | What exists | Tested | Wired into a verdict
+| M1
+| `Ast.origin_var`; `TyRef`/`TyMut` carry `origin_var option`; `borrow.b_origin`. No site ever constructs `Some` origin on a type.
+| Covered by the existing suite (no behaviour change)
+| No (nothing reads it)
+
+| M2
+| `Borrow.fresh_origin`; each loan gets a fresh origin, recorded in `state.loan_origins`.
+| Same
+| No (the side-table is never read)
+
+| M3 solver
+| `lib/borrow_polonius/solve.ml` (150 lines): loan liveness over a CFG, invalidation, and a moved-state dataflow. `subset_closure` exists; `solve` does not call it.
+| 12 unit tests on hand-built facts, all pass
+| No
+
+| M3 extractor
+| `lib/borrow_extract.ml` (500 lines). One CFG point per top-level statement. Emits `loan_origin` (unread) and never emits `subset`. Reuses `Borrow.build_context`, `expr_to_place`, `places_overlap` and `compute_last_use_index`, so it agrees with the lexical checker "by construction".
+| 25 fixture-pair tests plus the diff gate, all pass
+| No. `bin/main.ml` does not call it. ADR-022 specified a parallel run in the driver with warnings; what exists is a test.
+
+| M3 diff gate
+| `test/test_borrow_polonius.ml`, `t_parallel_run_diff`
+| `total=127 agree=107 skip=14 allowlisted-divergences=6` over `test/e2e/fixtures/`
+| Gates CI on the fixture directory only
+
+| M4
+| Not started
+| —
+| —
+|===
+
+The sketch branch `core-01/polonius-m1-sketch` named in #553 and in the capability matrix no longer exists on the remote (HTTP 404). Its content landed on `main` as M1.
+
+=== 3.1 What the extractor does on programs outside the fixture directory
+
+[cols="3,2,4",options="header"]
+|===
+| Set | Lexical | Extractor
+| 15 unsound (`U`) | accepts 15 | rejects 3 (`U-B1` `U-B2` `U-B3`), accepts 12
+| 8 controls (`K`) | rejects 8 | rejects 5; accepts `K-5` (return escape), `K-7` (closure captures the owner), `K-8` (`consume(a); return a`)
+| 24 sound (`S`) | rejects 8 | rejects 3 (`S-09`, `S-21`, and `S-06`, a fresh `&mut` in each loop iteration, which the lexical checker accepts)
+| Whole corpus (471 files reaching the checker) | rejects 33 | 8 divergences: the 6 allowlisted, plus `tests/borrow/test_move_after_use.affine` and `tests/borrow/test_immutable_assign_error.affine`, which the gate does not scan
+|===
+
+Three consequences for planning:
+
+. The extractor is neither sound nor complete on its own. It misses a plain use-after-move (`K-8`) and wrongly rejects a common loop shape (`S-06`).
+. The part that distinguishes Polonius from NLL — origins on types, subset constraints at `let`, call and reborrow sites, and constraint propagation through aggregates and closures — is unbuilt. Classes A, C, D and E are exactly that part. ADR-022 does not say how constraints are generated for aggregates, closure captures or deref-reborrows, so there is a design gap as well as an implementation gap.
+. ADR-022 makes the lexical checker the merge oracle through M3 and gates M4 on zero divergence from it. With 15 lexical false negatives, agreement with the oracle is not evidence of soundness. The gate needs an independent oracle (see option F and <<experiments>>).
+
+The 6–12 week figure is the repo's own estimate for M1–M4. M1 and M2 are done, but they were the small part. No measurement here supports shortening the estimate.
+
+== 4. Options
+
+Effort figures are estimates, not measurements. "Closes" refers to the 15 programs of <<unsound>>.
+
+[cols="1,3,2,3,3",options="header"]
+|===
+| | Option | Effort (est.) | Closes the 15 | Over-rejection after
+
+| A
+| Finish ADR-022 M3 and M4 before v1
+| 6–12 weeks, plus the aggregate / closure / reborrow constraint design
+| All five classes in principle; none today
+| Fixes the 6 liveness cases; `S-08`, `S-09` remain
+
+| B
+| The cut as worded in #563: lexical checker, disclose over-rejection
+| None
+| None
+| Unchanged (8 of 24)
+
+| B′
+| Lexical checker plus one targeted fence per class inside `lib/borrow.ml`
+| 1–2 weeks
+| All five if each fence holds
+| Adds rejections wherever a fence is blunt
+
+| C
+| Wire the existing extractor as a second checker; reject if either rejects
+| 1–2 weeks
+| 3 of 15
+| Adds the wrong rejection of `S-06`
+
+| D
+| *Second-class references for v1* (a type-formation rule plus two small rules)
+| 1–2 weeks
+| All 15 on paper (<<opt-d>>)
+| Newly rejects `S-07`, `S-19`, `S-20`
+
+| E
+| Withdraw `&` / `&mut` expressions and reference-returning functions for v1; keep `own` / `ref` / `mut` parameter modes
+| About 1 week, mostly fixture changes
+| All 15, by removal
+| Every first-class reference program is a parse error
+
+| F
+| N-version oracle: export the extracted facts and solve them in an external Datalog engine (already proposed in `docs/COMPLETION-PLAN.adoc`)
+| Days to a week
+| None by itself; it is a validation instrument
+| None
+|===
+
+=== 4.1 Option A — finish ADR-022 before v1
+
+What changes for users:: More programs accepted (the liveness cases). New rejections for the five unsound classes.
+Soundness exposure:: The 15 holes stay open for the whole 6–12 weeks unless B′ or D lands first. After M4 the lexical oracle is deleted, and soundness rests on a new solver and a new extractor, both justified by testing only. ADR-022 states that no mechanised proof of the solver is attempted.
+Proof obligations:: P-3 (link:../PROOF-NEEDS.adoc[`docs/PROOF-NEEDS.adoc`], #515) for the full language, which that document already says "needs `lib/borrow.ml`'s CFG + Polonius #553". Two new lemmas: the solver computes the least fixpoint, and the extracted facts over-approximate the dynamic semantics. K-3 (must reject #554) carries over.
+Safe if:: an independent oracle replaces the lexical checker in the M3 gate; the 15 programs and 8 controls are gate fixtures; the constraint design for aggregates, closures and reborrows is written and reviewed before M3 resumes; the CFG is at expression granularity.
+Other aspects:: This option does not make references work at run time (<<unsound>>, 2.3). It is the only option that reaches first-class references.
+
+=== 4.2 Option B — the cut as worded
+
+Not safe. It ships 15 known false negatives against a bar of zero. Listed because it is the option #563 names.
+
+=== 4.3 Option B′ — fence each class in the lexical checker
+
+What changes for users:: The five constructs are rejected with a borrow error.
+Soundness exposure:: Depends on five independent patches to a 2,306-line imperative checker. The repo has direct evidence that this is harder than it looks: `issues-drafts/09` records that the "single-point" fix for hole 4 was built, over-rejected sound reborrows, did not achieve soundness, and was reverted. Class C was found within an hour of probing after three adversarial rounds, which suggests the patch-per-hole approach has not converged.
+Proof obligations:: P-3, unchanged and no nearer.
+Safe if:: each fence ships with the `U` program as a reject fixture and the `S` and `K` programs as regression fixtures, and a fourth adversarial round finds nothing.
+
+=== 4.4 Option C — wire the extractor with a fallback
+
+What changes for users:: Three more unsound programs rejected, and one sound loop pattern newly rejected.
+Soundness exposure:: 12 of 15 remain. Rejecting when either checker rejects is sound only where at least one of them is, and on classes A, C, D and E neither is.
+Safe if:: never, as a v1 soundness measure. As telemetry (warnings only, ADR-022's own M3 design) it is harmless and mildly useful.
+
+[#opt-d]
+=== 4.5 Option D — second-class references (unconventional; recommended)
+
+Every one of the 15 programs depends on a reference being treated as a first-class value: stored, captured, re-pointed, or re-derived from another reference. The lexical checker tracks a reference correctly while it stays in the binder it was created in. Option D restricts v1 to that case by rule, rather than by patching each escape.
+
+Rules (to be enforced where types are known, in `lib/typecheck.ml`, plus two rules in `lib/borrow.ml`):
+
+[horizontal]
+R1 (type formation):: `ref T` and `mut T` are permitted only as a parameter type, as the type of a `let`-bound local, or as a function's return type. They may not appear inside a tuple, array, record, struct field, enum payload, type argument, another reference, or a closure's captured environment.
+R2 (no re-pointing):: a reference-typed local cannot be assigned to after its `let`.
+R3 (reborrow is not a new loan):: `&*r` elaborates to a copy of `r` and `&mut *r` to a move of `r`, both of which the existing ref-to-ref path already tracks.
+
+Paper analysis against the kit (not yet implemented, so this is a prediction to be tested, not a result):
+
+[cols="2,3",options="header"]
+|===
+| Programs | Rejected by
+| `U-A1`..`U-A6`, `U-D1`, `U-D2` | R1: a reference inside a tuple or array
+| `U-C1` | R1: a reference in a closure environment
+| `U-B1`..`U-B3` | R2
+| `U-E1`..`U-E3` | R3, then the existing ref-to-ref rules (the same ones that already reject `ref_to_ref_protects_owner.affine`)
+| Sound programs newly rejected | `S-07` and `S-20` (R2), `S-19` (R1)
+|===
+
+What changes for users:: References can be created, passed, returned and dereferenced, but not stored or captured. On the measured corpus this rejects no file outside `test/` and `tests/`. At least six fixtures that test re-pointing (the Slice B and `borrow_callee_returned_borrow_reassign*` families) and `tests/codegen/test_ref_deref_chain.affine` (a reference to a reference) would have to change.
+Soundness exposure:: Reduced to the fragment the lexical checker has been probed on for four rounds: direct `let`-bound references, ref-to-ref copies, call-returned references through summaries, branches at the bind site, and last-use expiry. Every hole found in rounds 3 and 4 lies outside that fragment. That is evidence, not proof.
+Proof obligations:: P-3 restricted to the second-class fragment. This is a much smaller statement than full P-3, and `formal/P3_BorrowGraph.v` is close to it: that model already has no reference aliasing through storage. Extending it with `&mut`, ref-to-ref copy and branches is a bounded Coq task and would turn the current definitional theorem into one about a checker distinct from the oracle.
+Safe if:: the experiment in <<experiments>> passes: all 15 `U` programs rejected, all 8 controls still rejected, the predicted three and no other `S` programs newly rejected, corpus sweep unchanged outside test directories.
+Prior art:: second-class values (Osvald, Essertel, Wu, González Alvarado, Rompf, "Gentrification gone too far? Affordable 2nd-class values for fun and profit", OOPSLA 2016); parameter-passing conventions in place of reference types in Hylo, formerly Val (Racordon, Shabalin, Zheng, Abrahams, Saeta, "Implementation strategies for mutable value semantics", JOT 2022); Swift's law of exclusivity; Ada parameter modes.
+Other aspects:: Diagnostics need one new, specific message ("references cannot be stored in v1"). The README's ownership wording and the capability-matrix borrow row need the restriction stated. ADR-022 becomes the route that lifts R1–R3, which gives it a concrete acceptance test.
+
+=== 4.6 Option E — withdraw first-class reference expressions for v1 (unconventional; fallback)
+
+Remove `&e`, `&mut e`, `*e` on references, and reference-returning functions from the v1 surface. Keep `own`, `ref` and `mut` parameter modes, which is everything the non-test corpus uses.
+
+What changes for users:: A reference expression is a parse error with a pointer to this ADR. Parameter modes and move checking are unchanged.
+Soundness exposure:: The smallest of any option. What remains is move tracking and call-site exclusivity, which the checker handles and the controls confirm.
+Precedent:: #558. Refinement predicates parsed but were not enforced, so the surface was removed in v1; `docs/SOUNDNESS.adoc` records it as `removed`, "so there is no unenforced surface left to mislead anyone". References today are a surface that is neither soundly checked nor implemented at run time.
+Proof obligations:: P-3 reduces to use-after-move plus call-site exclusivity. P-4 is unaffected.
+Safe if:: the 41 reference-using test files are converted to parse-reject fixtures or moved behind the post-v1 flag, and `ref`-mode call semantics are confirmed on each backend.
+Cost:: It removes a headline feature from v1, and the Rust-to-AffineScript migration campaign would have to translate `&`-heavy code into parameter modes.
+
+=== 4.7 Option F — external Datalog oracle (complementary)
+
+Not a v1 option on its own. It answers the oracle problem of <<status>>: export `Borrow_extract` facts, solve them in Soufflé or Z3's fixedpoint engine, and compare with `Solve.solve`. That checks the solver. It does not check the extractor, which is where the missing constraints are.
+
+=== 4.8 Ratings
+
+1 is best. Elegance and correctness asks which design is right if it works. Dependability and security asks which is most likely to give a true "zero known soundness bugs" claim on the v1 date.
+
+[cols="3,1,1,4",options="header"]
+|===
+| Option | Elegance / correctness | Dependability / security | Note
+| A — full ADR-022 | 1 | 4 | The right end state. Longest exposure, unproven solver, unsound oracle.
+| D — second-class references | 2 | 2 | One principled rule covers three classes. Needs the experiment.
+| E — withdraw reference expressions | 3 | 1 | Smallest trusted surface, largest feature cost.
+| B′ — per-class fences | 4 | 3 | Works if every patch holds; history says they slip.
+| C — wire the extractor | 5 | 5 | Closes 3 of 15.
+| B — cut as worded | 6 | 6 | Fails the bar.
+|===
+
+[#recommendation]
+== 5. Recommendation
+
+*Record a v1 cut as option D, with option E as the agreed fallback, and keep ADR-022 (option A) as post-v1 work with a corrected gate.*
+
+. *A before v1 buys nothing measurable.* No real program in the estate's AffineScript corpus uses a reference expression, so the precision gain lands on zero files, while the 15 holes stay open for the duration.
+. *A would not make references usable.* They have no working run-time semantics on any backend. Spending the dominant v1 item on the static half of a feature whose dynamic half is missing has the order wrong.
+. *A's own gate cannot certify soundness yet.* Its oracle is the checker with the 15 holes, and its extractor has no origins. That is fixable, but it is design work that should not sit on the v1 critical path.
+. *D closes all 15 by construction rather than by patch,* at a predicted cost of three sound probe programs and no corpus files, and it shrinks P-3 to something `formal/` can plausibly reach.
+. *E is the fallback because it cannot fail the same way.* If the D experiment leaves any `U` program accepted, or a fourth probing round finds a hole inside the second-class fragment, removal follows the #558 precedent and still meets the bar.
+
+What has to be true for this to be safe:
+
+* the D experiment passes as specified in <<experiments>>;
+* `docs/SOUNDNESS.adoc` gains a row for each class, moving from `open (tracked)` with a pin to `fixed` or `removed` as the rules land;
+* the Wasm reference-copy behaviour is fenced loud or fixed, independently;
+* the capability matrix, README and ADR-022 state the v1 restriction, and #553 is re-scoped to "lift R1–R3".
+
+What this recommendation does not claim: that the lexical checker is sound on the second-class fragment. It claims no known counterexample after four rounds, and it proposes a proof target small enough to attempt.
+
+[#regardless]
+== 6. Needed whichever option is chosen
+
+. *Correct the soundness ledger.* It currently states that no holes exist outside its table.
+. *File the holes.* Ready-to-file text is in `issues-drafts/10-borrow-checker-false-negatives-round4.adoc` and `issues-drafts/11-wasm-reference-copy-semantics.adoc`. Filing from the session that wrote this record was blocked by its permission policy, so it is left to the owner.
+. *Fence or fix `&mut` on core Wasm.* A silent wrong result on an accepted program is the #555 class.
+. *Give the `lib/quantity.ml` holes (round-3 holes 2 and 3) their own tracking issue.*
+. *Reconcile the divergence count* (6 in the test, 7 in the ledger).
+. *Drop the dead branch reference* to `core-01/polonius-m1-sketch` from the capability matrix and #553.
+
+[#experiments]
+== 7. Experiments to run before committing to larger work
+
+[cols="1,3,3",options="header"]
+|===
+| For | Experiment | Pass criterion
+| D
+| Implement R1–R3 behind a flag on a branch. Run the kit, the full test suite and the corpus sweep.
+| `U`: 15 of 15 rejected. `K`: 8 of 8 rejected. `S`: exactly `S-07`, `S-19`, `S-20` newly rejected. Corpus: no change outside `test/` and `tests/`.
+
+| D, E
+| Fourth adversarial round restricted to the second-class fragment (or to parameter modes for E), with paired controls, as in `issues-drafts/09`.
+| No accepted unsound program.
+
+| D
+| Extend `formal/P3_BorrowGraph.v` with `&mut`, ref-to-ref copy and a two-armed branch, with the checker defined separately from the dynamic oracle.
+| `coqc` passes; `Print Assumptions` reports "Closed under the global context".
+
+| A
+| Add the 15 `U` and 8 `K` programs to the M3 gate as fixtures with expected verdicts stated in the fixture, not derived from the lexical checker.
+| The gate fails today (12 `U` accepted, 3 `K` accepted). It is the real acceptance test for M3.
+
+| A, F
+| Export facts and solve in an external Datalog engine; diff against `Solve.solve` on the fixture corpus and the kit.
+| Zero solver divergence.
+
+| All
+| Decide reference run-time semantics per backend: by-reference, or loud refusal.
+| `let mut x = 5; let r = &mut x; *r = 100; x` returns `100` or fails loudly on every backend.
+|===
+
+== 8. Beyond this repository
+
+Items that are not this repo's to act on, listed so they can be tracked where they live:
+
+* *Rust-to-AffineScript migration* (`hyperpolymath/standards#252`). Rust sources use `&` and `&mut` pervasively. Under D or E the migration guidance must say how they translate to parameter modes, and which programs cannot be ported until ADR-022 lands.
+* *typed-wasm ownership carrier* (`hyperpolymath/typed-wasm`, the `affinescript.ownership` section). If references become by-reference on Wasm, the carrier's kinds and the verifier crate need to agree on what a `ref` parameter is at the ABI.
+* *Proof programme* (#513, #515). P-3's statement should be split into "second-class fragment" and "full language" so progress on the first is not reported as progress on the second.
+* *Disambiguation.* Ephapax has its own region and affine checkers in Rust. Nothing here was taken from or applies to Ephapax; the two share no checker code.
+
+[#repro]
+== Appendix: reproducing every number
+
+All commands run from the repository root at `4248912`.
+
+=== A.1 Build and tests
+
+[source,sh]
+----
+dune build
+dune runtest
+----
+
+=== A.2 Corpus sweep (section 1.1)
+
+[source,sh]
+----
+A=./_build/default/bin/main.exe
+for f in $(git ls-files '*.affine'); do
+  out=$(timeout 20 "$A" check "$f" 2>&1); rc=$?
+  printf '%s\t%s\t%s\n' "$f" "$rc" "$(printf '%s' "$out" | head -1 | cut -c1-200 | tr '\t' ' ')"
+done > sweep.tsv
+cut -f2 sweep.tsv | sort | uniq -c                 # 456 exit 0, 119 exit 124
+grep -c "$(printf '\t')Borrow error" sweep.tsv     # 28
+grep "$(printf '\t')Borrow error" sweep.tsv | cut -f1 | cut -d/ -f1-2 | sort | uniq -c
+----
+
+=== A.3 Reference density (section 1.3)
+
+[source,sh]
+----
+for f in $(git ls-files '*.affine'); do
+  sed -E 's://.*$::' "$f" | grep -qE '(^|[^&])&(mut )?[A-Za-z_(*]' && echo "$f"
+done | cut -d/ -f1-2 | sort | uniq -c              # 38 test/e2e, 1 tests/borrow, 2 tests/codegen
+git ls-files '*.affine' | grep -vcE '^(test|tests)/'   # 209
+----
+
+=== A.4 Probe kit (sections 1.4, 2, 3.1)
+
+Save as `kit.sh` and run `bash kit.sh`. Expected: `U` 15 accept; `K` 8 REJECT; `S` 16 accept and 8 REJECT (`S-03` `S-04` `S-08` `S-09` `S-11` `S-21` `S-23` `S-24`).
+
+[source,sh]
+----
+#!/usr/bin/env bash
+# Probe kit for ADR-028. Run from the repository root after `dune build`.
+# Usage: bash kit.sh [OUTDIR]   (default: a fresh temp dir)
+set -u
+A="$PWD/_build/default/bin/main.exe"
+D="${1:-$(mktemp -d)}"; mkdir -p "$D"
+H='fn pick(ref x: Int) -> ref Int { return &x; }
+fn consume(own v: Int) -> Int { return v; }
+'
+w() { printf 'module P;\n%s%s\n' "$H" "$2" > "$D/$1.affine"; }
+m() { w "$1" "fn main() -> Int { $2 }"; }
+
+# U: unsound. Acceptance is a false negative.
+m U-A1 'let a: Int = 7; let r = pick(a); let t = (r, 0); let _g = consume(a); let v = *(t.0); return v;'
+m U-A2 'let a: Int = 7; let r = &a; let t = (r, 0); let _g = consume(a); let v = *(t.0); return v;'
+m U-A3 'let a: Int = 7; let r = &a; let xs = [r]; let _g = consume(a); let v = *(xs[0]); return v;'
+m U-A4 'let mut a: Int = 7; let r = &a; let t = (r, 0); a = 9; return *(t.0);'
+m U-A5 'let mut x = 5; let r = &mut x; let t = (r, 0); let s = &mut x; *s = 1; *(t.0)'
+w U-A6 'fn leak() -> ref Int { let x: Int = 5; let t = (&x, 0); return t.0; }
+fn main() -> Int { let r = leak(); return *r; }'
+m U-B1 'let a: Int = 7; let b: Int = 8; let mut r = &a; let mut i = 0; while i < 1 { r = &b; i = i + 1; } let _g = consume(b); let v = *r; return v;'
+m U-B2 'let a: Int = 7; let b: Int = 8; let c = true; let mut r = pick(a); if c { r = pick(b); } let _g = consume(b); let v = *r; return v;'
+m U-B3 'let a: Int = 7; let b: Int = 8; let mut r = &a; match 1 { 1 => { r = &b; }, _ => { } } let _g = consume(b); return *r;'
+m U-C1 'let a: Int = 7; let r = &a; let f = fn() -> Int { *r }; let _g = consume(a); return f();'
+w U-D1 'fn wrap(ref x: Int) -> ref Int { return (&x, 0).0; }
+fn main() -> Int { let a: Int = 7; let r = wrap(a); let _g = consume(a); return *r; }'
+w U-D2 'fn wrap(ref x: Int) -> (ref Int, Int) { return (&x, 0); }
+fn main() -> Int { let a: Int = 7; let t = wrap(a); let _g = consume(a); return *(t.0); }'
+m U-E1 'let mut x = 5; let r = &mut x; let r2 = &mut *r; *r2 = 99; *r = 100; *r2'
+m U-E2 'let mut x = 5; let r = &mut x; let r2 = &mut *r; let gone = consume(x); *r2 + gone'
+m U-E3 'let x = 5; let r = &x; let r2 = &*r; let gone = consume(x); *r2 + gone'
+
+# K: controls. Each is the nearest program the checker must reject.
+m K-1 'let a: Int = 7; let r = pick(a); let _g = consume(a); return *r;'
+m K-2 'let a: Int = 7; let r = &a; let _g = consume(a); return *r;'
+m K-3 'let mut a: Int = 7; let r = &a; a = 9; return *r;'
+m K-4 'let mut x = 5; let a = &mut x; let b = &mut x; *a + *b'
+w K-5 'fn leak() -> ref Int { let x: Int = 5; return &x; }
+fn main() -> Int { let r = leak(); return *r; }'
+m K-6 'let a: Int = 7; let b: Int = 8; let mut r = &a; r = &b; let _g = consume(b); return *r;'
+m K-7 'let a: Int = 7; let f = fn() -> Int { a }; let _g = consume(a); return f();'
+m K-8 'let a: Int = 7; let _g = consume(a); return a;'
+
+# S: sound. A flow-sensitive (NLL/Polonius-class) checker accepts these
+# (S-08 needs a two-phase calling convention).
+m S-01 'let mut x = 5; let r = &mut x; let y = *r; x = 6; return x + y;'
+m S-02 'let a: Int = 7; let r = pick(a); let v = *r; let g = consume(a); return v + g;'
+m S-03 'let a: Int = 7; let v = *pick(a); let g = consume(a); return v + g;'
+m S-04 'let a: Int = 7; pick(a); let g = consume(a); return g;'
+m S-05 'let a: Int = 7; let c = true; let v = if c { let r = &a; *r } else { 0 }; let g = consume(a); return v + g;'
+m S-06 'let mut x = 5; let mut i = 0; while i < 3 { let r = &mut x; *r = i; i = i + 1; } return x;'
+m S-07 'let a: Int = 7; let b: Int = 8; let mut r = &a; r = &b; let g = consume(a); return *r + g;'
+w S-08 'fn add(mut m: Int, v: Int) -> Int { return 0; }
+fn main() -> Int { let mut x = 1; return add(x, x); }'
+m S-09 'let mut p = #{ x: 1, y: 2 }; let a = &mut p.x; let b = &mut p.y; *a = 3; *b = 4; return 0;'
+w S-10 'fn first_or(ref a: Int, ref b: Int, c: Bool) -> ref Int { if c { return &a; } return &b; }
+fn main() -> Int { let a: Int = 1; let b: Int = 2; let r = first_or(a, b, true); let v = *r; let g = consume(a); return v + g; }'
+m S-11 'let a: Int = 7; let t = (pick(a), 0); let v = *(t.0); let g = consume(a); return v + g;'
+m S-12 'let a: Int = 7; let r1 = &a; let r2 = &a; return *r1 + *r2;'
+m S-13 'let mut x = 5; let r = &mut x; let r2 = &mut *r; *r2 = 9; return x;'
+m S-14 'let mut x = 5; if true { let r = &mut x; *r = 6; } x = 7; return x;'
+w S-15 'fn bump(mut m: Int) -> Int { return 0; }
+fn main() -> Int { let mut x = 1; let _z = bump(x); let y = x; return y; }'
+m S-16 'let a: Int = 7; let v = match 1 { 1 => { let r = &a; *r }, _ => 0 }; let g = consume(a); return v + g;'
+w S-17 'fn get(mut m: Int, c: Bool) -> Int { let r = &mut m; if c { return *r; } m = 3; return m; }
+fn main() -> Int { let mut x = 1; return get(x, false); }'
+w S-18 'fn rd(ref x: Int) -> Int { return 0; }
+fn main() -> Int { let a: Int = 7; let k = rd(a); let g = consume(a); return k + g; }'
+m S-19 'let a: Int = 7; let r = &a; let f = fn() -> Int { *r }; let v = f(); let g = consume(a); return v + g;'
+m S-20 'let a: Int = 7; let b: Int = 8; let mut r = &a; let mut i = 0; while i < 1 { r = &b; i = i + 1; } let v = *r; let g = consume(b); return v + g;'
+m S-21 'let mut x = 5; let c = false; let r = &mut x; if c { *r = 1; } else { x = 2; } return x;'
+w S-22 'fn f(c: Bool) -> Int { let mut x = 5; let r = &mut x; if c { return *r; } x = 9; return x; }
+fn main() -> Int { return f(false); }'
+m S-23 'let a: Int = 7; let v = *(&a); let g = consume(a); return v + g;'
+m S-24 'let a: Int = 7; let xs = [&a]; let v = *(xs[0]); let g = consume(a); return v + g;'
+
+for f in "$D"/*.affine; do
+  out=$("$A" check "$f" 2>&1 | head -1)
+  case "$out" in
+    "Type checking passed") v=accept ;;
+    "Borrow error"*)        v=REJECT ;;
+    *)                      v="OTHER: ${out:0:60}" ;;
+  esac
+  printf '%-6s %s\n' "$(basename "$f" .affine)" "$v"
+done
+echo "probe files in: $D" >&2
+----
+
+=== A.5 Lexical checker and extractor side by side (sections 1.1, 3.1)
+
+The extractor has no CLI entry point, so this needs a small throwaway executable. Create an untracked directory `probe_harness_tmp/` (the name must not start with `_`, which dune ignores), add the two files below, build, run, and delete the directory. Do not commit it.
+
+`probe_harness_tmp/dune`:
+
+[source,lisp]
+----
+(executable
+ (name probe)
+ (libraries affinescript borrow_polonius))
+----
+
+`probe_harness_tmp/probe.ml`:
+
+[source,ocaml]
+----
+(* For each file on argv: file, stage reached, lexical verdict, extractor verdict.
+   The lexical checker is run even when type checking fails. *)
+open Affinescript
+let () =
+  for i = 1 to Array.length Sys.argv - 1 do
+    let f = Sys.argv.(i) in
+    let row =
+      match (try Ok (Parse_driver.parse_file f) with e -> Error (Printexc.to_string e)) with
+      | Error _ -> "parse-fail\t-\t-"
+      | Ok prog ->
+        let loader = Module_loader.create (Module_loader.default_config ()) in
+        (match Resolve.resolve_program_with_loader prog loader with
+         | exception _ -> "resolve-fail\t-\t-"
+         | Error _ -> "resolve-fail\t-\t-"
+         | Ok (rc, _) ->
+           let symbols = rc.symbols in
+           let tc = (try (match Typecheck.check_program symbols prog with
+                          | Ok _ -> "typed" | Error _ -> "type-fail")
+                     with _ -> "type-crash") in
+           let lex = (try (match Borrow.check_program symbols prog with
+                           | Ok () -> "accept" | Error _ -> "REJECT")
+                      with _ -> "crash") in
+           let ext = (try (let ctx = Borrow.build_context prog in
+                           if Borrow_extract.program_has_borrow_error ctx symbols prog
+                           then "REJECT" else "accept")
+                      with _ -> "crash") in
+           Printf.sprintf "%s\t%s\t%s" tc lex ext)
+    in
+    Printf.printf "%s\t%s\n%!" f row
+  done
+----
+
+[source,sh]
+----
+dune build ./probe_harness_tmp/probe.exe
+P=./_build/default/probe_harness_tmp/probe.exe
+$P $(git ls-files '*.affine') > harness.tsv
+awk -F'\t' '$3!="-"' harness.tsv | wc -l                 # 471 reach the borrow checker
+awk -F'\t' '$3=="REJECT"' harness.tsv | wc -l            # 33
+awk -F'\t' '$3!="-" && $3!=$4' harness.tsv               # 8 divergences
+bash kit.sh kit-out > /dev/null && $P kit-out/*.affine   # section 3.1
+rm -rf probe_harness_tmp kit-out
+----
+
+The harness uses the default module-loader configuration, so it reports more resolution failures than the CLI (35 against 10). Section 1.1 uses the CLI figures; the harness is used only for the 471 / 33 / 8 figures and the extractor column.
+
+=== A.6 ADR-022 status (section 3)
+
+[source,sh]
+----
+grep -n "subset" lib/borrow_extract.ml                    # one hit, in a comment
+grep -rn "loan_origins\|subset_closure" lib bin           # written, never read by a verdict
+grep -n "Borrow_extract\|Borrow_polonius" bin/main.ml     # no hits: unwired
+grep -rn "TyRef (Some\|TyMut (Some" lib                   # no hits
+(cd _build/default/test && ./test_main.exe test "Polonius" >/dev/null 2>&1; \
+  grep -h "diff-gate" _build/_tests/*/Polonius*.000.output | tail -1)
+# [diff-gate] total=127 agree=107 skip=14 allowlisted-divergences=6
+gh api repos/hyperpolymath/affinescript/branches/core-01%2Fpolonius-m1-sketch   # 404
+----
+
+=== A.7 Reference run-time behaviour (section 2.3)
+
+[source,sh]
+----
+printf 'module P;\nfn main() -> Int { let mut x = 5; let r = &mut x; *r = 100; x }\n' > m1.affine
+A=./_build/default/bin/main.exe
+$A check m1.affine                  # Type checking passed
+$A eval m1.affine                   # Runtime error: Type mismatch: Invalid unary operation
+$A compile m1.affine -o m1.bun.js   # Bun-ESM codegen error: ... Pattern matching failed
+$A compile m1.affine -o m1.wasm     # Compiled
+bun -e 'const m = new WebAssembly.Module(require("fs").readFileSync("m1.wasm"));
+const imp = {}; for (const i of WebAssembly.Module.imports(m)) { (imp[i.module] ??= {})[i.name] = () => 0; }
+console.log(String(new WebAssembly.Instance(m, imp).exports.main()));'   # 5, expected 100
+----
+
+The module's only import is `wasi_snapshot_preview1.fd_write`, which `main` does not call, so the stub does not affect the result.
+
+=== A.8 Coq models (section 4.5)
+
+[source,sh]
+----
+cd formal && for f in Siblings_Stated P3_BorrowSound P3_BorrowGraph; do coqc -Q . ASFormal $f.v; done
+# every Print Assumptions line reads "Closed under the global context" (Coq 8.18.0)
+----
+
+These confirm the models check. As `docs/PROOF-NEEDS.adoc` already notes, `borrow_ok` in both files is defined as the negation of the dynamic oracle, so the theorems say nothing about `lib/borrow.ml`.
+
+== References
+
+* link:0022-polonius-origin-variables.adoc[ADR-022] — the origin-based design this record decides when to build.
+* link:../SOUNDNESS.adoc[`docs/SOUNDNESS.adoc`] — soundness-hole ledger (needs the correction in <<regardless>>).
+* link:../PROOF-NEEDS.adoc[`docs/PROOF-NEEDS.adoc`] — P-3, K-3.
+* link:../CAPABILITY-MATRIX.adoc[`docs/CAPABILITY-MATRIX.adoc`] — borrow-checker row.
+* `issues-drafts/09-round3-borrow-affine-soundness-probe.adoc` — round 3 (holes 1–4).
+* `issues-drafts/10-borrow-checker-false-negatives-round4.adoc`, `issues-drafts/11-wasm-reference-copy-semantics.adoc` — this round.
+* Niko Matsakis, "An alias-based formulation of the borrow checker", 2018.
+* Aaron Weiss, Olek Gierczak, Daniel Patterson, Amal Ahmed, "Oxide: The Essence of Rust", 2019 — a formal account of origin-style borrow checking, relevant to stating P-3 for option A.
