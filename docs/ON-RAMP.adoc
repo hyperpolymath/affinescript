@@ -285,6 +285,9 @@ pub fn f(o: Opt) -> Int {
   that can continue an expression (`*`, `-`, `(`, `[`, `&`, `|`) is read as
   that longer expression, so `match o { .. } -1;` subtracts. Put a `;` after
   the `}` when the next statement starts with one of those tokens.
+  When the continued expression is a call on the statement's value, the
+  type checker says so: E0104 names the `if` or `match`, gives its line, and
+  suggests the `;`.
 
 Empty arm bodies (`Pat => {}`) are fine, in any position. Both rules are
 pinned in `test/test_e2e.ml` (`test_match_statement_self_terminates`).

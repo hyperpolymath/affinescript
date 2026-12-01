@@ -1,0 +1,113 @@
+(* SPDX-License-Identifier: MPL-2.0 *)
+(* Copyright (c) 2026 Jonathan D.A. Jewell <jonathan.jewell@open.ac.uk> *)
+(** Calling a value that is not a function: where, and why.
+
+    E0104 used to carry no location, even with [check --json] (start line
+    0, file "<dummy>"), so a program with one bad call gave no clue which
+    line it was on. Its commonest cause is the documented #644 rule: a
+    statement [if] or [match] followed on the next line by [(] continues
+    the expression, so [if c { .. }] then [(a, b)] is a call on Unit.
+
+    These tests pin three things: the error now carries the callee's
+    location ([Typecheck.Located]); a continued [if]/[match] is reported
+    as [StatementContinued], naming the rule and the remedy; and the
+    remedy, a [;] after the [}], type-checks. They also pin the
+    [char_to_string] builtin. *)
+
+open Affinescript
+
+let typecheck (src : string) : (unit, Typecheck.type_error) result =
+  let prog = Parse_driver.parse_string ~file:"t.affine" src in
+  let dir = Sys.getcwd () in
+  let config =
+    { (Module_loader.default_config ()) with current_dir = dir; search_paths = [ dir ] }
+  in
+  let loader = Module_loader.create config in
+  match Resolve.resolve_program_with_loader prog loader with
+  | Error (e, _) -> Alcotest.failf "resolution error: %s" (Resolve.show_resolve_error e)
+  | Ok (rc, tc) ->
+    (match Typecheck.check_program ~import_types:tc.Typecheck.name_types rc.symbols prog with
+     | Ok _ -> Ok ()
+     | Error e -> Error e)
+
+let expect_error src =
+  match typecheck src with
+  | Ok () -> Alcotest.fail "expected a type error, got Ok"
+  | Error e -> e
+
+let line_of (e : Typecheck.type_error) =
+  match e with
+  | Typecheck.Located (_, s) -> s.Span.start_pos.line
+  | _ -> Alcotest.failf "error has no location: %s" (Typecheck.format_type_error e)
+
+let continued_if_is_named_and_located () =
+  let e = expect_error
+      "pub fn f(t: Int) -> (Int, Int) {\n\
+      \  let mut u = t;\n\
+      \  if u > 0 { u = 1; }\n\
+      \  (u, 2)\n\
+       }\n" in
+  Alcotest.(check int) "line of the if" 3 (line_of e);
+  match e with
+  | Typecheck.Located (Typecheck.StatementContinued { kind = "if"; _ }, _) -> ()
+  | _ -> Alcotest.failf "expected StatementContinued if, got %s" (Typecheck.format_type_error e)
+
+let continued_match_is_named_and_located () =
+  let e = expect_error
+      "pub fn f(t: Int) -> (Int, Int) {\n\
+      \  let mut u = t;\n\
+      \  match u { 0 => { u = 1; }, _ => {} }\n\
+      \  (u, 2)\n\
+       }\n" in
+  Alcotest.(check int) "line of the match" 3 (line_of e);
+  match e with
+  | Typecheck.Located (Typecheck.StatementContinued { kind = "match"; _ }, _) -> ()
+  | _ -> Alcotest.failf "expected StatementContinued match, got %s" (Typecheck.format_type_error e)
+
+let the_documented_remedy_typechecks () =
+  match typecheck
+          "pub fn f(t: Int) -> (Int, Int) {\n\
+          \  let mut u = t;\n\
+          \  if u > 0 { u = 1; };\n\
+          \  (u, 2)\n\
+           }\n" with
+  | Ok () -> ()
+  | Error e -> Alcotest.failf "the ; remedy should type-check: %s" (Typecheck.format_type_error e)
+
+let plain_bad_call_is_located () =
+  let e = expect_error "pub fn h(n: Int) -> Int {\n  n(1)\n}\n" in
+  Alcotest.(check int) "line of the call" 2 (line_of e);
+  match e with
+  | Typecheck.Located (Typecheck.NotAFunction _, _) -> ()
+  | _ -> Alcotest.failf "expected NotAFunction, got %s" (Typecheck.format_type_error e)
+
+let text_and_json_carry_the_location () =
+  let e = expect_error "pub fn h(n: Int) -> Int {\n  n(1)\n}\n" in
+  let text = Typecheck.format_type_error e in
+  Alcotest.(check bool) "text starts with t.affine:2:" true
+    (String.length text > 11 && String.sub text 0 11 = "t.affine:2:");
+  let d = Json_output.of_type_error e in
+  Alcotest.(check string) "json code" "E0104" d.Json_output.code;
+  Alcotest.(check int) "json start line" 2 d.Json_output.span.Span.start_pos.line;
+  Alcotest.(check string) "json file" "t.affine" d.Json_output.span.Span.file
+
+let char_to_string_types () =
+  match typecheck
+          "pub fn g(c: Int) -> String {\n\
+          \  char_to_string(int_to_char(c)) ++ \"!\"\n\
+           }\n" with
+  | Ok () -> ()
+  | Error e -> Alcotest.failf "char_to_string should type: %s" (Typecheck.format_type_error e)
+
+let char_to_string_rejects_a_string () =
+  ignore (expect_error "pub fn g(s: String) -> String {\n  char_to_string(s)\n}\n")
+
+let tests = [
+  Alcotest.test_case "continued if: named and located" `Quick continued_if_is_named_and_located;
+  Alcotest.test_case "continued match: named and located" `Quick continued_match_is_named_and_located;
+  Alcotest.test_case "the ; remedy type-checks" `Quick the_documented_remedy_typechecks;
+  Alcotest.test_case "plain call on a non-function is located" `Quick plain_bad_call_is_located;
+  Alcotest.test_case "text and JSON carry the location" `Quick text_and_json_carry_the_location;
+  Alcotest.test_case "char_to_string : Char -> String" `Quick char_to_string_types;
+  Alcotest.test_case "char_to_string rejects a String" `Quick char_to_string_rejects_a_string;
+]

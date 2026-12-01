@@ -29,6 +29,7 @@ let () =
       ("Qualified paths (#228, ADR-014)", Test_qualified_paths.tests);
       ("Generic enum kinds", Test_generic_enum_kinds.tests);
       ("Block-scoped let in the type checker", Test_block_scope.tests);
+      ("Call diagnostics: location, continued statements, char_to_string", Test_call_diagnostics.tests);
       ("Module search path ($AFFINESCRIPT_PATH)", Test_module_search_path.tests);
       ("Module root, decl match, flattening, interp binops, Bun-ESM return-in-arm", Test_module_root_flatten.tests);
       ("Record update + imported types", Test_records_and_imports.tests);

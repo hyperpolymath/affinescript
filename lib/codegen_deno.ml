@@ -1313,6 +1313,8 @@ let () =
   b "parse_float"    (fun a -> Printf.sprintf "__as_parseFloat(%s)" (arg 0 a));
   b "char_to_int"    (fun a -> Printf.sprintf "__as_charToInt(%s)" (arg 0 a));
   b "int_to_char"    (fun a -> Printf.sprintf "__as_intToChar(%s)" (arg 0 a));
+  (* A Char is a JS string of one code point, so this is the identity. *)
+  b "char_to_string" (fun a -> Printf.sprintf "String(%s)" (arg 0 a));
   b "string_char_code_at"
     (fun a -> Printf.sprintf "__as_strCharCodeAt(%s, %s)" (arg 0 a) (arg 1 a));
   b "string_from_char_code"

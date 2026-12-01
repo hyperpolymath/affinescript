@@ -900,6 +900,11 @@ let create_initial_env () : env =
         else Error (RuntimeError "int_to_char: code point out of ASCII range")
       | _ -> Error (TypeMismatch "int_to_char expects Int")
     ));
+    ("char_to_string", VBuiltin ("char_to_string", fun args ->
+      match args with
+      | [VChar c] -> Ok (VString (String.make 1 c))
+      | _ -> Error (TypeMismatch "char_to_string expects Char")
+    ));
     (* Byte-oriented String <-> Int accessors (see typecheck.ml bindings).
        string_char_code_at returns the 0..255 byte at [i]; out-of-bounds
        reads return -1 (mirroring string_find's "absent" sentinel rather

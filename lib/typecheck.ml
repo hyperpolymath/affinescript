@@ -127,6 +127,19 @@ type type_error =
       (** Two impls of the same trait have overlapping (unifiable) self
           types, so method resolution would be ambiguous (#559). The string
           is the human-readable overlap description. *)
+  | StatementContinued of { kind : string; ty : ty }
+      (** An `if` or `match` statement whose closing `}` is followed by `(`
+          was read as a call on the statement's value (#644: a statement
+          `if`/`match` followed by `(`, `[`, `*`, `-`, `&` or `|` continues
+          the expression). [kind] is "if" or "match"; [ty] is the value
+          that was called. Reported in place of [NotAFunction] so the
+          message names the rule and its remedy. *)
+  | Located of type_error * Span.t
+      (** An error with the source location it was found at. Phase B of
+          the span threading (json_output.ml): renderers print the
+          location, then the inner error. Raised first at calls
+          ([NotAFunction], [StatementContinued]); other errors gain it as
+          their sites learn a span. *)
 
 (* Known exports of stdlib/prelude.affine. Mirrors the same list in
    lib/face.ml — when an UnboundVariable fires at type-check time with
@@ -149,7 +162,17 @@ let prelude_hint (name : string) : string =
   else ""
 
 (** Format a type error for human consumption. *)
-let show_type_error = function
+let rec show_type_error = function
+  | Located (e, span) ->
+    Format.asprintf "%a: %s" Span.pp_short span (show_type_error e)
+  | StatementContinued { kind; ty } ->
+    Printf.sprintf
+      "Expected a function type, got %s: the `%s` statement before `(` was \
+       read as a call on its value. A statement `if` or `match` followed by \
+       `(`, `[`, `*`, `-`, `&` or `|` continues the expression \
+       (docs/ON-RAMP.adoc, \"Statements and `;`\"). Put `;` after its \
+       closing `}`."
+      (ty_to_string ty) kind
   | UnboundVariable v -> "Unbound variable: " ^ v ^ prelude_hint v
   | TypeMismatch { expected; got } ->
     Printf.sprintf "Type mismatch: expected %s, got %s"
@@ -210,6 +233,38 @@ let show_type_error = function
       msg
 
 let format_type_error = show_type_error
+
+(** Where an expression starts, when the AST knows: identifiers and
+    literals carry spans; compound expressions take the span of their
+    first spanned part. [None] when nothing in it is spanned. *)
+let rec expr_start_span (e : expr) : Span.t option =
+  let known s = if s = Span.dummy then None else Some s in
+  match e with
+  | ExprSpan (_, s) -> known s
+  | ExprVar id -> known id.span
+  | ExprLit (LitInt (_, s) | LitFloat (_, s) | LitBool (_, s)
+            | LitChar (_, s) | LitString (_, s) | LitUnit s) -> known s
+  | ExprIf { ei_cond; _ } -> expr_start_span ei_cond
+  | ExprMatch { em_scrutinee; _ } -> expr_start_span em_scrutinee
+  | ExprApp (f, _) | ExprField (f, _) | ExprTupleIndex (f, _)
+  | ExprIndex (f, _) | ExprBinary (f, _, _) | ExprUnary (_, f) -> expr_start_span f
+  | ExprTuple (f :: _) | ExprArray (f :: _) -> expr_start_span f
+  | _ -> None
+
+(** The error for calling [callee] whose type [ty] is not a function:
+    [StatementContinued] when the callee is a statement `if`/`match`
+    continued by `(` (#644), else [NotAFunction]; located when the
+    callee's start is known. *)
+let not_a_function_error (callee : expr) (ty : ty) : type_error =
+  let rec strip = function ExprSpan (e, _) -> strip e | e -> e in
+  let err = match strip callee with
+    | ExprIf _ -> StatementContinued { kind = "if"; ty }
+    | ExprMatch _ -> StatementContinued { kind = "match"; ty }
+    | _ -> NotAFunction ty
+  in
+  match expr_start_span callee with
+  | Some s -> Located (err, s)
+  | None -> err
 
 (** Raised by [lower_effect_expr] for an unknown effect name; caught at
     the [check_program] boundary and converted to [UnknownEffect]
@@ -1058,6 +1113,10 @@ let rec synth (ctx : context) (expr : expr) : ty result =
   (* Function application *)
   | ExprApp (fn_expr, args) as app_node ->
     let* fn_ty = synth ctx fn_expr in
+    let locate_call r = match r with
+      | Error (NotAFunction t) -> Error (not_a_function_error fn_expr t)
+      | r -> r
+    in
     (* #560: remember the instantiated type at `slice`/`show` calls; the
        argument type is read off it after [apply_args] has unified it. *)
     (match fn_expr, args with
@@ -1078,9 +1137,9 @@ let rec synth (ctx : context) (expr : expr) : ty result =
         begin match repr fn_ty with
           | TArrow (param_ty, _q, ret_ty, _eff)
             when repr param_ty = ty_unit -> Ok ret_ty
-          | _ -> apply_args ctx fn_ty args
+          | _ -> locate_call (apply_args ctx fn_ty args)
         end
-      | _ -> apply_args ctx fn_ty args
+      | _ -> locate_call (apply_args ctx fn_ty args)
     end
 
   (* Tuple *)
@@ -2152,6 +2211,10 @@ let register_builtins (ctx : context) : unit =
   bind_var ctx "parse_float"  (TArrow (ty_string, QOmega, opt ty_float, EPure));
   bind_var ctx "char_to_int"  (TArrow (ty_char, QOmega, ty_int, EPure));
   bind_var ctx "int_to_char"  (TArrow (ty_int, QOmega, ty_char, EPure));
+  (* One Char as a one-character String. Without it, code that builds a
+     String from code points had no total route: string_from_char_code
+     keeps only the low 8 bits. *)
+  bind_var ctx "char_to_string" (TArrow (ty_char, QOmega, ty_string, EPure));
   (* Byte-oriented String accessors underpinning stdlib/encoding.affine's
      base64. Unlike string_get/int_to_char (which traffic in [Char] and, on
      the interpreter, clamp to ASCII), these go String<->Int directly so a

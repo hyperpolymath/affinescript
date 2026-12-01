@@ -16,6 +16,7 @@
 //   parse_float(s)        -> Option<Float> (string to float)
 //   char_to_int(c)        -> Int           (character to ASCII code point)
 //   int_to_char(n)        -> Char          (ASCII code point to character)
+//   char_to_string(c)     -> String        (one Char as a one-character String)
 //   show(v)               -> String        (any value to debug string)
 
 // Cross-module import (ADR-011: explicit `use module::{...}`)
