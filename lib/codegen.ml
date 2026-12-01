@@ -184,6 +184,128 @@ let import_func_count (ctx : context) : int =
     | _ -> acc
   ) 0 ctx.imports
 
+(* ── Linear-memory layout (core-wasm) ──────────────────────────────────
+
+   Every core-wasm module this backend emits uses one linear memory, laid
+   out in three disjoint regions:
+
+     [0, scratch_end)               runtime scratch: the WASI iovec /
+                                    nwritten words and the int-to-string
+                                    buffer that [Wasi_runtime] writes at
+                                    fixed low addresses
+     [static_data_base, data_end)   static data: every active data
+                                    segment (string literals), laid out
+                                    contiguously by [gen_literal]
+     [heap_base, …)                 heap: the bump allocator behind the
+                                    heap-pointer global
+
+   with heap_base = align8 (max scratch_end data_end).
+
+   INVARIANT (no allocation overlaps a static data segment): the heap
+   pointer is initialised to heap_base and only ever increases, so every
+   heap address is >= data_end. [finalise_memory_layout] computes
+   heap_base from the data segments actually emitted, after the whole
+   module has been generated, and refuses (compile-time error) a module
+   whose segments overlap one another, dip into the scratch region, or
+   reach heap_base. There is no `memory.grow` path; heap exhaustion past
+   the module's pages is a wasm out-of-bounds trap (loud), never a write
+   into the static region.
+
+   Before this, the heap global was initialised to a fixed 1024 while
+   literals were laid out from a fixed 2048, so any program that bump-
+   allocated more than ~1 KiB overwrote its own string literals (60
+   concatenated `println`s printed 21 correct lines, then
+   `label_number_22abe`, then trapped). *)
+
+(** End of the fixed-address runtime scratch region. *)
+let scratch_end = 1024
+
+(** First address of the static data (string literal) region. *)
+let static_data_base = scratch_end
+
+(** Heap alignment, in bytes. 8 keeps f64 boxes and i64 scratch aligned. *)
+let heap_align = 8
+
+let wasm_page_size = 65536
+
+let align_up (n : int) (a : int) : int = (n + a - 1) / a * a
+
+(** Computed layout of a module's linear memory. *)
+type memory_layout = {
+  ml_data_end : int;   (** one past the last byte of any data segment *)
+  ml_heap_base : int;  (** initial heap pointer; >= ml_data_end, aligned *)
+  ml_min_pages : int;  (** initial memory size, covering [0, heap_base) *)
+}
+
+(** Compute the layout from the data segments a module will carry, and
+    check the invariant. [Error] means the backend produced an
+    overlapping layout: an internal compiler bug, reported loudly rather
+    than emitted as a module that corrupts itself. *)
+let memory_layout_of_datas (datas : data list) : memory_layout result =
+  let segs =
+    List.sort compare
+      (List.map (fun d -> (d.d_offset, d.d_offset + Bytes.length d.d_data)) datas)
+  in
+  let rec check_disjoint = function
+    | (_, e1) :: (((s2, _) :: _) as rest) ->
+      if s2 < e1 then
+        Error (UnsupportedFeature (Printf.sprintf
+          "internal error (wasm memory layout): data segments overlap at \
+           offset %d" s2))
+      else check_disjoint rest
+    | _ -> Ok ()
+  in
+  let* () = check_disjoint segs in
+  let* () =
+    match segs with
+    | (s, _) :: _ when s < scratch_end ->
+      Error (UnsupportedFeature (Printf.sprintf
+        "internal error (wasm memory layout): data segment at offset %d lies \
+         in the runtime scratch region [0, %d)" s scratch_end))
+    | _ -> Ok ()
+  in
+  let data_end = List.fold_left (fun acc (_, e) -> max acc e) 0 segs in
+  let heap_base = align_up (max scratch_end data_end) heap_align in
+  let min_pages = max 1 ((heap_base + wasm_page_size - 1) / wasm_page_size) in
+  if heap_base < data_end then
+    (* Unreachable by construction; kept as the named, tested check. *)
+    Error (UnsupportedFeature (Printf.sprintf
+      "internal error (wasm memory layout): heap base %d is below the end of \
+       static data %d" heap_base data_end))
+  else Ok { ml_data_end = data_end; ml_heap_base = heap_base;
+            ml_min_pages = min_pages }
+
+(** Check an emitted module against the layout invariant: the heap
+    pointer global (if any) starts at or above the end of every data
+    segment, and the initial memory covers all static data. This is the
+    check the regression suite runs over compiled fixtures. *)
+let check_memory_layout ?heap_global (m : wasm_module) : unit result =
+  let* layout = memory_layout_of_datas m.datas in
+  let* () =
+    match heap_global with
+    | None -> Ok ()
+    | Some idx ->
+      (match List.nth_opt m.globals idx with
+       | Some { g_init = [I32Const base]; _ } ->
+         let base = Int32.to_int base in
+         if base < layout.ml_data_end then
+           Error (UnsupportedFeature (Printf.sprintf
+             "internal error (wasm memory layout): heap base %d is below the \
+              end of static data %d; allocations would overwrite literals"
+             base layout.ml_data_end))
+         else Ok ()
+       | _ ->
+         Error (UnsupportedFeature
+           "internal error (wasm memory layout): heap pointer global is not \
+            an i32 constant"))
+  in
+  match m.mems with
+  | [{ mem_type = { lim_min; _ } }] when lim_min * wasm_page_size < layout.ml_data_end ->
+    Error (UnsupportedFeature (Printf.sprintf
+      "internal error (wasm memory layout): %d page(s) of memory do not hold \
+       static data ending at %d" lim_min layout.ml_data_end))
+  | _ -> Ok ()
+
 (** Create initial context *)
 let create_context () : context = {
   types = [];
@@ -210,7 +332,7 @@ let create_context () : context = {
   fn_ret_structs = [];
   variant_tags = [];
   string_data = [];
-  next_string_offset = 2048;  (* Start strings after heap at offset 2048 *)
+  next_string_offset = static_data_base;  (* literals: see "Linear-memory layout" *)
   datas = [];
   ownership_annots = [];
   wasi_func_indices = [];
@@ -425,12 +547,15 @@ let ensure_heap_ptr (ctx : context) : (context * int) =
   match ctx.heap_ptr with
   | Some idx -> (ctx, idx)
   | None ->
-    (* Create heap pointer global initialized to 1024 (1KB) *)
+    (* Create the heap pointer global. Its initialiser is a placeholder:
+       [finalise_memory_layout] overwrites it with the real heap base
+       (the aligned end of the static data region) once every literal
+       has been laid out. See "Linear-memory layout". *)
     let idx = List.length ctx.globals in
     let heap_global = {
       g_type = I32;
       g_mutable = true;
-      g_init = [I32Const 1024l];  (* Start heap at 1KB *)
+      g_init = [I32Const (Int32.of_int static_data_base)];
     } in
     ({ ctx with
        globals = ctx.globals @ [heap_global];
@@ -4858,11 +4983,25 @@ let generate_module ?loader (prog : program) : wasm_module result =
     []
   in
 
-  Ok {
+  (* Linear-memory layout: place the heap after the last static data
+     segment and size the initial memory to cover it. Done here, after
+     every literal has been laid out, so the heap base is computed from
+     the segments actually emitted rather than assumed. *)
+  let* layout = memory_layout_of_datas ctx'.datas in
+  let final_globals =
+    match ctx'.heap_ptr with
+    | None -> final_globals
+    | Some hidx ->
+      List.mapi (fun i g ->
+          if i = hidx then
+            { g with g_init = [I32Const (Int32.of_int layout.ml_heap_base)] }
+          else g) final_globals
+  in
+  let m = {
     types = final_types;
     funcs = final_funcs;
     tables = tables;
-    mems = [{ mem_type = { lim_min = 1; lim_max = None } }];  (* 1 page default *)
+    mems = [{ mem_type = { lim_min = layout.ml_min_pages; lim_max = None } }];
     globals = final_globals;
     exports = final_exports;
     imports = ctx'.imports;
@@ -4870,4 +5009,6 @@ let generate_module ?loader (prog : program) : wasm_module result =
     datas = List.rev ctx'.datas;  (* Reverse to get original order *)
     start = None;
     custom_sections;
-  }
+  } in
+  let* () = check_memory_layout ?heap_global:ctx'.heap_ptr m in
+  Ok m

@@ -28,8 +28,8 @@ pub type RunResult = {
 /// Run a child process synchronously and capture its standard output and
 /// standard error instead of inheriting them. Standard input is closed.
 /// `cwd` sets the child's working directory; `None` keeps the caller's. A
-/// spawn failure (missing program, output over the host buffer limit) yields
-/// status 1 with the host's error message appended to `stderr`.
+/// spawn failure (missing program, empty command, output over the host buffer
+/// limit) yields status 1 with the host error message in `stderr`. Never throws.
 pub extern fn bun_run_capture(command: String, arguments: [String],
                               cwd: Option<String>) -> RunResult;
 
@@ -42,3 +42,32 @@ pub extern fn bun_stderr_write(value: String) -> Int;
 
 /// Terminate with the supplied status. This function does not return.
 pub extern fn bun_exit(status: Int) -> Unit;
+
+// ---------------------------------------------------------------------------
+// File and argv host surface for file-rewriting CLIs.
+//
+// Each declaration reuses the lowering already registered for the unprefixed
+// `readTextFile` / `writeTextFile` / `tryWriteTextFile` / `pathExists` / `args`
+// builtins (see `bun_builtins` in lib/codegen_deno.ml); no JavaScript is
+// duplicated. All text is UTF-8.
+// ---------------------------------------------------------------------------
+
+/// Read a whole file as UTF-8 text. THROWS (a host `ENOENT` / `EACCES` error)
+/// if the path is missing or unreadable, so guard with `bun_path_exists` when
+/// absence is an expected case.
+pub extern fn bun_read_text_file(path: String) -> String;
+
+/// Write `content` to `path` as UTF-8, replacing any existing file. THROWS on
+/// a host error (missing directory, permission, disk full). Returns 0.
+pub extern fn bun_write_text_file(path: String, content: String) -> Int;
+
+/// Total variant of `bun_write_text_file`: `true` on success, `false` on any
+/// host error, never a throw. The host error cause is not reported.
+pub extern fn bun_try_write_text_file(path: String, content: String) -> Bool;
+
+/// Total existence test: `true` if the path exists (file or directory),
+/// `false` if it is absent; never a throw.
+pub extern fn bun_path_exists(path: String) -> Bool;
+
+/// Command-line arguments after the script name (`process.argv.slice(2)`).
+pub extern fn bun_args() -> [String];

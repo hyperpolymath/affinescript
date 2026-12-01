@@ -133,7 +133,51 @@ let test_codegen_subset_of_stdlib () =
       in
       Alcotest.fail msg
 
+(* `stdlib/Bun.affine` and the `bun_*` entries of `bun_builtins` must agree
+   exactly. Aliases (`"bun_read_text_file", "readTextFile"`) are not `b "..."`
+   registrations, so the subset test above cannot see them; instead compare the
+   quoted `bun_*` names in the `bun_builtins` region with Bun.affine's externs.
+   A declaration with no lowering would only fail at a user's compile time
+   ("unsupported Bun host operation"); a lowering with no declaration would be
+   unreachable from AffineScript. *)
+let test_bun_surface_matches_lowerings () =
+  let codegen_src = read_file codegen_path in
+  let start =
+    try Str.search_forward (Str.regexp_string "let bun_builtins") codegen_src 0
+    with Not_found -> failwith "`let bun_builtins` not found in lib/codegen_deno.ml"
+  in
+  let stop =
+    try Str.search_forward (Str.regexp_string "let builtins_for") codegen_src start
+    with Not_found -> failwith "`let builtins_for` not found after bun_builtins"
+  in
+  let region = String.sub codegen_src start (stop - start) in
+  let quoted = Str.regexp {|"\(bun_[A-Za-z0-9_]*\)"|} in
+  let lowered = List.sort_uniq compare (extract_names quoted region) in
+  let declared =
+    List.sort_uniq compare
+      (extract_names stdlib_extern_re
+         (read_file (Filename.concat stdlib_dir "Bun.affine")))
+  in
+  let only_in a b = List.filter (fun n -> not (List.mem n b)) a in
+  let undeclared = only_in lowered declared in
+  let unlowered = only_in declared lowered in
+  if undeclared <> [] || unlowered <> [] then
+    Alcotest.fail
+      (Printf.sprintf
+         "stdlib/Bun.affine and bun_builtins disagree. Lowered but not declared: [%s]. Declared but not lowered: [%s]."
+         (String.concat ", " undeclared) (String.concat ", " unlowered));
+  (* The file/argv surface must stay present. *)
+  List.iter
+    (fun n ->
+       if not (List.mem n declared) then
+         Alcotest.fail (Printf.sprintf "Bun.affine lacks `%s`" n))
+    [ "bun_read_text_file"; "bun_write_text_file"; "bun_try_write_text_file";
+      "bun_path_exists"; "bun_args"; "bun_exit"; "bun_run_capture" ]
+
 let tests =
   [ ("codegen builtins subset of stdlib extern decls",
      `Quick,
-     test_codegen_subset_of_stdlib) ]
+     test_codegen_subset_of_stdlib);
+    ("Bun.affine externs match bun_builtins lowerings",
+     `Quick,
+     test_bun_surface_matches_lowerings) ]
