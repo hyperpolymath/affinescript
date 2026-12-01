@@ -35,11 +35,14 @@ let () =
       ("Module mut (#548)", Test_module_mut.tests);
       ("Interpreter runs what the checker accepts (#833)", Test_interp_eval.tests);
       ("Int-div on JS-text backend (#478)", Test_int_div_js.tests);
+      ("JS-text backend refuses unprovided builtins (#832)", Test_js_builtin_refusal.tests);
+      ("Bun-ESM let rebinding (#827)", Test_let_rebind_bun.tests);
       ("Deno builtins ↔ stdlib decls consistency", Test_deno_builtins_consistency.tests);
       ("Bun integer block scope", Test_int_scope_bun.tests);
       ("Same cube: faces compile alike (#601)", Test_same_cube.tests);
       ("float_to_string format (#643)", Test_float_format.tests);
       ("Wasm call resolution", Test_wasm_call_resolution.tests);
+      ("User fn named like an intrinsic (#836)", Test_intrinsic_shadow.tests);
       ("ESM runtime pruning", Test_runtime_prune.tests);
       ("Stdlib algebraic laws (batch 1)", Test_stdlib_laws.tests);
       ("Solo CESK (VM M1, ADR-0025)", Test_solo_cesk.tests);

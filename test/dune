@@ -6,5 +6,6 @@
   (source_tree e2e)
   (source_tree ../examples)
   (source_tree ../stdlib)
+  (file ../lib/codegen.ml)
   (file ../lib/codegen_deno.ml)
   %{exe:../bin/main.exe}))
