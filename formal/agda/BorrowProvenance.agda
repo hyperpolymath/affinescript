@@ -19,11 +19,12 @@
 --   * a dynamic semantics in which a reference value IS the loan it came
 --     from, and which gets stuck on a use after move;
 --   * ADR-0028's rules R1 (type formation), R2 (no re-pointing), R3 (no
---     reborrow primitive) as predicates.
+--     reborrow primitive) and R4 (an exclusive reference is not copyable)
+--     as predicates.
 --
--- What is NOT modelled: shared-XOR-exclusive as a dynamic property (there
--- is no write statement; `&mut` conflicts are checked but nothing is proved
--- about them), closures (class C), loops, block scopes, dangling returns
+-- What is NOT modelled: writes (exclusivity is proved as a property of the
+-- store of usable references, section (e); nothing is said about a write),
+-- moving an exclusive reference, closures (class C), loops, block scopes, dangling returns
 -- (U-A6 / K-5), inferred liveness (expiry points are given, not computed),
 -- and every backend (#848).
 --
@@ -208,8 +209,9 @@ WF int     = ⊤
 WF ref     = ⊤
 WF (tup t) = NoRef t
 
--- A call argument: an owned local passed in `ref` mode, or a reference
--- local passed by value.
+-- A call argument: an owned local passed in `ref` mode, or a SHARED
+-- reference local passed by value (the checker refuses a `&mut` here; the
+-- toy has no by-value `&mut` argument).
 data Arg : Set where
   own   : Var → Arg
   byref : Var → Arg
@@ -222,7 +224,7 @@ data FBody : Set where
 
 data RExp : Set where
   borrow   : Kind → Var → RExp           -- &x, &mut x
-  copy     : Var → RExp                  -- r            (ref-to-ref)
+  copy     : Kind → Var → RExp           -- r, of type `ref T` (shr) or `mut T` (mut)
   reborrow : Kind → Var → RExp           -- &*r, &mut *r (class E, first-class)
   proj     : Var → RExp                  -- t.0          (class A)
   call     : FBody → List Arg → RExp     -- f(ā)
@@ -292,7 +294,7 @@ runF ρ (retwrap i)     vs = nth i vs
 
 evalR : Oracle → List Var → Env Loan → RExp → Maybe Loan
 evalR ρ M σ (borrow k x)     = when (not (mem x M)) (just (loan x k))
-evalR ρ M σ (copy r)         = lookup r σ
+evalR ρ M σ (copy k r)       = lookup r σ
 evalR ρ M σ (reborrow k r)   = lookup r σ
 evalR ρ M σ (proj t)         = lookup t σ
 evalR ρ M σ (call b as)      = evalArgs M σ as >>= runF ρ b
@@ -349,9 +351,20 @@ okBorrow : Kind → Var → TEnv → Bool
 okBorrow shr x Γ = noMut x Γ
 okBorrow mut x Γ = free x Γ
 
+isKind : Kind → Loan → Bool
+isKind shr (loan y shr) = true
+isKind shr (loan y mut) = false
+isKind mut (loan y shr) = false
+isKind mut (loan y mut) = true
+
+-- Every loan in the set has kind k: the static type of the reference.
+allKind : Kind → List Loan → Bool
+allKind k []      = true
+allKind k (ℓ ∷ L) = isKind k ℓ ∧ allKind k L
+
 trackArg : List Var → TEnv → Arg → Maybe (List Loan)
 trackArg M Γ (own x)   = when (not (mem x M) ∧ noMut x Γ) (just (loan x shr ∷ []))
-trackArg M Γ (byref r) = lookup r Γ
+trackArg M Γ (byref r) = lookup r Γ >>= λ L → when (allKind shr L) (just L)
 
 trackArgs : List Var → TEnv → List Arg → Maybe (List (List Loan))
 trackArgs M Γ []       = just []
@@ -368,7 +381,7 @@ summF (retwrap i)     Ls = nth i Ls >>= λ _ → just []
 -- `reborrow` records no loan (class E).
 trackR : List Var → TEnv → RExp → Maybe (List Loan)
 trackR M Γ (borrow k x)     = when (not (mem x M) ∧ okBorrow k x Γ) (just (loan x k ∷ []))
-trackR M Γ (copy r)         = lookup r Γ
+trackR M Γ (copy k r)       = lookup r Γ >>= λ L → when (allKind k L) (just L)
 trackR M Γ (reborrow k r)   = lookup r Γ >>= λ _ → just []
 trackR M Γ (proj t)         = lookup t Γ
 trackR M Γ (call b as)      = trackArgs M Γ as >>= summF b
@@ -408,7 +421,7 @@ R1F (retwrap i)     = WF (tup ref)
 
 R1R : RExp → Set
 R1R (borrow k x)     = WF ref
-R1R (copy r)         = WF ref
+R1R (copy k r)       = WF ref
 R1R (reborrow k r)   = WF ref
 R1R (proj t)         = WF (tup ref)
 R1R (call b as)      = R1F b
@@ -417,7 +430,7 @@ R1R (choose c e₁ e₂) = R1R e₁ × R1R e₂
 -- R3: `&*r` is not a primitive; it is elaborated to `copy r` (`elabR`).
 R3R : RExp → Set
 R3R (borrow k x)     = ⊤
-R3R (copy r)         = ⊤
+R3R (copy k r)       = ⊤
 R3R (reborrow k r)   = ⊥
 R3R (proj t)         = ⊤
 R3R (call b as)      = ⊤
@@ -465,8 +478,8 @@ D-prefix (s ∷ p) q (ds , d) = ds , D-prefix p q d
 -- R3's elaboration.
 elabR : RExp → RExp
 elabR (borrow k x)     = borrow k x
-elabR (copy r)         = copy r
-elabR (reborrow k r)   = copy r
+elabR (copy k r)       = copy k r
+elabR (reborrow k r)   = copy k r
 elabR (proj t)         = proj t
 elabR (call b as)      = call b as
 elabR (choose c e₁ e₂) = choose c (elabR e₁) (elabR e₂)
@@ -643,7 +656,9 @@ arg-sim M σ Γ (own x)   inv e =
   borrow-good M x shr
     (∧-l _ _ (fst (when-inv (not (mem x M) ∧ noMut x Γ) e)))
     (snd (when-inv (not (mem x M) ∧ noMut x Γ) e))
-arg-sim M σ Γ (byref r) inv e = lookup-rel M σ Γ r inv e
+arg-sim M σ Γ (byref r) inv e with bind-inv (lookup r Γ) _ e
+... | L′ , t , e′ =
+  Good-to (snd (when-inv (allKind shr L′) e′)) (lookup-rel M σ Γ r inv t)
 
 args-sim : (M : List Var) (σ : Env Loan) (Γ : TEnv) (as : List Arg)
            {Ls : List (List Loan)} → Inv M σ Γ → trackArgs M Γ as ≡ just Ls →
@@ -688,7 +703,9 @@ evalR-sim ρ M σ Γ (borrow k x)   inv w r3 t =
   borrow-good M x k
     (∧-l _ _ (fst (when-inv (not (mem x M) ∧ okBorrow k x Γ) t)))
     (snd (when-inv (not (mem x M) ∧ okBorrow k x Γ) t))
-evalR-sim ρ M σ Γ (copy r)       inv w r3 t = lookup-rel M σ Γ r inv t
+evalR-sim ρ M σ Γ (copy k r)     inv w r3 t with bind-inv (lookup r Γ) _ t
+... | L′ , t′ , u =
+  Good-to (snd (when-inv (allKind k L′) u)) (lookup-rel M σ Γ r inv t′)
 evalR-sim ρ M σ Γ (reborrow k r) inv w () t
 evalR-sim ρ M σ Γ (proj t′)      inv () r3 t
 evalR-sim ρ M σ Γ (call b as)    inv w r3 t
@@ -857,7 +874,7 @@ S10-tracked = refl
 
 -- U-A2 (class A):  let r = &a; let t = (r, 0); consume(a); *(t.0)
 UA2-P : Prog                                  -- the point P: after `let t`
-UA2-P = letref r (borrow shr a) ∷ lettup t (copy r) ∷ expire r ∷ []
+UA2-P = letref r (borrow shr a) ∷ lettup t (copy shr r) ∷ expire r ∷ []
 
 UA2 : Prog
 UA2 = UA2-P ++ (consume a ∷ deref t ∷ [])
@@ -1004,3 +1021,338 @@ D19-stuck ρ with ρ 0
 
 D19-rejected : chk initC D19 ≡ nothing
 D19-rejected = refl
+
+------------------------------------------------------------------------
+-- (e) D+R4, and the three obligations stated separately
+--
+-- After #847's U-G1 (`let r = &mut x; let r2 = r;` leaves two usable
+-- exclusive references) the ADR's surviving cut is D plus
+--   R4: an exclusive reference is not copyable.
+-- U-G1 is not a provenance failure: G holds for it (`UG1-G`).  So the
+-- obligations are separate:
+--   (i)   provenance inclusion      — `G-holds` above, needs D only;
+--   (ii)  exclusivity               — `exclusivity` below, needs D and R4;
+--   (iii) rejection                 — `stuck-rejected` above and
+--                                     `aliasing-rejected` below.
+
+R4R : RExp → Set
+R4R (borrow k x)     = ⊤
+R4R (copy shr r)     = ⊤
+R4R (copy mut r)     = ⊥
+R4R (reborrow k r)   = ⊤
+R4R (proj t)         = ⊤
+R4R (call b as)      = ⊤
+R4R (choose c e₁ e₂) = R4R e₁ × R4R e₂
+
+R4S : Stmt → Set
+R4S (letref r e)     = R4R e
+R4S (lettup t e)     = R4R e
+R4S (assign r e)     = R4R e
+R4S (assignif c r e) = R4R e
+R4S (consume x)      = ⊤
+R4S (deref r)        = ⊤
+R4S (expire r)       = ⊤
+
+R4 : Prog → Set
+R4 []      = ⊤
+R4 (s ∷ p) = R4S s × R4 p
+
+-- (ii) as a property of the store of usable references.  A reference is
+-- compatible with the ones bound before it when: if it is exclusive, none of
+-- them is on its place; if it is shared, none of them is exclusive on its
+-- place.  `Excl` asks this of every reference, so any two usable references
+-- to one place are both shared.
+FreeH : Var → Env Loan → Set
+FreeH x []            = ⊤
+FreeH x ((r , v) ∷ σ) = ((x == owner v) ≡ false) × FreeH x σ
+
+NoMutH : Var → Env Loan → Set
+NoMutH x []            = ⊤
+NoMutH x ((r , v) ∷ σ) = (isZero (hit mut x v) ≡ true) × NoMutH x σ
+
+Compat : Loan → Env Loan → Set
+Compat (loan x shr) σ = NoMutH x σ
+Compat (loan x mut) σ = FreeH x σ
+
+Excl : Env Loan → Set
+Excl []            = ⊤
+Excl ((r , v) ∷ σ) = Compat v σ × Excl σ
+
+⊥-elim : {A : Set} → ⊥ → A
+⊥-elim ()
+
+==-sym : (m n : ℕ) → (m == n) ≡ (n == m)
+==-sym zero    zero    = refl
+==-sym zero    (suc n) = refl
+==-sym (suc m) zero    = refl
+==-sym (suc m) (suc n) = ==-sym m n
+
+∈-miss : (x : Var) (L : List Loan) {v : Loan} → v ∈ L →
+         isZero (cntL shr x L) ≡ true → isZero (cntL mut x L) ≡ true →
+         (x == owner v) ≡ false
+∈-miss x []      ()
+∈-miss x (m ∷ L) (inl refl) zs zm =
+  hit-miss x m (fst (zero-+ (hit shr x m) _ zs)) (fst (zero-+ (hit mut x m) _ zm))
+∈-miss x (m ∷ L) (inr i)    zs zm =
+  ∈-miss x L i (snd (zero-+ (hit shr x m) _ zs)) (snd (zero-+ (hit mut x m) _ zm))
+
+∈-nomut : (x : Var) (L : List Loan) {v : Loan} → v ∈ L →
+          isZero (cntL mut x L) ≡ true → isZero (hit mut x v) ≡ true
+∈-nomut x []      ()
+∈-nomut x (m ∷ L) (inl refl) zm = fst (zero-+ (hit mut x m) _ zm)
+∈-nomut x (m ∷ L) (inr i)    zm = ∈-nomut x L i (snd (zero-+ (hit mut x m) _ zm))
+
+-- Zero counts in the checker's state mean no usable reference is there.
+free-held : (M : List Var) (x : Var) (σ : Env Loan) (Γ : TEnv) → Inv M σ Γ →
+            isZero (cnt shr x Γ) ≡ true → isZero (cnt mut x Γ) ≡ true → FreeH x σ
+free-held M x []            []             inv zs zm = tt
+free-held M x []            (_ ∷ _)        ()
+free-held M x (_ ∷ _)       []             ()
+free-held M x ((r , v) ∷ σ) ((r′ , L) ∷ Γ) (e , i , l , inv) zs zm =
+  ∈-miss x L i (fst (zero-+ (cntL shr x L) _ zs)) (fst (zero-+ (cntL mut x L) _ zm)) ,
+  free-held M x σ Γ inv (snd (zero-+ (cntL shr x L) _ zs)) (snd (zero-+ (cntL mut x L) _ zm))
+
+nomut-held : (M : List Var) (x : Var) (σ : Env Loan) (Γ : TEnv) → Inv M σ Γ →
+             isZero (cnt mut x Γ) ≡ true → NoMutH x σ
+nomut-held M x []            []             inv zm = tt
+nomut-held M x []            (_ ∷ _)        ()
+nomut-held M x (_ ∷ _)       []             ()
+nomut-held M x ((r , v) ∷ σ) ((r′ , L) ∷ Γ) (e , i , l , inv) zm =
+  ∈-nomut x L i (fst (zero-+ (cntL mut x L) _ zm)) ,
+  nomut-held M x σ Γ inv (snd (zero-+ (cntL mut x L) _ zm))
+
+shr-only : (L : List Loan) {y : Var} → allKind shr L ≡ true → loan y mut ∈ L → ⊥
+shr-only []      a ()
+shr-only (m ∷ L) a (inr i)    = shr-only L (∧-r (isKind shr m) _ a) i
+shr-only (m ∷ L) a (inl refl) = false≢true a
+
+FreeH-lookup : (z : Var) (σ : Env Loan) (r : Var) {u : Loan} → FreeH z σ →
+               lookup r σ ≡ just u → (z == owner u) ≡ false
+FreeH-lookup z []            r f ()
+FreeH-lookup z ((s , w) ∷ σ) r {u} (f , fs) e with r == s
+... | true  = subst (λ u′ → (z == owner u′) ≡ false) (just-inj e) f
+... | false = FreeH-lookup z σ r fs e
+
+-- A usable shared reference to y means no usable exclusive one to y.
+held-here : (y : Var) (σ : Env Loan) (w : Loan) → w ≡ loan y shr → Compat w σ →
+            (isZero (hit mut y w) ≡ true) × NoMutH y σ
+held-here y σ w refl c = refl , c
+
+newer-ok : (y : Var) (σ : Env Loan) (r : Var) (w : Loan) → Compat w σ →
+           lookup r σ ≡ just (loan y shr) → isZero (hit mut y w) ≡ true
+newer-ok y σ r (loan z shr) c e = refl
+newer-ok y σ r (loan z mut) c e =
+  cong (λ b → isZero (b2n b)) (trans (==-sym y z) (FreeH-lookup z σ r c e))
+
+held-shr-nomut : (σ : Env Loan) (r : Var) (y : Var) → Excl σ →
+                 lookup r σ ≡ just (loan y shr) → NoMutH y σ
+held-shr-nomut []            r y ex ()
+held-shr-nomut ((s , w) ∷ σ) r y (c , ex) e with r == s
+... | true  = held-here y σ w (just-inj e) c
+... | false = newer-ok y σ r w c e , held-shr-nomut σ r y ex e
+
+-- R4 at work: a copy of a reference whose set is all-shared is compatible.
+ref-compat : (M : List Var) (σ : Env Loan) (Γ : TEnv) (r : Var) {L : List Loan}
+             (v : Loan) → Inv M σ Γ → Excl σ → lookup r Γ ≡ just L →
+             allKind shr L ≡ true → lookup r σ ≡ just v → Compat v σ
+ref-compat M σ Γ r (loan y shr) inv ex t a e = held-shr-nomut σ r y ex e
+ref-compat M σ Γ r {L} (loan y mut) inv ex t a e with lookup-rel′ M σ Γ r inv e
+... | L′ , t′ , i =
+  ⊥-elim (shr-only L a (subst (λ K → loan y mut ∈ K) (just-inj (trans (sym t′) t)) i))
+
+AllC : Env Loan → List Loan → Set
+AllC σ []       = ⊤
+AllC σ (v ∷ vs) = Compat v σ × AllC σ vs
+
+arg-compat : (M : List Var) (σ : Env Loan) (Γ : TEnv) (a′ : Arg) {L : List Loan}
+             {v : Loan} → Inv M σ Γ → Excl σ → trackArg M Γ a′ ≡ just L →
+             evalArg M σ a′ ≡ just v → Compat v σ
+arg-compat M σ Γ (own x) {v = v} inv ex t e =
+  subst (λ u → Compat u σ) (just-inj (snd (when-inv (not (mem x M)) e)))
+    (nomut-held M x σ Γ inv
+      (∧-r (not (mem x M)) _ (fst (when-inv (not (mem x M) ∧ noMut x Γ) t))))
+arg-compat M σ Γ (byref r) {v = v} inv ex t e with bind-inv (lookup r Γ) _ t
+... | L′ , t′ , u = ref-compat M σ Γ r v inv ex t′ (fst (when-inv (allKind shr L′) u)) e
+
+args-compat : (M : List Var) (σ : Env Loan) (Γ : TEnv) (as : List Arg)
+              {Ls : List (List Loan)} {vs : List Loan} → Inv M σ Γ → Excl σ →
+              trackArgs M Γ as ≡ just Ls → evalArgs M σ as ≡ just vs → AllC σ vs
+args-compat M σ Γ []        inv ex t e = subst (AllC σ) (just-inj e) tt
+args-compat M σ Γ (a′ ∷ as) inv ex t e
+  with bind-inv (trackArg M Γ a′) _ t | bind-inv (evalArg M σ a′) _ e
+... | L , ta , t₁ | v , ea , e₁
+  with bind-inv (trackArgs M Γ as) _ t₁ | bind-inv (evalArgs M σ as) _ e₁
+... | Ls′ , tas , t₂ | vs′ , eas , e₂ =
+  subst (AllC σ) (just-inj e₂)
+    (arg-compat M σ Γ a′ inv ex ta ea , args-compat M σ Γ as inv ex tas eas)
+
+nth-compat : (σ : Env Loan) (i : ℕ) (vs : List Loan) {v : Loan} → AllC σ vs →
+             nth i vs ≡ just v → Compat v σ
+nth-compat σ i       []       ac ()
+nth-compat σ zero    (u ∷ vs) (c , ac) e = subst (λ w → Compat w σ) (just-inj e) c
+nth-compat σ (suc i) (u ∷ vs) (c , ac) e = nth-compat σ i vs ac e
+
+F-compat : (ρ : Oracle) (σ : Env Loan) (b′ : FBody) (vs : List Loan) {v : Loan} →
+           R1F b′ → AllC σ vs → runF ρ b′ vs ≡ just v → Compat v σ
+F-compat ρ σ (ret i)         vs w ac e = nth-compat σ i vs ac e
+F-compat ρ σ (retwrap i)     vs () ac e
+F-compat ρ σ (retif c b₁ b₂) vs (w₁ , w₂) ac e with ρ c
+... | true  = F-compat ρ σ b₁ vs w₁ ac e
+... | false = F-compat ρ σ b₂ vs w₂ ac e
+
+evalR-compat : (ρ : Oracle) (M : List Var) (σ : Env Loan) (Γ : TEnv) (e : RExp)
+               {L : List Loan} {v : Loan} → Inv M σ Γ → Excl σ →
+               R1R e → R3R e → R4R e → trackR M Γ e ≡ just L →
+               evalR ρ M σ e ≡ just v → Compat v σ
+evalR-compat ρ M σ Γ (borrow shr x) inv ex w r3 r4 t e =
+  subst (λ u → Compat u σ) (just-inj (snd (when-inv (not (mem x M)) e)))
+    (nomut-held M x σ Γ inv
+      (∧-r (not (mem x M)) _ (fst (when-inv (not (mem x M) ∧ noMut x Γ) t))))
+evalR-compat ρ M σ Γ (borrow mut x) inv ex w r3 r4 t e =
+  subst (λ u → Compat u σ) (just-inj (snd (when-inv (not (mem x M)) e)))
+    (free-held M x σ Γ inv
+      (∧-l _ _ (∧-r (not (mem x M)) _ (fst (when-inv (not (mem x M) ∧ free x Γ) t))))
+      (∧-r _ _ (∧-r (not (mem x M)) _ (fst (when-inv (not (mem x M) ∧ free x Γ) t)))))
+evalR-compat ρ M σ Γ (copy shr r) {v = v} inv ex w r3 r4 t e
+  with bind-inv (lookup r Γ) _ t
+... | L′ , t′ , u = ref-compat M σ Γ r v inv ex t′ (fst (when-inv (allKind shr L′) u)) e
+evalR-compat ρ M σ Γ (copy mut r)   inv ex w r3 () t e
+evalR-compat ρ M σ Γ (reborrow k r) inv ex w () r4 t e
+evalR-compat ρ M σ Γ (proj t′)      inv ex () r3 r4 t e
+evalR-compat ρ M σ Γ (call b′ as)   inv ex w r3 r4 t e
+  with bind-inv (trackArgs M Γ as) _ t | bind-inv (evalArgs M σ as) _ e
+... | Ls , ta , _ | vs , ea , rf =
+  F-compat ρ σ b′ vs w (args-compat M σ Γ as inv ex ta ea) rf
+evalR-compat ρ M σ Γ (choose c e₁ e₂) inv ex (w₁ , w₂) (p₁ , p₂) (q₁ , q₂) t e
+  with bind-inv (trackR M Γ e₁) _ t
+... | L₁ , t₁ , u with bind-inv (trackR M Γ e₂) _ u
+... | L₂ , t₂ , _ with ρ c
+... | true  = evalR-compat ρ M σ Γ e₁ inv ex w₁ p₁ q₁ t₁ e
+... | false = evalR-compat ρ M σ Γ e₂ inv ex w₂ p₂ q₂ t₂ e
+
+Compat-remove : (v : Loan) (σ : Env Loan) (r : Var) → Compat v σ → Compat v (remove r σ)
+FreeH-remove  : (x : Var) (σ : Env Loan) (r : Var) → FreeH x σ → FreeH x (remove r σ)
+NoMutH-remove : (x : Var) (σ : Env Loan) (r : Var) → NoMutH x σ → NoMutH x (remove r σ)
+
+FreeH-remove x []            r f = tt
+FreeH-remove x ((s , w) ∷ σ) r (f , fs) with r == s
+... | true  = fs
+... | false = f , FreeH-remove x σ r fs
+
+NoMutH-remove x []            r f = tt
+NoMutH-remove x ((s , w) ∷ σ) r (f , fs) with r == s
+... | true  = fs
+... | false = f , NoMutH-remove x σ r fs
+
+Compat-remove (loan x shr) σ r c = NoMutH-remove x σ r c
+Compat-remove (loan x mut) σ r c = FreeH-remove x σ r c
+
+Excl-remove : (σ : Env Loan) (r : Var) → Excl σ → Excl (remove r σ)
+Excl-remove []            r ex = tt
+Excl-remove ((s , w) ∷ σ) r (c , ex) with r == s
+... | true  = ex
+... | false = Compat-remove w σ r c , Excl-remove σ r ex
+
+step-excl : (ρ : Oracle) (M : List Var) (σ : Env Loan) (Γ : TEnv) (s : Stmt)
+            {M′ M″ : List Var} {Γ′ : TEnv} {σ′ : Env Loan} →
+            Inv M σ Γ → Excl σ → DS s → R4S s →
+            check (M , Γ) s ≡ just (M′ , Γ′) →
+            step ρ (M , σ) s ≡ just (M″ , σ′) → Excl σ′
+step-excl ρ M σ Γ (lettup t e)     inv ex ((() , _) , _) r4 c st
+step-excl ρ M σ Γ (assign r e)     inv ex (_ , () , _) r4 c st
+step-excl ρ M σ Γ (assignif b′ r e) inv ex (_ , () , _) r4 c st
+step-excl ρ M σ Γ (letref r e)     inv ex ((_ , w) , _ , r3) r4 c st
+  with bind-inv (trackR M Γ e) _ c | bind-inv (evalR ρ M σ e) _ st
+... | L , t , _ | v , ev , st′ with state-inv st′
+... | _ , refl = evalR-compat ρ M σ Γ e inv ex w r3 r4 t ev , ex
+step-excl ρ M σ Γ (consume x)      inv ex d r4 c st
+  with state-inv (snd (when-inv (not (mem x M)) st))
+... | _ , refl = ex
+step-excl ρ M σ Γ (deref r)        inv ex d r4 c st
+  with bind-inv (lookup r σ) _ st
+... | v , ev , st′ with state-inv (snd (when-inv (alive M v) st′))
+... | _ , refl = ex
+step-excl ρ M σ Γ (expire r)       inv ex d r4 c st
+  with bind-inv (lookup r σ) _ st
+... | v , ev , st′ with state-inv st′
+... | _ , refl = Excl-remove σ r ex
+
+run-excl : (ρ : Oracle) (p : Prog) (M : List Var) (σ : Env Loan) (Γ : TEnv)
+           {M′ : List Var} {Γ′ : TEnv} → Inv M σ Γ → Excl σ → D p → R4 p →
+           chk (M , Γ) p ≡ just (M′ , Γ′) →
+           Σ (Env Loan) (λ σ′ → (run ρ (M , σ) p ≡ just (M′ , σ′)) × Excl σ′)
+run-excl ρ []      M σ Γ inv ex d r4 c with state-inv c
+... | refl , refl = σ , refl , ex
+run-excl ρ (s ∷ p) M σ Γ inv ex (ds , d) (r4s , r4) c
+  with bind-inv (check (M , Γ) s) _ c
+... | (M₁ , Γ₁) , cs , c′ with step-sim ρ M σ Γ s inv ds cs
+... | σ₁ , es , inv₁
+  with run-excl ρ p M₁ σ₁ Γ₁ inv₁ (step-excl ρ M σ Γ s inv ex ds r4s cs es) d r4 c′
+... | σ′ , er , ex′ = σ′ , bind-intro es er , ex′
+
+-- (ii) EXCLUSIVITY.  After any execution of an accepted D+R4 program, two
+-- usable references to one place are both shared.
+exclusivity : (p : Prog) → D p → R4 p → {M : List Var} {Γ : TEnv} →
+              chk initC p ≡ just (M , Γ) → (ρ : Oracle) →
+              Σ (Env Loan) (λ σ → (run ρ init p ≡ just (M , σ)) × Excl σ)
+exclusivity p d r4 c ρ = run-excl ρ p [] [] [] tt tt d r4 c
+
+-- (iii) REJECTION, the half for (ii): a D+R4 program some execution of which
+-- reaches a store that is not exclusive is rejected.  (`stuck-rejected` is
+-- the half for use after move.)
+aliasing-rejected : (p : Prog) → D p → R4 p → (ρ : Oracle) {s : Store} →
+                    run ρ init p ≡ just s → ¬ Excl (snd s) → chk initC p ≡ nothing
+aliasing-rejected p d r4 ρ {s} h nx with maybe-case (chk initC p)
+... | inl e = e
+... | inr ((M , Γ) , e) with exclusivity p d r4 e ρ
+... | σ , er , ex =
+  ⊥-elim (nx (subst (λ s′ → Excl (snd s′)) (sym (just-inj (trans (sym h) er))) ex))
+
+-- U-G1 (#847, the 16th):  let r = &mut x; let r2 = r;   (then *r2 = …; *r = …)
+UG1 : Prog
+UG1 = letref r (borrow mut a) ∷ letref r₂ (copy mut r) ∷ []
+
+UG1-D : D UG1                                 -- it passes R1, R2 and R3
+UG1-D = ((tt , tt) , tt , tt) , ((tt , tt) , tt , tt) , tt
+
+UG1-not-R4 : ¬ R4 UG1                         -- R4: an exclusive reference is copied
+UG1-not-R4 (_ , () , _)
+
+UG1-accepted : chk initC UG1
+               ≡ just ([] , (r₂ , loan a mut ∷ []) ∷ (r , loan a mut ∷ []) ∷ [])
+UG1-accepted = refl
+
+UG1-run : (ρ : Oracle) → run ρ init UG1
+          ≡ just ([] , (r₂ , loan a mut) ∷ (r , loan a mut) ∷ [])
+UG1-run ρ = refl
+
+UG1-not-Excl : ¬ Excl ((r₂ , loan a mut) ∷ (r , loan a mut) ∷ [])
+UG1-not-Excl ((() , _) , _)
+
+-- It is NOT a provenance failure: G holds, because U-G1 is in D.
+UG1-G : G UG1
+UG1-G = G-holds UG1 UG1-D
+
+-- K-4, the control:  let r = &mut x; let r2 = &mut x;
+K4 : Prog
+K4 = letref r (borrow mut a) ∷ letref r₂ (borrow mut a) ∷ []
+
+K4-rejected : chk initC K4 ≡ nothing
+K4-rejected = refl
+
+-- A D+R4 program that is accepted, so (ii) is not vacuous:
+--   let r = &a; let r2 = r; (both usable)
+S12 : Prog
+S12 = letref r (borrow shr a) ∷ letref r₂ (copy shr r) ∷ deref r ∷ deref r₂ ∷ []
+
+S12-accepted : chk initC S12
+               ≡ just ([] , (r₂ , loan a shr ∷ []) ∷ (r , loan a shr ∷ []) ∷ [])
+S12-accepted = refl
+
+-- D-01, D-06 and D-19 above use only shared references, so they are in D+R4
+-- too.  R4 does not touch the three production holes they record.
+D01-R4 : R4 D01
+D01-R4 = tt , tt , tt , tt , tt , tt
+
+D19-R4 : R4 D19
+D19-R4 = tt , tt , tt , tt

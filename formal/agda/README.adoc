@@ -28,7 +28,7 @@ file, checked from this directory.
 | `BorrowProvenance.agda`
 | *Experiment* (#553, ADR-028 option G): on a toy reference calculus, the
   checker's tracked loan set contains the provenance fibre for every program
-  in the second-class cut D
+  in the second-class cut D; exclusivity and rejection for D+R4
 | Checks clean under the canonical flags on Agda 2.6.3. A toy model, not
   `lib/borrow.ml`. No Rocq or Lean leg, no receipt: `ungraded`. Record:
   `BORROW-PROVENANCE-EXPERIMENT.adoc`.
