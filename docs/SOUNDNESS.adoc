@@ -4,7 +4,7 @@
 // Freshness stamp — a real main-ancestor commit (survives squash-merge); advance
 // it (and --reseal) in any change that touches a soundness path. See "Keeping
 // this honest" and tools/check-soundness-ledger.sh (property 4).
-:ground-truth-sha: c2a5493
+:ground-truth-sha: 0cf73b2
 :ground-truth-date: 2026-12-01
 :stamp-verified-by: tools/check-soundness-ledger.sh
 :toc: macro
@@ -239,6 +239,15 @@ this reason until impl methods get distinct names.
 | `test_801_impl_methods_refused` (the AOT smoke pins `traits.affine`'s refusal
 in `expected_refusals`).
 
+| #826
+| A block's `let` bindings end with the block in the type checker, as they
+already did in the resolver. `let x = "s"; if c { let x = 1; } x + 1` used
+to type-check as an `Int` and return the string `"s1"` at run time; it is now
+a type error, and an outer binding's type is back after any block.
+| `fixed`
+| `test/test_block_scope.ml` (if, bare and while blocks; the converse; a
+builtin shadowed in a block; the inner binding in scope).
+
 | #838
 | On core wasm a local (parameter, let-bound closure) shadows a top-level
 function of the same name, as on the interpreter and Bun-ESM. The generic call
@@ -252,6 +261,24 @@ function compiled before its closure signature existed emit invalid wasm.
 | `test/test_wasm_call_resolution.ml` (`test_wasm_param_shadows_fn`,
 `test_wasm_let_shadows_fn`, `test_wasm_unshadowed_fn_still_direct`,
 `test_wasm_call_indirect_type_interned` — all four fail on `ee211d3`)
+
+| #836
+| On core wasm a function the program defines is called even when it is named
+like a compiler intrinsic, as on the interpreter and Bun-ESM. The intrinsic
+arms of `gen_expr`'s call dispatch matched the callee by spelling, so
+`fn string_sub(s: String, a: Int, b: Int) -> Int { 7 }` was never called: the
+intrinsic ran and the program printed a heap pointer (1024). All 26 arms
+(28 names) now dispatch on `intrinsic_callee`, which is empty for a name the
+program binds: a `fn` with a body or a `const` (here or imported), or a
+local. A name that is only declared (`extern fn`) keeps its lowering, so the
+WASI lowerings are unchanged. The calls that elaboration makes for `show` on
+Int and `slice` on a String are now named `__builtin:…`, which no program can
+write, so a user `int_to_string` / `string_slice` does not capture them.
+| `fixed`
+| `test/test_intrinsic_shadow.ml` (each name on the interpreter, Bun-ESM and
+core wasm; every wasm case fails on `4248912`. Also: an `extern fn` in scope
+keeps the lowering; the lowerings still run; `show`/`slice` are not captured;
+a local and an imported definition win)
 |===
 
 == Still open — read before claiming "sound"

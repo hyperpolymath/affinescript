@@ -28,6 +28,7 @@ let () =
       ("TW L13 isolation (#10)", Test_tw_isolation.tests);
       ("Qualified paths (#228, ADR-014)", Test_qualified_paths.tests);
       ("Generic enum kinds", Test_generic_enum_kinds.tests);
+      ("Block-scoped let in the type checker", Test_block_scope.tests);
       ("Module search path ($AFFINESCRIPT_PATH)", Test_module_search_path.tests);
       ("Module root, decl match, flattening, interp binops, Bun-ESM return-in-arm", Test_module_root_flatten.tests);
       ("Record update + imported types", Test_records_and_imports.tests);
@@ -39,6 +40,7 @@ let () =
       ("Same cube: faces compile alike (#601)", Test_same_cube.tests);
       ("float_to_string format (#643)", Test_float_format.tests);
       ("Wasm call resolution", Test_wasm_call_resolution.tests);
+      ("User fn named like an intrinsic (#836)", Test_intrinsic_shadow.tests);
       ("ESM runtime pruning", Test_runtime_prune.tests);
       ("Stdlib algebraic laws (batch 1)", Test_stdlib_laws.tests);
       ("Solo CESK (VM M1, ADR-0025)", Test_solo_cesk.tests);

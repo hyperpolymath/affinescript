@@ -848,8 +848,10 @@ let reset_float_heap_sites () : unit = float_heap_sites := []
     the instantiated function type at that call. After checking, the first
     parameter of that type is the argument's type, so
     {!elaborate_string_concat} can pick a monomorphic lowering:
-    `slice` on a String becomes `string_slice`; `show` on Int becomes
-    `int_to_string`, on Bool an if over two literals. Same physical-identity
+    `slice` on a String becomes `__builtin:string_slice`; `show` on Int
+    becomes `__builtin:int_to_string` (names no program can write, so its own
+    `string_slice` / `int_to_string` cannot capture them, #836); on Bool an if
+    over two literals. Same physical-identity
     discipline as {!string_concat_sites}. *)
 let poly_builtin_sites : (expr * ty) list ref = ref []
 
@@ -1594,7 +1596,27 @@ and block_always_diverges (blk : block) : bool =
     | _ -> false
     end
 
+(* A block is a scope: the names its `let`s bind end with it. Without the
+   restore, a block-local `let x = 1` replaced the type of an outer `x` for
+   the rest of the function, so `let x = "s"; if c { let x = 1; } x + 1` was
+   accepted as an [Int] and returned "s1" at run time. *)
 and synth_block (ctx : context) (blk : block) : ty result =
+  let names =
+    List.sort_uniq compare
+      (List.concat_map (function
+         | StmtLet { sl_pat; _ } -> pattern_binders sl_pat
+         | _ -> []) blk.blk_stmts)
+  in
+  let saved = List.map (fun n -> (n, Hashtbl.find_opt ctx.name_types n)) names in
+  let restore () =
+    List.iter (fun (n, sc) ->
+      match sc with
+      | Some sc -> Hashtbl.replace ctx.name_types n sc
+      | None -> Hashtbl.remove ctx.name_types n) saved
+  in
+  Fun.protect ~finally:restore (fun () -> synth_block_body ctx blk)
+
+and synth_block_body (ctx : context) (blk : block) : ty result =
   (* Type-check each statement for side effects *)
   let* () = List.fold_left (fun acc stmt ->
     let* () = acc in
@@ -1767,8 +1789,10 @@ let elab_poly_builtin (id : ident) (fty : ty) (args : expr list) : expr =
   let arg_ty = match repr fty with TArrow (a, _, _, _) -> Some (repr a) | _ -> None in
   let call name = ExprApp (ExprVar { id with name }, args) in
   match id.name, arg_ty, args with
-  | "slice", Some (TCon "String"), _ -> call "string_slice"
-  | "show", Some (TCon "Int"), _ -> call "int_to_string"
+  (* #836: `__builtin:` names cannot be written in source, so a program's
+     own `string_slice` / `int_to_string` never captures these calls. *)
+  | "slice", Some (TCon "String"), _ -> call "__builtin:string_slice"
+  | "show", Some (TCon "Int"), _ -> call "__builtin:int_to_string"
   | "show", Some (TCon "Bool"), [b] ->
     ExprIf { ei_cond = b;
              ei_then = ExprLit (LitString ("true", id.span));

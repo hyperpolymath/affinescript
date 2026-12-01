@@ -250,13 +250,12 @@ cause is not established.
 refusal. It now lowers the three primitives above.
 . *The interpreter's `println` shows a `String` as an escaped OCaml literal*
 (`"\195\169"`, with quotes), while the other backends print the text.
-. *Core wasm ignores a user function that shadows an older intrinsic.* With
-`fn string_sub(s: String, a: Int, b: Int) -> Int { 7 }`, a call
-`string_sub("x", 0, 1)` prints `7` on the interpreter and Bun ESM, but on wasm
-the built-in lowering runs instead and the program prints a heap pointer
-(`1024`). The intrinsic arms in `lib/codegen.ml` match by name and do not check
-for a user binding. The three Unicode primitives here are guarded by
-`user_binds` and fall through to the user's function, and
-`test/test_unicode_octets.ml` pins that on every backend. The older arms are
-left alone: some of them deliberately intercept stdlib `extern fn`s, so a
-blanket guard needs its own audit.
+. *Core wasm ignored a user function that shadows an intrinsic. Fixed by #841
+(#836).* With `fn string_sub(s: String, a: Int, b: Int) -> Int { 7 }`, a call
+`string_sub("x", 0, 1)` printed `7` on the interpreter and Bun ESM, but a heap
+pointer (`1024`) on wasm. Every name-matched arm in `lib/codegen.ml` now
+dispatches on `intrinsic_callee`, which skips the intrinsic when the program
+defines the name (a `fn` with a body, or a `const`), while the deliberate WASI
+lowerings of stdlib `extern fn`s still apply. The three Unicode primitives here
+go through the same dispatch and are covered by `test/test_intrinsic_shadow.ml`
+and `test/test_unicode_octets.ml` on every backend.
