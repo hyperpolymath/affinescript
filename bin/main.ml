@@ -306,17 +306,16 @@ let eval_file face json path =
       | Error (e, span) ->
         add (Affinescript.Json_output.of_resolve_error e span)
       | Ok (resolve_ctx, type_ctx) ->
-        let type_ctx = { type_ctx with symbols = resolve_ctx.symbols } in
-        (* Register builtins (print, int_to_string, tea_run, etc.) before type-checking *)
-        Affinescript.Typecheck.register_builtins type_ctx;
-        (match List.fold_left (fun acc decl ->
-          match acc with
-          | Error _ as e -> e
-          | Ok () -> Affinescript.Typecheck.check_decl type_ctx decl
-        ) (Ok ()) prog.prog_decls with
+        (* The same type-checking entry as `check` and `compile` (#833). `eval`
+           used to fold [Typecheck.check_decl] itself, without the pass that
+           pre-registers every top-level signature, so it rejected forward
+           and mutual references that `compile` accepts. *)
+        (match Affinescript.Typecheck.check_program
+                 ~import_types:type_ctx.Affinescript.Typecheck.name_types
+                 resolve_ctx.symbols prog with
         | Error e ->
           add (Affinescript.Json_output.of_type_error e)
-        | Ok () ->
+        | Ok _type_ctx ->
           (* Stage 1: QTT quantity enforcement *)
           (match Affinescript.Quantity.check_program_quantities prog with
           | Error (err, span) ->
@@ -354,19 +353,18 @@ let eval_file face json path =
           (Affinescript.Face.format_resolve_error face e);
         `Error (false, "Resolution error")
       | Ok (resolve_ctx, type_ctx) ->
-        let type_ctx = { type_ctx with symbols = resolve_ctx.symbols } in
-        (* Register builtins (print, int_to_string, tea_run, etc.) before type-checking *)
-        Affinescript.Typecheck.register_builtins type_ctx;
-        (match List.fold_left (fun acc decl ->
-          match acc with
-          | Error _ as e -> e
-          | Ok () -> Affinescript.Typecheck.check_decl type_ctx decl
-        ) (Ok ()) prog.prog_decls with
+        (* The same type-checking entry as `check` and `compile` (#833). `eval`
+           used to fold [Typecheck.check_decl] itself, without the pass that
+           pre-registers every top-level signature, so it rejected forward
+           and mutual references that `compile` accepts. *)
+        (match Affinescript.Typecheck.check_program
+                 ~import_types:type_ctx.Affinescript.Typecheck.name_types
+                 resolve_ctx.symbols prog with
         | Error e ->
           Format.eprintf "@[<v>%s@]@."
             (Affinescript.Face.format_type_error face e);
           `Error (false, "Type error")
-        | Ok () ->
+        | Ok _type_ctx ->
           (* Stage 1: QTT quantity enforcement *)
           (match Affinescript.Quantity.check_program_quantities prog with
           | Error (err, _span) ->

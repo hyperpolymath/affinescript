@@ -303,6 +303,8 @@ let of_eval_error (e : Value.eval_error) : diagnostic =
       "E0799", Printf.sprintf "Runtime error: %s" msg
     | Value.PerformEffect (name, _args) ->
       "E0710", Printf.sprintf "Unhandled effect: %s" name
+    | Value.EarlyReturn _ ->
+      "E0711", "`return` outside a function body"
   in
   {
     severity = Error;

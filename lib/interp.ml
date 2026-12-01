@@ -90,6 +90,13 @@ let rec match_pattern (pat : pattern) (v : value) : (string * value) list result
     let* bindings = match_pattern pat v in
     Ok ((id.name, v) :: bindings)
 
+(** Storage named by the left-hand side of an assignment; see
+    [resolve_place]. *)
+type place = {
+  pl_read : unit -> value result;
+  pl_write : value -> unit result;
+}
+
 (** Evaluate an expression *)
 let rec eval (env : env) (expr : expr) : value result =
   match expr with
@@ -100,7 +107,7 @@ let rec eval (env : env) (expr : expr) : value result =
   | ExprLet lb ->
     let* rhs_val = eval env lb.el_value in
     let* bindings = match_pattern lb.el_pat rhs_val in
-    let env' = extend_env_list bindings env in
+    let env' = bind_let ~mut:lb.el_mut bindings env in
     begin match lb.el_body with
       | Some body -> eval env' body
       | None -> Ok VUnit
@@ -124,7 +131,7 @@ let rec eval (env : env) (expr : expr) : value result =
     Ok (VClosure {
       cl_params = lam.elam_params;
       cl_body = lam.elam_body;
-      cl_env = env;
+      cl_env = ref env;
     })
 
   | ExprApp (func, args) ->
@@ -260,10 +267,15 @@ let rec eval (env : env) (expr : expr) : value result =
     eval_block env blk
 
   | ExprReturn e_opt ->
-    begin match e_opt with
+    (* `return` leaves the enclosing function, not just the enclosing
+       expression: unwind to [apply_function], which turns [EarlyReturn] back
+       into the call's result. Before #833 this arm evaluated to its operand
+       and execution carried on, so `if c { return 1; } 2` yielded 2. *)
+    let* v = match e_opt with
       | Some e -> eval env e
       | None -> Ok VUnit
-    end
+    in
+    Error (EarlyReturn v)
 
   | ExprVariant (type_id, variant_id) ->
     (* Type::Variant syntax - just the variant constructor without payload *)
@@ -507,16 +519,29 @@ and eval_stmt (env : env) (stmt : stmt) : env result =
   | StmtLet sl ->
     let* rhs_val = eval env sl.sl_value in
     let* bindings = match_pattern sl.sl_pat rhs_val in
-    Ok (extend_env_list bindings env)
+    Ok (bind_let ~mut:sl.sl_mut bindings env)
 
   | StmtExpr e ->
     let* _ = eval env e in
     Ok env
 
-  | StmtAssign (lhs, _op, rhs) ->
-    let* lhs_val = eval env lhs in
-    let* rhs_val = eval env rhs in
-    let* () = assign lhs_val rhs_val in
+  | StmtAssign (lhs, op, rhs) ->
+    (* Source order, as the JS backends do: resolve the place (evaluating the
+       subexpressions of the left-hand side), read it for a compound
+       operator, evaluate the right-hand side, then write. *)
+    let* place = resolve_place env lhs in
+    let* new_val = match op with
+      | AssignEq -> eval env rhs
+      | AssignAdd | AssignSub | AssignMul | AssignDiv ->
+        let* old_val = place.pl_read () in
+        let* rhs_val = eval env rhs in
+        let binop = match op with
+          | AssignAdd -> OpAdd | AssignSub -> OpSub
+          | AssignMul -> OpMul | AssignDiv | AssignEq -> OpDiv
+        in
+        eval_binop binop old_val rhs_val
+    in
+    let* () = place.pl_write new_val in
     Ok env
 
   | StmtWhile (cond, body) ->
@@ -525,6 +550,97 @@ and eval_stmt (env : env) (stmt : stmt) : env result =
   | StmtFor (pat, iter, body) ->
     let* iter_val = eval env iter in
     eval_for env pat iter_val body
+
+(** Bind the names of a `let` pattern: in fresh cells for `let mut`, so that
+    assignment can replace them, and immutably otherwise. *)
+and bind_let ~(mut : bool) (bindings : (string * value) list) (env : env) : env =
+  if mut then extend_env_cells bindings env
+  else extend_env_list bindings env
+
+(** Resolve the left-hand side of an assignment to the storage it names.
+
+    - a name bound by `let mut` / `const mut` is its cell;
+    - `a[i]` is the element of the (shared, mutable) array [a];
+    - `r.f` and `t.N` replace one component of the record or tuple held in
+      the place [r] / [t] (values are immutable, so this writes a new
+      aggregate back to that place);
+    - `*p`, and any other expression whose value is a [VMut] reference,
+      write through the reference.
+
+    Anything else is not assignable and fails loudly. Before #833 the
+    left-hand side was evaluated to a plain value and then rejected unless
+    it happened to be a [VMut], so `let mut k = 0; k = k + 1;` could not
+    run. *)
+and resolve_place (env : env) (lhs : expr) : place result =
+  let through_reference v =
+    match v with
+    | VMut r -> Ok { pl_read = (fun () -> Ok !r);
+                     pl_write = (fun v -> r := v; Ok ()) }
+    | VRef _ -> Error (TypeMismatch "Cannot assign to immutable reference")
+    | _ -> Error (TypeMismatch "Expected mutable reference")
+  in
+  match lhs with
+  | ExprSpan (e, _) -> resolve_place env e
+  | ExprVar id ->
+    let* b = lookup_binding id.name env in
+    begin match b with
+      | Cell r -> Ok { pl_read = (fun () -> Ok !r);
+                       pl_write = (fun v -> r := v; Ok ()) }
+      | Bound (VMut _ | VRef _ as v) -> through_reference v
+      | Bound _ ->
+        Error (TypeMismatch
+          ("Cannot assign to `" ^ id.name ^ "`: it is not declared `mut`"))
+    end
+  | ExprIndex (arr, idx_expr) ->
+    let* arr_val = eval env arr in
+    let* idx_val = eval env idx_expr in
+    begin match (arr_val, idx_val) with
+      | (VArray a, VInt i) ->
+        Ok { pl_read = (fun () -> get_array_elem i a);
+             pl_write = (fun v -> set_array_elem i a v) }
+      | (VArray _, _) -> Error (TypeMismatch "Array index must be integer")
+      | _ -> Error (TypeMismatch "Expected array")
+    end
+  | ExprField (base, field) ->
+    let* base_place = resolve_place env base in
+    let fields () =
+      let* base_val = base_place.pl_read () in
+      match base_val with
+      | VRecord fields -> Ok fields
+      | _ -> Error (TypeMismatch "Expected record")
+    in
+    Ok { pl_read = (fun () ->
+           let* fs = fields () in
+           get_field field.name fs);
+         pl_write = (fun v ->
+           let* fs = fields () in
+           if List.mem_assoc field.name fs then
+             base_place.pl_write (VRecord (List.map (fun (n, old) ->
+               if n = field.name then (n, v) else (n, old)) fs))
+           else Error (FieldNotFound field.name)) }
+  | ExprTupleIndex (base, idx) ->
+    let* base_place = resolve_place env base in
+    let elems () =
+      let* base_val = base_place.pl_read () in
+      match base_val with
+      | VTuple elems -> Ok elems
+      | _ -> Error (TypeMismatch "Expected tuple")
+    in
+    Ok { pl_read = (fun () ->
+           let* es = elems () in
+           get_tuple_elem idx es);
+         pl_write = (fun v ->
+           let* es = elems () in
+           if idx >= 0 && idx < List.length es then
+             base_place.pl_write
+               (VTuple (List.mapi (fun i old -> if i = idx then v else old) es))
+           else Error (IndexOutOfBounds (idx, List.length es))) }
+  | ExprUnary (OpDeref, e) ->
+    let* v = eval env e in
+    through_reference v
+  | _ ->
+    let* v = eval env lhs in
+    through_reference v
 
 (** Evaluate while loop *)
 and eval_while (env : env) (cond : expr) (body : block) : env result =
@@ -575,8 +691,13 @@ and apply_function (func : value) (args : value list) : value result =
       let bindings = List.map2 (fun param arg ->
         (param.p_name.name, arg)
       ) cl.cl_params args in
-      let env' = extend_env_list bindings cl.cl_env in
-      eval env' cl.cl_body
+      (* [cl_env] is read at the call, so a top-level function sees every
+         declaration of its program, itself included (#833). *)
+      let env' = extend_env_list bindings !(cl.cl_env) in
+      begin match eval env' cl.cl_body with
+        | Error (EarlyReturn v) -> Ok v
+        | result -> result
+      end
 
   | VBuiltin (_, f) -> f args
 
@@ -605,21 +726,48 @@ let utf8_scalars ~who (s : string) : int list result =
 
 let create_initial_env () : env =
   let builtins = [
+    (* -- Preamble constructors (#833) ---------------------------------------
+       `Some` / `None` / `Ok` / `Err` are the prelude's `Option` and `Result`
+       constructors. [Module_loader.flatten_imports] does not carry those two
+       enums into a flattened program, because every non-Wasm backend's
+       runtime preamble already defines the four constructors
+       ([Module_loader.preamble_ctors]). The interpreter is such a backend and
+       had no preamble, so any program that used an imported `Some` — or
+       called a stdlib function that does, e.g. `string::char_at` — stopped
+       with `Unbound variable: Some`. The shapes are the ones the flattener
+       assumes and the ones the builtins below already return (`parse_int`,
+       `read_file`, …). A program still has to import the names to use them
+       (the resolver decides that); an enum the program declares itself with
+       one of these names is bound later and shadows these. *)
+    ("Some", VBuiltin ("Some", fun args ->
+      match args with
+      | [v] -> Ok (VVariant ("Some", Some v))
+      | _ -> Error (TypeMismatch "Some expects 1 argument")));
+    ("None", VVariant ("None", None));
+    ("Ok", VBuiltin ("Ok", fun args ->
+      match args with
+      | [v] -> Ok (VVariant ("Ok", Some v))
+      | _ -> Error (TypeMismatch "Ok expects 1 argument")));
+    ("Err", VBuiltin ("Err", fun args ->
+      match args with
+      | [v] -> Ok (VVariant ("Err", Some v))
+      | _ -> Error (TypeMismatch "Err expects 1 argument")));
+
     (* -- Console I/O -------------------------------------------------------- *)
     ("print", VBuiltin ("print", fun args ->
-      List.iter (fun v -> print_string (Value.show_value v)) args;
+      List.iter (fun v -> print_string (display_value v)) args;
       Ok VUnit
     ));
     ("println", VBuiltin ("println", fun args ->
-      List.iter (fun v -> print_endline (Value.show_value v)) args;
+      List.iter (fun v -> print_endline (display_value v)) args;
       Ok VUnit
     ));
     ("eprint", VBuiltin ("eprint", fun args ->
-      List.iter (fun v -> prerr_string (Value.show_value v)) args;
+      List.iter (fun v -> prerr_string (display_value v)) args;
       Ok VUnit
     ));
     ("eprintln", VBuiltin ("eprintln", fun args ->
-      List.iter (fun v -> prerr_endline (Value.show_value v)) args;
+      List.iter (fun v -> prerr_endline (display_value v)) args;
       Ok VUnit
     ));
 
@@ -1211,10 +1359,16 @@ let create_initial_env () : env =
           "tea_run expects a record: {init, update, view, subscriptions}")
     ));
   ] in
-  builtins
+  extend_env_list builtins empty_env
 
-(** Evaluate a top-level declaration *)
-let eval_decl (env : env) (decl : top_level) : env result =
+(** Evaluate a top-level declaration.
+
+    [globals] is the environment cell that the functions of one program
+    share (see [eval_program]). Without it — one declaration at a time, as
+    in the REPL — a function gets a cell of its own that holds the
+    environment including itself, so it can at least call itself. *)
+let eval_decl ?(globals : env ref option) (env : env) (decl : top_level)
+    : env result =
   match decl with
   | TopFn fd ->
     (match fd.fd_body with
@@ -1227,19 +1381,29 @@ let eval_decl (env : env) (decl : top_level) : env result =
           Refs #328 root-cause for the interp pattern-match-failure. *)
        Ok env
      | FnBlock _ | FnExpr _ ->
+       let cell = match globals with
+         | Some g -> g
+         | None -> ref env
+       in
        let closure = VClosure {
          cl_params = fd.fd_params;
          cl_body = (match fd.fd_body with
            | FnBlock blk -> ExprBlock blk
            | FnExpr e -> e
            | FnExtern -> assert false (* unreachable: outer match guards *));
-         cl_env = env;
+         cl_env = cell;
        } in
-       Ok (extend_env fd.fd_name.name closure env))
+       let env' = extend_env fd.fd_name.name closure env in
+       (* Tie the knot: the closure's environment contains the closure.
+          With [globals], [eval_program] advances the shared cell. *)
+       if Option.is_none globals then cell := env';
+       Ok env')
 
   | TopConst tc ->
     let* v = eval env tc.tc_value in
-    Ok (extend_env tc.tc_name.name v env)
+    (* `const mut` is assignable (#548): give it a cell, like `let mut`. *)
+    if tc.tc_mut then Ok (extend_env_cells [(tc.tc_name.name, v)] env)
+    else Ok (extend_env tc.tc_name.name v env)
 
   | TopType td ->
     (* Register enum constructors so they can be used as values / constructor functions.
@@ -1297,10 +1461,35 @@ let eval_decl (env : env) (decl : top_level) : env result =
     ) env ed.ed_ops in
     Ok env'
 
-(** Evaluate a program *)
+(** Evaluate a program.
+
+    Top-level declarations are mutually visible, whatever their order: the
+    resolver and [Typecheck.check_program] both pre-register every top-level
+    name (#135 slice 11), and the compiled backends hoist. The interpreter
+    matches them by giving every top-level function one shared environment
+    cell, which ends up holding the whole program (#833). Before, a function
+    captured the environment as it stood *before* its own declaration, so it
+    could not call itself, a later function, or — once imports are flattened
+    in front of it — a constructor of an imported enum.
+
+    Two passes. The first binds everything that needs no evaluation
+    (functions, enum constructors, effect operations). The second evaluates
+    `const` initialisers in source order, each seeing all functions and the
+    constants before it; an initialiser that reaches a later constant fails
+    loudly with [UnboundVariable]. *)
 let eval_program (prog : program) : env result =
-  let initial_env = create_initial_env () in
-  List.fold_left (fun acc decl ->
-    let* env = acc in
-    eval_decl env decl
-  ) (Ok initial_env) prog.prog_decls
+  let globals = ref (create_initial_env ()) in
+  let pass keep =
+    List.fold_left (fun acc decl ->
+      let* () = acc in
+      if keep decl then begin
+        let* env = eval_decl ~globals !globals decl in
+        globals := env;
+        Ok ()
+      end else Ok ()
+    ) (Ok ()) prog.prog_decls
+  in
+  let is_const = function TopConst _ -> true | _ -> false in
+  let* () = pass (fun d -> not (is_const d)) in
+  let* () = pass is_const in
+  Ok !globals
