@@ -76,6 +76,17 @@ let value_position_if_keeps_not_a_function () =
   | Typecheck.Located (Typecheck.NotAFunction _, _) -> ()
   | _ -> Alcotest.failf "expected located NotAFunction, got %s" (Typecheck.format_type_error e)
 
+(* Unit-valued value-position calls: Unit alone is not evidence of a
+   continued statement; the call must also stand as a statement or a
+   block's final expression (CodeRabbit follow-up on #862). *)
+let unit_valued_value_position_keeps_not_a_function () =
+  List.iter (fun src ->
+      match expect_error src with
+      | Typecheck.Located (Typecheck.NotAFunction _, _) -> ()
+      | e -> Alcotest.failf "expected located NotAFunction, got %s" (Typecheck.format_type_error e))
+    [ "pub fn f(c: Bool) -> Int {\n  let y = (if c { () } else { () })(3);\n  0\n}\n";
+      "pub fn f(n: Int) -> Int {\n  let y = (match n { 0 => (), _ => () })(3);\n  0\n}\n" ]
+
 let the_documented_remedy_typechecks () =
   match typecheck
           "pub fn f(t: Int) -> (Int, Int) {\n\
@@ -119,6 +130,7 @@ let tests = [
   Alcotest.test_case "continued match: named and located" `Quick continued_match_is_named_and_located;
   Alcotest.test_case "the ; remedy type-checks" `Quick the_documented_remedy_typechecks;
   Alcotest.test_case "value-position if keeps NotAFunction" `Quick value_position_if_keeps_not_a_function;
+  Alcotest.test_case "Unit-valued value-position if/match keep NotAFunction" `Quick unit_valued_value_position_keeps_not_a_function;
   Alcotest.test_case "plain call on a non-function is located" `Quick plain_bad_call_is_located;
   Alcotest.test_case "text and JSON carry the location" `Quick text_and_json_carry_the_location;
   Alcotest.test_case "char_to_string : Char -> String" `Quick char_to_string_types;

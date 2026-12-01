@@ -251,21 +251,42 @@ let rec expr_start_span (e : expr) : Span.t option =
   | ExprTuple (f :: _) | ExprArray (f :: _) -> expr_start_span f
   | _ -> None
 
+(** Calls that stand as a whole statement, or as a block's final
+    expression, with an `if`/`match` callee: the only places a #644
+    continuation can produce. Recorded by [synth_block_body], compared by
+    physical identity. *)
+let statement_calls : expr list ref = ref []
+
+let rec strip_spans = function ExprSpan (e, _) -> strip_spans e | e -> e
+
+let note_statement_call (e : expr) : unit =
+  match strip_spans e with
+  | ExprApp (f, _) as app ->
+    (match strip_spans f with
+     | ExprIf _ | ExprMatch _ -> statement_calls := app :: !statement_calls
+     | _ -> ())
+  | _ -> ()
+
 (** The error for calling [callee] whose type [ty] is not a function:
     [StatementContinued] when the callee is a statement `if`/`match`
     continued by `(` (#644), else [NotAFunction]; located when the
     callee's start is known.
 
-    The evidence for "a statement was continued" is the callee's type: a
-    statement `if`/`match` has the value Unit. A value-position
-    `(if c { 1 } else { 2 })(3)` calls an Int and keeps [NotAFunction],
-    so it is not told to add a `;` it does not need. *)
-let not_a_function_error (callee : expr) (ty : ty) : type_error =
-  let rec strip = function ExprSpan (e, _) -> strip e | e -> e in
-  let is_unit = (match ty with TCon "Unit" -> true | TTuple [] -> true | _ -> false) in
-  let err = match strip callee with
-    | ExprIf _ when is_unit -> StatementContinued { kind = "if"; ty }
-    | ExprMatch _ when is_unit -> StatementContinued { kind = "match"; ty }
+    The evidence for "a statement was continued" is twofold: the call
+    stands as a statement or as a block's final expression
+    ([statement_calls]), and the callee's value is Unit, as a statement
+    `if`/`match` has. A value-position call such as
+    `let y = (if c { () } else { () })(3);` keeps [NotAFunction], so it is
+    not told to add a `;` it does not need. (A parenthesised callee is not
+    visible in the AST, so `(if c { () } else { () })(3);` standing alone
+    as a statement is still read as a continuation.) *)
+let not_a_function_error (app : expr) (callee : expr) (ty : ty) : type_error =
+  let continued =
+    List.memq app !statement_calls
+    && (match ty with TCon "Unit" -> true | TTuple [] -> true | _ -> false) in
+  let err = match strip_spans callee with
+    | ExprIf _ when continued -> StatementContinued { kind = "if"; ty }
+    | ExprMatch _ when continued -> StatementContinued { kind = "match"; ty }
     | _ -> NotAFunction ty
   in
   match expr_start_span callee with
@@ -1120,7 +1141,7 @@ let rec synth (ctx : context) (expr : expr) : ty result =
   | ExprApp (fn_expr, args) as app_node ->
     let* fn_ty = synth ctx fn_expr in
     let locate_call r = match r with
-      | Error (NotAFunction t) -> Error (not_a_function_error fn_expr t)
+      | Error (NotAFunction t) -> Error (not_a_function_error app_node fn_expr t)
       | r -> r
     in
     (* #560: remember the instantiated type at `slice`/`show` calls; the
@@ -1682,6 +1703,8 @@ and synth_block (ctx : context) (blk : block) : ty result =
   Fun.protect ~finally:restore (fun () -> synth_block_body ctx blk)
 
 and synth_block_body (ctx : context) (blk : block) : ty result =
+  List.iter (function StmtExpr e -> note_statement_call e | _ -> ()) blk.blk_stmts;
+  Option.iter note_statement_call blk.blk_expr;
   (* Type-check each statement for side effects *)
   let* () = List.fold_left (fun acc stmt ->
     let* () = acc in
@@ -2758,6 +2781,7 @@ let check_program ?(import_types : (string, scheme) Hashtbl.t option)
     (symbols : Symbol.t) (prog : Ast.program)
     : (context, type_error) Result.t =
   try
+  statement_calls := [];
   let ctx = create_context symbols in
   register_builtins ctx;
   (* ADR-014 / #228: record `use Mod;` qualifiers so qualified type/effect
