@@ -706,9 +706,9 @@ let check_unique (entries : entry list) : unit =
     is not loaded is skipped, the resolver having reported it.
 
     The result is: the imported declarations the root reaches, dependencies
-    first and each module's in its own order (declarations must precede
-    their uses: the interpreter binds each function in an environment that
-    holds only what came before it); then a copy, under its bound name, of
+    first and each module's in its own order (no consumer depends on that
+    order any more: since #833 the interpreter binds every top-level function
+    in one shared environment, as the compiled backends hoist); then a copy, under its bound name, of
     each function and immutable constant the root imports (not of a function
     bound as [main]: only the root's own [main] is an entry point, so
     references to that binding are rewritten to the qualified name); then the root's

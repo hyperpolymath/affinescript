@@ -3,6 +3,7 @@
 # Regenerate: tools/check-soundness-ledger.sh --reseal
 # Format: <sha256>  <kind:locator>. FIXTURE = file hash; TEST = the
 # test's function-body hash; SUITE = whole-file hash.
+02aa1c6d9d1f8f141c1d7c5701ad08986a1536eadd02596a7715f0c2e7c65877  suite:test/test_interp_eval.ml
 09f299eaf7e9a0d912db441f346438e31ea7157f6f730ab1b6d78ef6d22a76a1  test:test_801_planted_collision_refused
 0d3623cf36a67860106d64bb32d30633978bb426d4ddd77ecc2bf6e48e1b7263  fixture:test/e2e/fixtures/borrow_callee_returned_borrow_uam.affine
 2bbd1b989fd0097530eede3e5230258e0e1092271a23ff7dff20cca65c0e612e  suite:test/test_wasm_call_resolution.ml
