@@ -848,8 +848,10 @@ let reset_float_heap_sites () : unit = float_heap_sites := []
     the instantiated function type at that call. After checking, the first
     parameter of that type is the argument's type, so
     {!elaborate_string_concat} can pick a monomorphic lowering:
-    `slice` on a String becomes `string_slice`; `show` on Int becomes
-    `int_to_string`, on Bool an if over two literals. Same physical-identity
+    `slice` on a String becomes `__builtin:string_slice`; `show` on Int
+    becomes `__builtin:int_to_string` (names no program can write, so its own
+    `string_slice` / `int_to_string` cannot capture them, #836); on Bool an if
+    over two literals. Same physical-identity
     discipline as {!string_concat_sites}. *)
 let poly_builtin_sites : (expr * ty) list ref = ref []
 
@@ -1787,8 +1789,10 @@ let elab_poly_builtin (id : ident) (fty : ty) (args : expr list) : expr =
   let arg_ty = match repr fty with TArrow (a, _, _, _) -> Some (repr a) | _ -> None in
   let call name = ExprApp (ExprVar { id with name }, args) in
   match id.name, arg_ty, args with
-  | "slice", Some (TCon "String"), _ -> call "string_slice"
-  | "show", Some (TCon "Int"), _ -> call "int_to_string"
+  (* #836: `__builtin:` names cannot be written in source, so a program's
+     own `string_slice` / `int_to_string` never captures these calls. *)
+  | "slice", Some (TCon "String"), _ -> call "__builtin:string_slice"
+  | "show", Some (TCon "Int"), _ -> call "__builtin:int_to_string"
   | "show", Some (TCon "Bool"), [b] ->
     ExprIf { ei_cond = b;
              ei_then = ExprLit (LitString ("true", id.span));
