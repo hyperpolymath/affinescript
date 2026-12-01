@@ -175,7 +175,7 @@ jobs:
         run: |
           set -euo pipefail
           d="$RUNNER_TEMP/agda-dl"; mkdir -p "$d"
-          curl -fsSL --retry 3 -o "$d/agda.tar.xz" "$AGDA_TARBALL_URL"
+          curl -fsSL --proto =https --proto-redir =https --retry 3 -o "$d/agda.tar.xz" "$AGDA_TARBALL_URL"
           echo "${AGDA_TARBALL_SHA256}  $d/agda.tar.xz" | sha256sum -c -
           tar -xJf "$d/agda.tar.xz" -C "$RUNNER_TEMP"
           root="$RUNNER_TEMP/Agda-v${AGDA_CI_VERSION}"
