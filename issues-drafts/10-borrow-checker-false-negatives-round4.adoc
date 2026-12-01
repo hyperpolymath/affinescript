@@ -130,3 +130,17 @@ is zero files outside `+test/+` and `+tests/+`, because no such file
 contains a `+&+` or `+&mut+` expression.
 
 Refs #553, #563, #554, #515.
+
+=== Addendum (2026-12-01, found during review of ADR-028): a sixteenth program
+
+[source,affinescript]
+----
+module P;
+fn main() -> Int { let mut x = 5; let r = &mut x; let r2 = r; *r2 = 99; *r = 100; *r2 }
+----
+
+`+Type checking passed+`. Copying a `+&mut+` binder leaves two usable
+exclusive references; the copied-from binder is not retired. Control:
+K-4. Unlike the 15 above it uses no aggregate, closure, nested
+reassignment or deref-reborrow, so restricting those constructs does not
+close it. See ADR-028 section 2.4. Not yet added to #847.

@@ -73,6 +73,7 @@ no backend implements reference write-through.
 [source,sh]
 ----
 printf 'module P;\nfn main() -> Int { let mut x = 5; let r = &mut x; *r = 100; x }\n' > m1.affine
+dune build
 A=./_build/default/bin/main.exe
 $A check m1.affine && $A compile m1.affine -o m1.wasm
 bun -e 'const m = new WebAssembly.Module(require("fs").readFileSync("m1.wasm"));
