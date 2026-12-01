@@ -4,7 +4,7 @@
 // Freshness stamp — a real main-ancestor commit (survives squash-merge); advance
 // it (and --reseal) in any change that touches a soundness path. See "Keeping
 // this honest" and tools/check-soundness-ledger.sh (property 4).
-:ground-truth-sha: 70180a1
+:ground-truth-sha: 84eca60
 :ground-truth-date: 2026-12-01
 :stamp-verified-by: tools/check-soundness-ledger.sh
 :toc: macro
@@ -292,25 +292,25 @@ core wasm; every wasm case fails on `4248912`. Also: an `extern fn` in scope
 keeps the lowering; the lowerings still run; `show`/`slice` are not captured;
 a local and an imported definition win)
 
-| #833
-| The tree-walking interpreter — the oracle the compiled backends are compared
-against — runs the programs the checker accepts and agrees with Bun-ESM on
-them. It used to refuse a function that calls itself, one that calls a later
-declaration, any `let mut` / `const mut` assignment, and any use of an
-imported `Some` / `None` / `Ok` / `Err` (all loud). One shape was *silent*: an
-early `return` evaluated its operand and carried on, so
-`if c { return 1; } 2` yielded `2`. (The assignment arm also ignored a
-compound operator — `a += 5` would have stored `5` — which a
-`let mut` program could not reach, because the assignment failed first.) `affinescript eval` also type-checked
-with its own fold of `Typecheck.check_decl`, without the signature
-pre-registration of `Typecheck.check_program`, so it rejected forward and
-mutual references that `check` and `compile` accept; it now calls
-`check_program`. Not changed: `eval` still does not run the borrow checker
-(`check` and `compile` do), so it accepts programs they reject.
+| #830
+| Core-wasm heap allocations can no longer overwrite string literals. The
+heap-pointer global used to start at a fixed 1024 while literals were laid
+out from a fixed 2048, so a program that allocated more than ~1 KiB
+silently corrupted its own literals (#829's 60-line repro printed 21 lines,
+then `label_number_22abe`, then trapped). The heap base is now computed
+after code generation as the 8-aligned end of the last data segment, the
+initial memory covers it, and `generate_module` refuses (compile-time
+error) any module whose heap base lies below the end of static data. There
+is no `memory.grow`; exhausting the heap is an out-of-bounds trap, not a
+write into the literal region. Layout invariant:
+`docs/WASM-MEMORY-LAYOUT.adoc`.
 | `fixed`
-| `test/test_interp_eval.ml` (18 cases: each program passes the full frontend,
-then its interpreter output is compared with the expected lines and with the
-Bun-ESM output of the same program; all 18 fail on `4248912`).
+| `test/test_wasm_heap_layout.ml` (`test_wasm_heap_base_below_data_end_refused`
+— the gate refuses the old layout; `test_wasm_heap_after_literals_static`;
+`test_wasm_heap_repro_runs` and
+`test_wasm_heap_literals_intact_after_alloc` — run under Bun's WASI;
+`test_wasm_heap_exhaustion_traps`); `lib/codegen.ml`
+`memory_layout_of_datas` / `check_memory_layout`
 |===
 
 == Still open — read before claiming "sound"

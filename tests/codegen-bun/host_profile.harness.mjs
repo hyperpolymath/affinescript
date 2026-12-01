@@ -37,6 +37,10 @@ try {
   if (missing.status !== 1 || !missing.stderr.includes("affinescript-no-such-program")) {
     throw new Error(`capture spawn-error failed: ${JSON.stringify(missing)}`);
   }
+  const empty = subject.run_empty_command();
+  if (empty.status !== 1 || empty.stderr === "") {
+    throw new Error(`capture empty-command failed: ${JSON.stringify(empty)}`);
+  }
   subject.remove_path(file);
   let missingPathThrew = false;
   try {

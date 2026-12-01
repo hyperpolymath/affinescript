@@ -131,6 +131,40 @@ elif ! (cd "$TEST_DIR/collision" && bun both.harness.mjs); then
   fail "transitive same-named public functions were not kept distinct"
 fi
 
+# 10. File/argv host surface end to end: compile a tiny file-rewriting CLI and
+#     run it under Bun, checking read, write, argv and exit codes. A missing
+#     source file must fail loudly (non-zero exit, host message on stderr).
+cli_src="$TEST_DIR/host_io_cli.affine"
+cli_js="${cli_src%.affine}.bun.js"
+if ! "${COMPILE_CMD[@]}" "$cli_src" -o "$cli_js" --bun-esm; then
+  fail "compile failed for $(basename "$cli_src")"
+else
+  io_dir="$(mktemp -d)"
+  expect_rc() { # expect_rc WANT WHAT -- ARGS...
+    local want="$1" what="$2"; shift 3
+    bun "$cli_js" "$@" >"$io_dir/out" 2>"$io_dir/err"
+    local got=$?
+    [ "$got" = "$want" ] || fail "host_io_cli $what: exit $got, wanted $want"
+  }
+  printf 'h\xc3\xa9llo' >"$io_dir/src"
+  expect_rc 0  "upper (read+write)" -- upper "$io_dir/src" "$io_dir/dst"
+  [ "$(cat "$io_dir/dst")" = "$(printf 'H\xc3\x89LLO')" ] ||
+    fail "host_io_cli upper: wrong UTF-8 output '$(cat "$io_dir/dst")'"
+  expect_rc 0  "try-write ok"        -- put "$io_dir/p" "v1"
+  [ "$(cat "$io_dir/p")" = "v1" ] || fail "host_io_cli put: file content wrong"
+  expect_rc 3  "try-write failure"   -- put "$io_dir/no-such-dir/p" "v"
+  expect_rc 0  "exists (present)"    -- has "$io_dir/p"
+  expect_rc 4  "exists (absent)"     -- has "$io_dir/absent"
+  expect_rc 64 "no arguments"        --
+  expect_rc 64 "unknown command"     -- frobnicate
+  expect_rc 0  "argv"                -- argc x y z
+  [ "$(cat "$io_dir/out")" = "4" ] || fail "host_io_cli argv: expected 4 args, got '$(cat "$io_dir/out")'"
+  expect_rc 1  "missing source throws" -- upper "$io_dir/absent" "$io_dir/dst2"
+  grep -q 'ENOENT' "$io_dir/err" || fail "host_io_cli: missing-source error not surfaced on stderr"
+  [ ! -e "$io_dir/dst2" ] || fail "host_io_cli: output written despite read failure"
+  rm -rf "$io_dir"
+fi
+
 if [ "${#failures[@]}" -gt 0 ]; then
   echo ""
   echo "✗ ${#failures[@]} native Bun-ESM check(s) failed:"
@@ -139,4 +173,4 @@ if [ "${#failures[@]}" -gt 0 ]; then
 fi
 
 echo ""
-echo "All native Bun-ESM tests passed ($harness_total harnesses)."
+echo "All native Bun-ESM tests passed ($harness_total harnesses + host_io_cli)."

@@ -8,4 +8,5 @@
   (source_tree ../stdlib)
   (file ../lib/codegen.ml)
   (file ../lib/codegen_deno.ml)
-  %{exe:../bin/main.exe}))
+  ; test_unicode_octets drives the real CLI on every backend
+  ../bin/main.exe))

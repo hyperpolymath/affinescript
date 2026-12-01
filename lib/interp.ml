@@ -704,6 +704,26 @@ and apply_function (func : value) (args : value list) : value result =
   | _ -> Error (TypeMismatch "Expected function")
 
 (** Create initial environment with builtins *)
+(** Decode a UTF-8 byte string to its Unicode scalar values, strictly.
+    [Error] names the first ill-formed byte offset; see the [utf8_byte_length]
+    / [code_points] builtins below and docs/UNICODE-STRINGS.adoc. *)
+let utf8_scalars ~who (s : string) : int list result =
+  let n = String.length s in
+  let rec go i acc =
+    if i >= n then Ok (List.rev acc)
+    else
+      let d = String.get_utf_8_uchar s i in
+      if Uchar.utf_decode_is_valid d then
+        go (i + Uchar.utf_decode_length d)
+          (Uchar.to_int (Uchar.utf_decode_uchar d) :: acc)
+      else
+        Error (RuntimeError (Printf.sprintf
+          "%s: ill-formed UTF-8 at byte %d (the string is not a sequence of \
+           Unicode scalar values; was it cut mid-character by string_sub?)"
+          who i))
+  in
+  go 0 []
+
 let create_initial_env () : env =
   let builtins = [
     (* -- Preamble constructors (#833) ---------------------------------------
@@ -794,6 +814,54 @@ let create_initial_env () : env =
         let length' = max 0 (min length (slen - start')) in
         Ok (VString (String.sub s start' length'))
       | _ -> Error (TypeMismatch "string_sub expects (String, Int, Int)")
+    ));
+    (* -- Unicode / UTF-8 octet primitives (docs/UNICODE-STRINGS.adoc) -------
+       The backend-independent Unicode surface. A String's meaning here is its
+       sequence of Unicode scalar values; these three primitives are the only
+       trusted ones (stdlib/utf8.affine derives the rest):
+         utf8_byte_length s       = number of octets of the UTF-8 encoding of s
+         code_points s            = the scalar values of s, in order
+         string_from_code_points  = the inverse of code_points
+       The interpreter stores a String as its UTF-8 bytes, so the octet count is
+       String.length — *after* checking the bytes are well-formed UTF-8. An
+       ill-formed string (e.g. `string_sub("🦜", 0, 1)`) has no UTF-8 octet
+       count, so every primitive fails loudly rather than guess; the Bun-ESM,
+       JS and wasm lowerings fail on the same inputs. Decoding is
+       OCaml's strict String.get_utf_8_uchar (rejects overlong forms,
+       surrogates, > U+10FFFF and truncated sequences). *)
+    ("utf8_byte_length", VBuiltin ("utf8_byte_length", fun args ->
+      match args with
+      | [VString s] ->
+        (match utf8_scalars ~who:"utf8_byte_length" s with
+         | Ok _ -> Ok (VInt (String.length s))
+         | Error e -> Error e)
+      | _ -> Error (TypeMismatch "utf8_byte_length expects String")
+    ));
+    ("code_points", VBuiltin ("code_points", fun args ->
+      match args with
+      | [VString s] ->
+        (match utf8_scalars ~who:"code_points" s with
+         | Ok cps -> Ok (VArray (Array.of_list (List.map (fun c -> VInt c) cps)))
+         | Error e -> Error e)
+      | _ -> Error (TypeMismatch "code_points expects String")
+    ));
+    ("string_from_code_points", VBuiltin ("string_from_code_points", fun args ->
+      match args with
+      | [VArray cps] ->
+        let buf = Buffer.create (Array.length cps) in
+        let rec go i =
+          if i >= Array.length cps then Ok (VString (Buffer.contents buf))
+          else match cps.(i) with
+            | VInt n when Uchar.is_valid n ->
+              Buffer.add_utf_8_uchar buf (Uchar.of_int n); go (i + 1)
+            | VInt n ->
+              Error (RuntimeError (Printf.sprintf
+                "string_from_code_points: %d at index %d is not a Unicode \
+                 scalar value (0..0x10FFFF excluding surrogates)" n i))
+            | _ -> Error (TypeMismatch "string_from_code_points expects [Int]")
+        in
+        go 0
+      | _ -> Error (TypeMismatch "string_from_code_points expects [Int]")
     ));
     ("string_find", VBuiltin ("string_find", fun args ->
       match args with

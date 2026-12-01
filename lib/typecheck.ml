@@ -2066,6 +2066,14 @@ let register_builtins (ctx : context) : unit =
   bind_var ctx "float" (TArrow (ty_int, QOmega, ty_float, EPure));
   bind_var ctx "float_to_string" (TArrow (ty_float, QOmega, ty_string, EPure));
   bind_var ctx "string_length" (TArrow (ty_string, QOmega, ty_int, EPure));
+  (* Unicode / UTF-8 octet primitives — backend-independent by contract
+     (docs/UNICODE-STRINGS.adoc). Code points are [Int] (Unicode scalar
+     values), not [Char]: Char is one octet on the interpreter and wasm. *)
+  bind_var ctx "utf8_byte_length" (TArrow (ty_string, QOmega, ty_int, EPure));
+  bind_var ctx "code_points"
+    (TArrow (ty_string, QOmega, TApp (TCon "Array", [ty_int]), EPure));
+  bind_var ctx "string_from_code_points"
+    (TArrow (TApp (TCon "Array", [ty_int]), QOmega, ty_string, EPure));
   bind_var ctx "sqrt" (TArrow (ty_float, QOmega, ty_float, EPure));
   bind_var ctx "abs" int_binop;
   bind_var ctx "max" int_binop;

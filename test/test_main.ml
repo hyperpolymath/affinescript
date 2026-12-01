@@ -39,10 +39,12 @@ let () =
       ("Bun-ESM let rebinding (#827)", Test_let_rebind_bun.tests);
       ("Deno builtins ↔ stdlib decls consistency", Test_deno_builtins_consistency.tests);
       ("Bun integer block scope", Test_int_scope_bun.tests);
+      ("Unicode strings / UTF-8 octets, cross-backend", Test_unicode_octets.tests);
       ("Same cube: faces compile alike (#601)", Test_same_cube.tests);
       ("float_to_string format (#643)", Test_float_format.tests);
       ("Wasm call resolution", Test_wasm_call_resolution.tests);
       ("User fn named like an intrinsic (#836)", Test_intrinsic_shadow.tests);
+      ("Wasm heap/literal layout", Test_wasm_heap_layout.tests);
       ("ESM runtime pruning", Test_runtime_prune.tests);
       ("Stdlib algebraic laws (batch 1)", Test_stdlib_laws.tests);
       ("Solo CESK (VM M1, ADR-0025)", Test_solo_cesk.tests);
