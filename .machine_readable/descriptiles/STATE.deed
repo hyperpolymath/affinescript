@@ -256,3 +256,14 @@ landed = [
   "docs: bindings/stdlib/alib roadmap Tracking sections de-staled to live umbrellas #446/#412/#413"
 ]
 umbrella-446 = "stays open — STEP 1-3 done, STEP 4/5 long-running"
+
+[[session-delta]]
+# Appended 2026-12-01 — core-wasm heap/literal overlap fix (#830).
+# Mirror entry only; soundness status is docs/SOUNDNESS.adoc (row #830).
+date = "2026-12-01"
+issue = "#830"
+landed = [
+  "codegen: heap base computed after codegen as align8(end of last data segment); memory sized to cover it; module refused if heap base < data end (docs/WASM-MEMORY-LAYOUT.adoc)",
+  "tests: test/test_wasm_heap_layout.ml (layout check, static layout, #829 repro + 40 KiB allocation + exhaustion under Bun WASI)",
+  "audit: docs/reports/AUDIT-2026-12-01-backend-divergences.adoc; follow-ups #831 (string index units, owner decision), #832 (js builtins), #833 (eval), #834 (estate rebuilds)"
+]

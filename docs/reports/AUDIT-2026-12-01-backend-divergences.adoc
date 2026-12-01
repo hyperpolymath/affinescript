@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: CC-BY-SA-4.0
+// SPDX-FileCopyrightText: 2026 hyperpolymath
+= Backend Divergence Audit (2026-12-01)
+:toc: macro
+:icons: font
+
+This audit follows the #830 fix. The Unicode thread (#829) found several ways
+the backends disagree. The owner asked whether any of the others needs the
+same at-source treatment as the wasm heap/literal overlap.
+
+Each finding below was reproduced on `main` `ee211d3` with the built compiler.
+For each one, the audit records the evidence, a classification and a
+recommended fix. The PR that adds this audit implements only #830. The other
+findings are filed as issues. Those that change language semantics are marked
+for the owner's review.
+
+Soundness-hole status is recorded in link:../SOUNDNESS.adoc[SOUNDNESS.adoc], and
+that ledger is the authority for it. This report is a dated input to it.
+
+toc::[]
+
+== Classification used
+
+Soundness hole::
+A well-typed program silently gets a wrong value or corrupts state on a
+supported path.
+
+Silent divergence::
+Backends give different observable results for the same well-typed program,
+and nothing fails.
+
+Loud divergence::
+A backend refuses or crashes on a well-typed program that another backend
+runs. This breaks progress for that backend, but it never gives a
+plausible-wrong result.
+
+== Summary
+
+[cols="3,2,2,2",options="header"]
+|===
+| Finding | Class | Changes semantics? | Tracking
+
+| Core-wasm heap overlaps string literals
+| *Soundness hole*: silent memory corruption
+| No
+| #830 (fixed in this PR); estate rebuilds #834
+
+| String indices are octets on interp/wasm but UTF-16 units on Bun-ESM
+| Silent divergence
+| *Yes*: owner decision
+| #831
+
+| Plain-JS backend has no string builtins (run-time `ReferenceError`)
+| Loud divergence, at the wrong phase
+| No
+| #832
+
+| `eval` rejects self-recursion, forward and mutual references, and `let mut`
+| Loud divergence (the reference interpreter)
+| No
+| #833
+|===
+
+== 1. Core-wasm heap overlaps string literals (#830)
+
+Evidence::
+Sixty `println("label_number_N" ++ " ok")` calls, compiled to wasm and run
+with `bun run`, printed 21 correct lines, then `label_number_22abe`, then
+`RuntimeError: Out of bounds memory access`. `affinescript eval` printed all
+60 lines. Cause: the heap global was initialised to a fixed `1024`, and
+literals were laid out from a fixed `2048`.
+
+Classification::
+Soundness hole: silent corruption of static data. The trap comes only after
+the corrupted line has been printed.
+
+Fix (implemented)::
+The heap base is computed after code generation as the 8-aligned end of the
+last data segment, and the memory is sized to cover it. The module is
+refused if the heap base is below the end of static data. See
+link:../WASM-MEMORY-LAYOUT.adoc[WASM-MEMORY-LAYOUT.adoc].
++
+Alternatives considered:
++
+* Bounds-checked allocation with `memory.grow`. This is needed eventually,
+but on its own it would not move the heap off the literals.
+* A separate memory for literals (multi-memory). This is not yet supported
+by every target host.
+* Literals in a WasmGC `array i8`. That is only possible on the GC backend.
++
+Computing the layout from the emitted segments was chosen because it makes
+the invariant structural and checks it in one place.
+
+== 2. String index units differ by backend (#831)
+
+Evidence::
++
+[cols="3,1,1,1",options="header"]
+|===
+| Probe | interp | core wasm | Bun-ESM
+| `len("é")` | 2 | 2 | 1
+| `len("🦜")` | 4 | 4 | 2
+| `string_char_code_at("🦜", 0)` | 240 | 240 | 55358
+|===
++
+`lib/codegen_deno.ml:1240` lowers `len` to JS `.length`. `string_get` and
+`string_sub` (`:1244-1245`) use JS indices in the same way.
+
+Classification::
+Silent divergence (#560 class). It is not a type-soundness hole, but it
+produces the same kind of wrong answer: the same program prints different
+numbers on different backends.
+
+Recommended fix (*most elegant and correct*)::
+Use octet offsets everywhere, with boundary checks. `len` counts UTF-8 octets
+on every backend. `string_get` and `string_sub` fail loudly when an offset is
+not on a character boundary. Code that works with characters moves to the
+#829 code-point API.
+
+Most dependable, type-led::
+Make offsets an opaque type (`Utf8Offset`) that only `find`, iteration and
+`utf8_byte_length` can produce. Mixing units then becomes a type error. This
+pairs with the recommended fix, and it is the one with a proof story: a
+phantom-unit argument is a short preservation lemma.
+
+Outside the box::
+Represent `String` on Bun as a `Uint8Array` of UTF-8. All backends would then
+share one representation. The cost is transcoding at every JS host boundary.
+
+Stop-gap::
+Refuse `len`, `string_get` and `string_sub` on Bun-ESM, and point to the #829
+API. This fails loudly, but it breaks existing Bun code.
+
+Scope::
+This reaches beyond the repo. Estate Bun-ESM code, such as the DEED printer,
+counts in UTF-16 units today. The owner needs to decide.
+
+== 3. Plain-JS backend has no string builtins (#832)
+
+Evidence::
+`affinescript compile idx.affine -o idx.js` succeeds. Running the result
+with `node idx.js` fails with `ReferenceError: int_to_string is not defined`.
+`lib/js_codegen.ml:171` emits a free `ExprVar` as a bare name, and nothing
+checks it against what the backend provides.
+
+Classification::
+Loud divergence, but at run time instead of compile time.
+
+Recommended fix (*most elegant and correct*)::
+Add a closed-world check at codegen. Each text backend declares which
+builtins it can lower. Any free identifier that is neither bound by the
+program nor in that table makes codegen return `Error`. This removes the
+whole bug class, not only on JS.
+
+Most dependable::
+Share the Bun-ESM builtin lowering table with `js_codegen`, so there is one
+source of truth.
+
+Outside the box::
+Retire the plain-JS backend, as was done for Deno-ESM.
+
+== 4. `affinescript eval` diverges from `compile` (#833)
+
+Evidence::
+Self-recursion fails with `Runtime error: Unbound variable: g`. A forward
+reference fails with `Unbound variable: helper`, reported as a *type* error,
+and so does mutual recursion. `let mut` with `while` fails with
+`Type mismatch: Expected mutable reference`. The interpreter's `println`
+prints `"2"` with the quotes. Bun-ESM and wasm run all of these correctly.
+
+Root causes::
+* `lib/interp.ml:1151`: a top-level closure captures the environment from
+before its own binding exists (there is no letrec).
+* `bin/main.ml:315` and `:363`: `eval` type-checks with its own fold of
+`check_decl`. That fold skips the forward pass in
+`Typecheck.check_program` (`lib/typecheck.ml:2656`).
+* `lib/interp.ml:507`: `StmtLet` ignores `mut`, so the cell that `assign`
+needs is never created.
+
+Classification::
+Loud divergence. The reference interpreter refuses well-typed programs, and
+the `eval` frontend accepts less than `compile` does. No silent wrong value
+was found. A same-name shadowing probe is refused by the flattener (E0206).
+
+Recommended fix (*most elegant and correct*)::
+* Make `eval` call `check_program`, so every command shares one frontend
+entry.
+* Make `eval_program` two-phase, with a recursive top-level environment.
+* Make `let mut` bind a `VMut` cell, make reads dereference it, and make
+assignment resolve to that cell.
+* Make `println` print the raw string.
+
+Most dependable::
+Add a differential `eval`-versus-Bun stdout test over the codegen fixture
+corpus. It catches the class, not just these instances.
+
+Outside the box::
+Move the CLI's interpreter role onto `solo_cesk`. That would also unblock
+#623.
+
+== Reaching beyond this repo
+
+* #834 tracks rebuilding core-wasm artefacts built before #830 in other
+estate repos. In this repo, `editors/vscode/out/extension.cjs` is confirmed
+affected and also stale.
+* The decision on #831 changes what Bun-ESM consumers across the estate
+observe.
+
+== Possible proof work
+
+The #830 invariant (`heap_base >= data_end`, the heap pointer only
+increases, and every allocation is at or above the heap pointer) is a
+two-line lemma over the bump allocator. It belongs next to the existing K-1
+codegen-preservation work in `formal/`, as a frame property: _no store
+issued by heap allocation aliases a data segment_. It is not claimed here.
+The implementation fix is test-anchored, not proved.
