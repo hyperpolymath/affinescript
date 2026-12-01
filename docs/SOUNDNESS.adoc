@@ -239,6 +239,15 @@ this reason until impl methods get distinct names.
 | `test_801_impl_methods_refused` (the AOT smoke pins `traits.affine`'s refusal
 in `expected_refusals`).
 
+| #826
+| A block's `let` bindings end with the block in the type checker, as they
+already did in the resolver. `let x = "s"; if c { let x = 1; } x + 1` used
+to type-check as an `Int` and return the string `"s1"` at run time; it is now
+a type error, and an outer binding's type is back after any block.
+| `fixed`
+| `test/test_block_scope.ml` (if, bare and while blocks; the converse; a
+builtin shadowed in a block; the inner binding in scope).
+
 | #838
 | On core wasm a local (parameter, let-bound closure) shadows a top-level
 function of the same name, as on the interpreter and Bun-ESM. The generic call
