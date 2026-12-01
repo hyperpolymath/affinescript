@@ -369,6 +369,19 @@ let rec gen_pattern_bind (ctx : context) (pat : pattern) : (context * instr list
     let (ctx', idx) = alloc_local ctx "__pat_bind" in
     Ok (ctx', [LocalSet idx])
 
+(** Index of [ft] in the module's type section, adding it if absent.
+    A [call_indirect] needs its signature in the type section; looking it up
+    without adding it returned the *next free* index when the signature had
+    not been seen yet (the caller compiled before any function of that type),
+    and a later, different type then took that slot — invalid wasm. *)
+let intern_type (ctx : context) (ft : func_type) : (context * int) =
+  let rec find i = function
+    | [] -> ({ ctx with types = ctx.types @ [ft] }, List.length ctx.types)
+    | t :: _ when t = ft -> (ctx, i)
+    | _ :: rest -> find (i + 1) rest
+  in
+  find 0 ctx.types
+
 (** Ensure heap pointer global is initialized.
     Returns (context, heap_global_idx). *)
 let ensure_heap_ptr (ctx : context) : (context * int) =
@@ -501,6 +514,8 @@ let rec expr_val_type (ctx : context) (e : expr) : value_type =
         | Some k when k < 0 && -(k + 1) < List.length ctx.globals ->
           (List.nth ctx.globals (-(k + 1))).g_type
         | _ -> I32))
+  | ExprApp (ExprVar id, _) when List.mem_assoc id.name ctx.locals ->
+    I32  (* a local closure shadows a same-named top-level fn *)
   | ExprApp (ExprVar id, _) ->
     (match List.assoc_opt id.name ctx.fn_ret_types with Some t -> t | None -> I32)
   | ExprIf r -> expr_val_type ctx r.ei_then
@@ -2049,8 +2064,17 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         (* Generate code for function expression *)
         begin match func_expr with
           | ExprVar id ->
-            (* Check if it's a named function or a variable holding a lambda *)
-            begin match List.assoc_opt id.name ctx_after_args.func_indices with
+            (* Check if it's a named function or a variable holding a lambda.
+               A local (parameter, let, pattern binder) shadows a top-level
+               function of the same name, as it does on the interpreter and
+               Bun-ESM: look in [ctx.locals] first. Matching [func_indices]
+               first made `fn call(helper: fn(String) -> Int) { helper("x") }`
+               call the top-level `helper`, silently ignoring the argument. *)
+            let fn_index =
+              if List.mem_assoc id.name ctx_after_args.locals then None
+              else List.assoc_opt id.name ctx_after_args.func_indices
+            in
+            begin match fn_index with
           | Some func_idx when func_idx < 0 ->
             (* #561: a negative index is a top-level const (global
                sentinel), not a function. Calling a function-valued const
@@ -2093,15 +2117,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
                 let call_type = { ft_params = param_types; ft_results = result_type } in
 
                 (* Find or add this type *)
-                let type_idx =
-                  (* OCaml 4.14 compat: List.find_index is 5.1+. Inline equivalent. *)
-                  let rec find_idx i = function
-                    | [] -> List.length ctx_temp2.types
-                    | t :: _ when t = call_type -> i
-                    | _ :: rest -> find_idx (i + 1) rest
-                  in
-                  find_idx 0 ctx_temp2.types
-                in
+                let (ctx_temp2, type_idx) = intern_type ctx_temp2 call_type in
 
                 (* Call: push env, push user args, push func_id, call indirect *)
                 let call_instrs = [
@@ -2125,16 +2141,8 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         let result_type = [I32] in
         let call_type = { ft_params = param_types; ft_results = result_type } in
 
-        (* Find matching type index *)
-        let type_idx =
-          (* OCaml 4.14 compat: List.find_index is 5.1+. Inline equivalent. *)
-          let rec find_idx i = function
-            | [] -> List.length ctx_with_lambda.types
-            | t :: _ when t = call_type -> i
-            | _ :: rest -> find_idx (i + 1) rest
-          in
-          find_idx 0 ctx_with_lambda.types
-        in
+        (* Find or add the matching type *)
+        let (ctx_with_lambda, type_idx) = intern_type ctx_with_lambda call_type in
 
         Ok (ctx_with_lambda, all_arg_code @ lambda_code @ [CallIndirect type_idx])
 
@@ -2194,16 +2202,8 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         let result_type = [I32] in
         let call_type = { ft_params = param_types; ft_results = result_type } in
 
-        (* Find matching type index *)
-        let type_idx =
-          (* OCaml 4.14 compat: List.find_index is 5.1+. Inline equivalent. *)
-          let rec find_idx i = function
-            | [] -> List.length ctx_final.types
-            | t :: _ when t = call_type -> i
-            | _ :: rest -> find_idx (i + 1) rest
-          in
-          find_idx 0 ctx_final.types
-        in
+        (* Find or add the matching type *)
+        let (ctx_final, type_idx) = intern_type ctx_final call_type in
 
         Ok (ctx_final, all_arg_code @ func_code @ [CallIndirect type_idx])
         end
