@@ -1114,8 +1114,8 @@ let test_empty_match_arm_block_parses () =
 
 (* A `}`-terminated `match` self-terminates as a statement, like `if`
    (#644, owner decision 2026-11-26; docs/ON-RAMP.adoc, "Statements and
-   `;`"). A following token that can continue an expression keeps the
-   expression reading, as for `if`. *)
+   `;`"). Since the owner ruling of 2026-12-01 a statement `if`/`match`
+   always ends at its `}`, as in Rust; a trailing one is the block's value. *)
 let test_match_statement_self_terminates () =
   let parse_ok what source =
     match Parse_driver.parse_string ~file:"<match-stmt>" source with
@@ -1144,23 +1144,58 @@ let test_match_statement_self_terminates () =
                   match o { SomeV(v) => { return v; } NoneV => {} };
                   return 0;
                 }|}));
-  (* `match o { .. } - 1;` is one expression statement, a subtraction. *)
-  let p = parse_ok "a match continued by `-`" (header ^ {|pub fn f(o: Opt) -> Int {
+  (* Owner ruling 2026-12-01 (supersedes the #644 continuation rule): a
+     statement `match`/`if` ends at its own `}`, as in Rust, so
+     `match o { .. } - 1;` is two statements: the match, then `-1;`. *)
+  let p = parse_ok "a match followed by `-1;`" (header ^ {|pub fn f(o: Opt) -> Int {
                   match o { SomeV(v) => v, NoneV => 0 } - 1;
                   return 0;
                 }|}) in
-  let body =
+  let body_of p =
     List.find_map
       (function Ast.TopFn { fd_body = Ast.FnBlock b; _ } -> Some b | _ -> None)
-      p.prog_decls
+      p.Ast.prog_decls
   in
   let rec strip = function Ast.ExprSpan (e, _) -> strip e | e -> e in
-  match body with
-  | Some { blk_stmts = Ast.StmtExpr e :: _; _ } ->
-      (match strip e with
-       | Ast.ExprBinary (_, Ast.OpSub, _) -> ()
-       | _ -> Alcotest.fail "`match .. } - 1;` should be one subtraction")
-  | _ -> Alcotest.fail "expected an expression statement first"
+  (match body_of p with
+   | Some { blk_stmts = Ast.StmtExpr m :: Ast.StmtExpr n :: _; _ } ->
+       (match strip m, strip n with
+        | Ast.ExprMatch _, Ast.ExprUnary (Ast.OpNeg, _) -> ()
+        | _ -> Alcotest.fail "expected a match statement, then a `-1` statement")
+   | _ -> Alcotest.fail "expected two expression statements");
+  (* `if c { .. }` then `(a, b)` on the next line: a statement and a tuple
+     value, never a call on the if's Unit. *)
+  let p = parse_ok "an if followed by a tuple" (header ^ {|pub fn f(t: Int) -> (Int, Int) {
+                  let mut u = t;
+                  if u > 0 { u = 1; }
+                  (u, 2)
+                }|}) in
+  (match body_of p with
+   | Some { blk_stmts = [ _; Ast.StmtExpr i ]; blk_expr = Some t } ->
+       (match strip i, strip t with
+        | Ast.ExprIf _, Ast.ExprTuple _ -> ()
+        | _ -> Alcotest.fail "expected an if statement and a tuple value")
+   | _ -> Alcotest.fail "expected let, if statement, tuple value");
+  (* A trailing `if`/`match` without `;` is still the block's value. *)
+  let tail what src =
+    match body_of (parse_ok what (header ^ src)) with
+    | Some { blk_expr = Some e; _ } ->
+        (match strip e with
+         | Ast.ExprIf _ | Ast.ExprMatch _ -> ()
+         | _ -> Alcotest.failf "%s: the value should be the if/match" what)
+    | _ -> Alcotest.failf "%s: the block should have a value" what
+  in
+  tail "a trailing if is the value" {|pub fn f(c: Bool) -> Int {
+                  let x = 1;
+                  if c { x } else { 2 }
+                }|};
+  tail "a trailing match is the value" {|pub fn f(o: Opt) -> Int {
+                  let x = 1;
+                  match o { SomeV(v) => v, NoneV => x }
+                }|};
+  tail "a lone match is the value" {|pub fn f(o: Opt) -> Int {
+                  match o { SomeV(v) => v, NoneV => 0 }
+                }|}
 
 let error_tests = [
   Alcotest.test_case "bad syntax" `Quick test_error_parse_bad_syntax;
@@ -1170,7 +1205,7 @@ let error_tests = [
     test_total_is_valid_binding_name;
   Alcotest.test_case "empty match arm block parses (#644)" `Quick
     test_empty_match_arm_block_parses;
-  Alcotest.test_case "mid-block `match` self-terminates (#644)" `Quick
+  Alcotest.test_case "statement if/match end at their `}` (Rust rule)" `Quick
     test_match_statement_self_terminates;
 ]
 
