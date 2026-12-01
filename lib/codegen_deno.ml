@@ -1567,7 +1567,16 @@ let () =
   b "bun_stderr_write"
     (fun a -> Printf.sprintf "(__as_process().stderr.write(String(%s)), 0)" (arg 0 a));
   b "bun_exit"
-    (fun a -> Printf.sprintf "__as_process().exit(%s)" (arg 0 a))
+    (fun a -> Printf.sprintf "__as_process().exit(%s)" (arg 0 a));
+  (* File / argv surface for file-rewriting CLIs: `bun_`-named aliases of the
+     lowerings registered above, so no JS is duplicated. *)
+  List.iter (fun (alias, target) ->
+      Hashtbl.replace bun_builtins alias (Hashtbl.find bun_builtins target))
+    [ "bun_read_text_file", "readTextFile";
+      "bun_write_text_file", "writeTextFile";
+      "bun_try_write_text_file", "tryWriteTextFile";
+      "bun_path_exists", "pathExists";
+      "bun_args", "args" ]
 
 let builtins_for ctx =
   match ctx.host with Deno -> deno_builtins | Bun -> bun_builtins
