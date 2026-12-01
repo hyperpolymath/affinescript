@@ -612,6 +612,46 @@ const __as_concat = (a, b) => Array.isArray(a) ? a.concat(b) : (a + b);
 const __as_strSub = (s, start, n) => String(s).slice(start, start + n);
 const __as_strGet = (s, i) => String(s)[i];
 const __as_strFind = (s, n) => String(s).indexOf(n);
+// Unicode / UTF-8 octet primitives (docs/UNICODE-STRINGS.adoc). A JS string
+// is UTF-16; these view it as its Unicode scalar values and count the octets
+// of its UTF-8 encoding, so they agree with the interpreter and wasm (which
+// store UTF-8). A lone surrogate is not a scalar value and has no UTF-8
+// encoding: every primitive throws on one rather than substitute U+FFFD.
+const __as_codePoints = (s, who) => {
+  s = String(s);
+  const out = [];
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 0xD800 && c <= 0xDBFF && i + 1 < s.length) {
+      const d = s.charCodeAt(i + 1);
+      if (d >= 0xDC00 && d <= 0xDFFF) {
+        out.push(((c - 0xD800) << 10) + (d - 0xDC00) + 0x10000); i++; continue;
+      }
+    }
+    if (c >= 0xD800 && c <= 0xDFFF) {
+      throw new Error(`${who ?? "code_points"}: lone surrogate at UTF-16 index ${i} (the string is not a sequence of Unicode scalar values; was it cut mid-character by string_sub?)`);
+    }
+    out.push(c);
+  }
+  return out;
+};
+const __as_utf8Width = (cp) => (cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4);
+const __as_utf8ByteLength = (s) => {
+  let n = 0;
+  for (const cp of __as_codePoints(s, "utf8_byte_length")) n += __as_utf8Width(cp);
+  return n;
+};
+const __as_stringFromCodePoints = (cps) => {
+  let s = "";
+  for (let i = 0; i < cps.length; i++) {
+    const n = cps[i];
+    if (!Number.isInteger(n) || n < 0 || n > 0x10FFFF || (n >= 0xD800 && n <= 0xDFFF)) {
+      throw new Error(`string_from_code_points: ${n} at index ${i} is not a Unicode scalar value (0..0x10FFFF excluding surrogates)`);
+    }
+    s += String.fromCodePoint(n);
+  }
+  return s;
+};
 const __as_charToInt = (c) => String(c).codePointAt(0);
 const __as_intToChar = (n) => String.fromCodePoint(n);
 const __as_strCharCodeAt = (s, i) => (i >= 0 && i < s.length ? s.charCodeAt(i) : -1);
@@ -1244,6 +1284,13 @@ let () =
   b "string_get"     (fun a -> Printf.sprintf "__as_strGet(%s, %s)" (arg 0 a) (arg 1 a));
   b "string_sub"     (fun a -> Printf.sprintf "__as_strSub(%s, %s, %s)" (arg 0 a) (arg 1 a) (arg 2 a));
   b "string_find"    (fun a -> Printf.sprintf "__as_strFind(%s, %s)" (arg 0 a) (arg 1 a));
+  (* Unicode / UTF-8 octet primitives (docs/UNICODE-STRINGS.adoc): unlike
+     `len`/`string_get`/`string_sub` above (UTF-16 code units on this
+     backend), these mean the same on every backend. *)
+  b "utf8_byte_length" (fun a -> Printf.sprintf "__as_utf8ByteLength(%s)" (arg 0 a));
+  b "code_points"      (fun a -> Printf.sprintf "__as_codePoints(%s)" (arg 0 a));
+  b "string_from_code_points"
+    (fun a -> Printf.sprintf "__as_stringFromCodePoints(%s)" (arg 0 a));
   b "to_lowercase"   (fun a -> Printf.sprintf "String(%s).toLowerCase()" (arg 0 a));
   b "to_uppercase"   (fun a -> Printf.sprintf "String(%s).toUpperCase()" (arg 0 a));
   b "trim"           (fun a -> Printf.sprintf "String(%s).trim()" (arg 0 a));
@@ -1574,7 +1621,7 @@ let builtins_for ctx =
 
 let int_returning_builtins =
   [ "len"; "string_find"; "string_char_code_at"; "char_to_int";
-    "string_length" ]
+    "string_length"; "utf8_byte_length" ]
 
 (* Conservative "is this expression provably an [Int]?" Used only to decide
    whether a `/` should truncate; a [false] is always safe (keeps `/`). *)

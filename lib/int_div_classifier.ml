@@ -50,7 +50,7 @@ let pat_var_name : pattern -> string option = function
     Option<Int>.) *)
 let int_returning_builtins =
   [ "len"; "string_find"; "string_char_code_at"; "char_to_int";
-    "string_length" ]
+    "string_length"; "utf8_byte_length" ]
 
 (* ---------------------------------------------------------------------- *
  * Mutable per-pass state
