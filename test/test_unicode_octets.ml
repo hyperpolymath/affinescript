@@ -100,15 +100,12 @@ let exec b ~name src =
     let out = Filename.concat workdir (name ^ ".wasm") in
     Result.map (fun () -> run ("bun run " ^ q out)) (compile out "")
 
-(* The interpreter's println shows a String as an OCaml-quoted literal; the
-   labels are ASCII, so stripping the quotes recovers the line. *)
+(* The printed lines. Every backend, the interpreter included (since #833),
+   prints a String as its characters, so no line is unquoted here. *)
 let lines s =
   String.split_on_char '\n' s
   |> List.map String.trim
   |> List.filter (fun l -> l <> "")
-  |> List.map (fun l ->
-       let n = String.length l in
-       if n >= 2 && l.[0] = '"' && l.[n - 1] = '"' then String.sub l 1 (n - 2) else l)
 
 let skip b what =
   Printf.printf "SKIP [%s] %s: host runtime not on PATH\n%!" (backend_name b) what
@@ -218,9 +215,9 @@ let stdlib_labels =
   [ "width_1"; "width_2"; "width_2_top"; "width_3"; "width_3_top"; "width_4";
     "count"; "slice_mid"; "slice_astral"; "slice_clamped"; "slice_empty" ]
 
-(* code_points_within_octets recurses; the tree-walking interpreter cannot
-   yet run a self-recursive top-level fn (docs/UNICODE-STRINGS.adoc,
-   "Findings"), so this runs on Bun-ESM only. *)
+(* code_points_within_octets recurses. The tree-walking interpreter could not
+   run a self-recursive top-level fn until #833, so this used to run on
+   Bun-ESM only; it now runs on the interpreter as well. *)
 let fit_program = {|use utf8::{code_points_within_octets, code_point_slice};
 |} ^ check_fn ^ Printf.sprintf {|
 pub fn main() -> () {
@@ -299,6 +296,6 @@ let tests =
           `Quick (expect_loud_failure b ~name src)) bs)
     failing_programs
   @ List.map (fun b -> per b "stdlib utf8" stdlib_program stdlib_labels) [ Interp; Bun_esm ]
-  @ [ per Bun_esm "stdlib utf8 fit" fit_program fit_labels ]
+  @ List.map (fun b -> per b "stdlib utf8 fit" fit_program fit_labels) [ Interp; Bun_esm ]
   @ List.map (fun b -> per b "user definitions shadow the intrinsics" shadow_program shadow_labels)
       [ Interp; Bun_esm; Js; Wasm ]
