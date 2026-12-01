@@ -612,6 +612,84 @@ let preamble_ctor_shared (td : type_decl) (vd : variant_decl) : bool =
   | _ -> false
 
 (* ============================================================================
+   Closed-world check for builtins (#832)
+
+   [gen_expr] emits a variable as its bare (mangled) name.  The front end
+   accepts every name [Resolve.seed_builtins] seeds, but this backend's
+   runtime prelude defines only a few of them.  A program that named any
+   other builtin (`len`, `string_sub`, `int_to_string`, ...) used to compile
+   and then stop with a `ReferenceError` when the call was reached.  The
+   reference is now refused at compile time, by name.
+
+   The set of builtins is taken from the resolver itself, so a builtin added
+   there is refused here until this backend provides it: the two lists cannot
+   drift apart silently.
+   ============================================================================ *)
+
+(** Every name the resolver seeds as a builtin. *)
+let resolver_builtins : Symbol.t Lazy.t =
+  lazy (let s = Symbol.create () in Resolve.seed_builtins s; s)
+
+let is_resolver_builtin (name : string) : bool =
+  Symbol.lookup (Lazy.force resolver_builtins) name <> None
+
+(** Free names of every body this backend emits: function bodies (minus
+    their parameters) and constant initialisers.  `impl` blocks are erased by
+    [gen_top_level], so their bodies are not emitted and are not checked.
+    Uses [Ast.free_names], so a parameter, `let`, match-arm, lambda or `for`
+    binder of the same name hides the builtin, as it does in the emitted JS. *)
+let emitted_free_names (program : program) : string list =
+  List.concat_map (function
+      | TopFn fd ->
+        let params =
+          List.map (fun (p : param) -> p.p_name.name) fd.fd_params in
+        let free = match fd.fd_body with
+          | FnExpr e -> Ast.free_names e
+          | FnBlock b -> Ast.free_names_block b
+        in
+        List.filter (fun n -> not (List.mem n params)) free
+      | TopConst { tc_value; _ } -> Ast.free_names tc_value
+      | TopType _ | TopEffect _ | TopTrait _ | TopImpl _ -> [])
+    program.prog_decls
+
+(** Top-level value names the program itself binds in the emitted script. *)
+let program_top_names (program : program) : string list =
+  List.concat_map (function
+      | TopFn fd -> [ fd.fd_name.name ]
+      | TopConst { tc_name; _ } -> [ tc_name.name ]
+      | TopType { td_body = TyEnum variants; _ } ->
+        List.map (fun (vd : variant_decl) -> vd.vd_name.name) variants
+      | TopType _ | TopEffect _ | TopTrait _ | TopImpl _ -> [])
+    program.prog_decls
+
+(** Builtins the program refers to that the emitted script would not define.
+    [runtime_provides n] says whether the runtime (the prelude, plus any
+    alias [generate] emits) binds [n] at top level.  Sorted, no duplicates. *)
+let unprovided_builtins ~(runtime_provides : string -> bool)
+    (program : program) : string list =
+  let own = program_top_names program in
+  emitted_free_names program
+  |> List.filter (fun n ->
+      is_resolver_builtin n
+      && not (List.mem n own)
+      && not (runtime_provides n))
+  |> List.sort_uniq compare
+
+let refuse_unprovided_builtins ~runtime_provides (program : program) : unit =
+  match unprovided_builtins ~runtime_provides program with
+  | [] -> ()
+  | names ->
+    let quoted = String.concat ", " (List.map (fun n -> "`" ^ n ^ "`") names) in
+    failwith
+      (Printf.sprintf
+         "%s %s not provided by the JS-text backend: the emitted script \
+          would stop with a ReferenceError when the reference is reached \
+          (#832). The Bun-ESM backend (`--bun-esm`, output `.bun.js`) and \
+          the interpreter (`eval`) provide more of the builtins"
+         (if List.length names = 1 then "builtin" else "builtins")
+         (quoted ^ (if List.length names = 1 then " is" else " are")))
+
+(* ============================================================================
    Main Code Generation Entry Point
    ============================================================================ *)
 
@@ -661,6 +739,10 @@ let generate (program : program) (symbols : Symbol.t) : string =
             refusing to emit a script in which one replaces the other (#801)"
            name)
   in
+  (* #832: every runtime name is in [top_names] by now and no program name
+     is yet, so membership means "the runtime binds it". *)
+  refuse_unprovided_builtins
+    ~runtime_provides:(fun n -> Hashtbl.mem top_names (mangle n)) program;
   List.iter (fun top ->
       match top with
       | TopFn fd ->
