@@ -111,6 +111,13 @@ type codegen_ctx = {
      exit, an [Int] classification gained by an assignment to any other
      (enclosing) name is kept; see {!with_locals_scope}. *)
   block_decls : (string, unit) Hashtbl.t;
+  (* Source name -> emitted JS name, for a `let` binder emitted under a
+     fresh name (see {!let_renames}). Consulted by {!resolve_var}; scoped
+     like {!locals}. *)
+  renames : (string, string) Hashtbl.t;
+  (* Binder renames {!gen_pattern} applies to the pattern being declared
+     right now; empty otherwise. *)
+  pat_renames : (string, string) Hashtbl.t;
   (* True while emitting a synthesised `async` method body. The
      expression-position IIFE wrappers (block/try/match/let/return) must
      then be `async` and awaited, because they may contain an awaited
@@ -146,6 +153,8 @@ let create_ctx host symbols = {
   locals = Hashtbl.create 16;
   int_callables = Hashtbl.create 8;
   block_decls = Hashtbl.create 8;
+  renames = Hashtbl.create 8;
+  pat_renames = Hashtbl.create 4;
   in_async = false;
   top_names = Hashtbl.create 128;
   public_ctors = Hashtbl.create 32;
@@ -1455,7 +1464,10 @@ let claim_runtime ctx (js : string) : unit =
 let resolve_var ctx (name : string) : string =
   match ctx.self_name with
   | Some s when s = name -> "this"
-  | _ -> mangle name
+  | _ ->
+      (match Hashtbl.find_opt ctx.renames name with
+       | Some js -> js
+       | None -> mangle name)
 
 (* ============================================================================
    Integer-operand inference for division (issue #478)
@@ -1642,6 +1654,46 @@ let track_int_binding ctx (name : string) (value : expr) : unit =
   if expr_is_int ctx value then Hashtbl.replace ctx.int_vars name ()
   else Hashtbl.remove ctx.int_vars name
 
+(* Fresh temporaries and binder names (`$`-suffixed, so never a source
+   identifier) for `let` lowering. *)
+let let_tmp_counter = ref 0
+
+(* Does [js] contain [ident] as an identifier token (not a property after
+   `.`)? Over-approximates: a string literal or an object key also counts,
+   which only costs an unneeded rename. *)
+let mentions_ident (js : string) (ident : string) : bool =
+  let n = String.length js and m = String.length ident in
+  let is_id c =
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+    || c = '_' || c = '$'
+  in
+  let rec go i =
+    if i + m > n then false
+    else if String.sub js i m = ident
+         && (i = 0 || (not (is_id js.[i - 1]) && js.[i - 1] <> '.'))
+         && (i + m = n || not (is_id js.[i + m]))
+    then true
+    else go (i + 1)
+  in
+  m > 0 && go 0
+
+(* The binders of a `let` that must be emitted under a fresh name. A JS
+   `const x` is in its temporal dead zone for its whole block, so
+   `const x = x + 1` throws when the initializer reads the outer `x`;
+   and `function f(x) { const x = ... }` is a SyntaxError. So a binder is
+   renamed when its initializer mentions the name, or when it shadows a
+   name already bound in this function. `$` cannot occur in a source
+   identifier, so a fresh name cannot collide with one. *)
+let let_renames ctx (binders : string list) (init_js : string) :
+    (string * string) list =
+  List.filter_map
+    (fun n ->
+      if Hashtbl.mem ctx.locals n || mentions_ident init_js (mangle n) then begin
+        incr let_tmp_counter;
+        Some (n, Printf.sprintf "%s$%d" (mangle n) !let_tmp_counter)
+      end else None)
+    binders
+
 (* Reset [int_vars] / [int_array_vars] for a new function body and seed
    them from [Int]- and [Array<Int>]-typed params. Returns [ctx] with the
    fresh tables installed. *)
@@ -1662,7 +1714,7 @@ let enter_fn_scope ctx (params : param list) : codegen_ctx =
       if type_returns_int p.p_ty then Hashtbl.replace int_callables p.p_name.name ())
     params;
   { ctx with int_vars = tbl; int_array_vars = arr_tbl; locals; int_callables;
-             block_decls = Hashtbl.create 8 }
+             block_decls = Hashtbl.create 8; renames = Hashtbl.create 8 }
 
 (* Run [f] with [names] bound as locals, then restore the previous bindings,
    so a scoped binder (let body, lambda, match arm, loop) cannot shadow an
@@ -1672,21 +1724,30 @@ let with_locals : 'a. codegen_ctx -> string list -> (unit -> 'a) -> 'a =
   let mem t n = Hashtbl.mem t n in
   let had =
     List.map
-      (fun n -> (n, mem ctx.locals n, mem ctx.int_vars n, mem ctx.int_callables n))
+      (fun n ->
+        (n, mem ctx.locals n, mem ctx.int_vars n, mem ctx.int_callables n,
+         Hashtbl.find_opt ctx.renames n))
       names
   in
   (* A binder of no declared callable type shadows any [Int]-returning
      callable of the same name. *)
   List.iter
-    (fun n -> Hashtbl.replace ctx.locals n (); Hashtbl.remove ctx.int_callables n)
+    (fun n ->
+      Hashtbl.replace ctx.locals n ();
+      Hashtbl.remove ctx.int_callables n;
+      (* The binder is emitted under its own name. *)
+      Hashtbl.remove ctx.renames n)
     names;
   let set t n b = if b then Hashtbl.replace t n () else Hashtbl.remove t n in
   (* Restore every table the binders could change: an [Int] recorded for a
      binder inside [f] must not reach a same-named outer binding. *)
   let restore () =
     List.iter
-      (fun (n, l, i, c) ->
-        set ctx.locals n l; set ctx.int_vars n i; set ctx.int_callables n c)
+      (fun (n, l, i, c, r) ->
+        set ctx.locals n l; set ctx.int_vars n i; set ctx.int_callables n c;
+        match r with
+        | Some js -> Hashtbl.replace ctx.renames n js
+        | None -> Hashtbl.remove ctx.renames n)
       had
   in
   match f () with
@@ -1705,6 +1766,7 @@ let with_locals_scope : 'a. codegen_ctx -> (unit -> 'a) -> 'a = fun ctx f ->
   let saved_ints = Hashtbl.copy ctx.int_vars in
   let saved_callables = Hashtbl.copy ctx.int_callables in
   let saved_decls = Hashtbl.copy ctx.block_decls in
+  let saved_renames = Hashtbl.copy ctx.renames in
   Hashtbl.reset ctx.block_decls;
   let refill t src = Hashtbl.reset t; Hashtbl.iter (Hashtbl.replace t) src in
   let restore () =
@@ -1719,7 +1781,8 @@ let with_locals_scope : 'a. codegen_ctx -> (unit -> 'a) -> 'a = fun ctx f ->
     refill ctx.int_vars saved_ints;
     List.iter (fun n -> Hashtbl.replace ctx.int_vars n ()) gained;
     refill ctx.int_callables saved_callables;
-    refill ctx.block_decls saved_decls
+    refill ctx.block_decls saved_decls;
+    refill ctx.renames saved_renames
   in
   match f () with
   | v -> restore (); v
@@ -1732,9 +1795,6 @@ let with_locals_scope : 'a. codegen_ctx -> (unit -> 'a) -> 'a = fun ctx f ->
    resolution goes through {!resolve_var} (for [self] -> [this]); and a
    call whose head is a known [extern fn] lowers via {!deno_builtins}.
    ============================================================================ *)
-
-(* Fresh temporaries for `let` initializers lowered to statements. *)
-let let_tmp_counter = ref 0
 
 (* Initializer shapes {!gen_assign_tail} can lower to statements. *)
 let rec lowers_to_statements = function
@@ -1850,8 +1910,10 @@ let rec gen_expr ctx (expr : expr) : string =
       "(" ^ gen_expr ctx ei_cond ^ " ? " ^ gen_expr ctx ei_then ^ " : "
       ^ else_str ^ ")"
   | ExprLet { el_pat; el_value; el_body; el_mut; el_quantity = _; el_ty = _ } ->
-      let pat_str = gen_pattern ctx el_pat in
       let val_str = gen_expr ctx el_value in
+      let binders = pattern_binders el_pat in
+      let renames = let_renames ctx binders val_str in
+      let pat_str = gen_let_pattern ctx renames el_pat in
       let kw = if el_mut then "let" else "const" in
       (* `let x = v in body` is lexically scoped, so track [x]'s int-ness
          only for [body] and restore afterward — a leaked binding could
@@ -1870,7 +1932,9 @@ let rec gen_expr ctx (expr : expr) : string =
               | None -> fun () -> ()
             in
             let b =
-              with_locals ctx (pattern_binders el_pat) (fun () -> gen_expr ctx body)
+              with_locals ctx binders (fun () ->
+                List.iter (fun (n, r) -> Hashtbl.replace ctx.renames n r) renames;
+                gen_expr ctx body)
             in
             restore ();
             kw ^ " " ^ pat_str ^ " = " ^ val_str ^ "; return " ^ b ^ ";"
@@ -1918,6 +1982,16 @@ let rec gen_expr ctx (expr : expr) : string =
       let lctx = { ctx with in_async = false } in
       let names = List.map (fun (p : param) -> p.p_name.name) elam_params in
       with_locals lctx names (fun () ->
+        (* Typed parameters are classified by their own types, as in
+           {!enter_fn_scope}; an untyped or non-Int one shadows an outer
+           Int of the same name. *)
+        List.iter
+          (fun (p : param) ->
+            let n = p.p_name.name in
+            if type_head_is_int p.p_ty then Hashtbl.replace lctx.int_vars n ()
+            else Hashtbl.remove lctx.int_vars n;
+            if type_returns_int p.p_ty then Hashtbl.replace lctx.int_callables n ())
+          elam_params;
         with_locals_scope lctx (fun () ->
           if lowers_to_statements elam_body && expr_contains_return elam_body then
             (* A `return` in the body returns from the lambda: emit a block
@@ -1970,21 +2044,38 @@ and gen_literal (lit : literal) : string =
   | LitChar (c, _)     -> Js_codegen.js_string_lit (String.make 1 c)
   | LitUnit _          -> "Unit"
 
+and pattern_binder_js ctx (name : string) : string =
+  match Hashtbl.find_opt ctx.pat_renames name with
+  | Some js -> js
+  | None -> mangle name
+
+(* The JS for a `let` pattern whose binders [renames] are declared under
+   fresh names. *)
+and gen_let_pattern ctx (renames : (string * string) list) (pat : pattern) =
+  List.iter (fun (n, js) -> Hashtbl.replace ctx.pat_renames n js) renames;
+  let js = gen_pattern ctx pat in
+  Hashtbl.reset ctx.pat_renames;
+  js
+
 and gen_pattern ctx (pat : pattern) : string =
   match pat with
   | PatWildcard _ -> "_"
-  | PatVar name   -> mangle name.name
+  | PatVar name   -> pattern_binder_js ctx name.name
   | PatLit _      -> "_"
   | PatTuple pats ->
       "[" ^ String.concat ", " (List.map (gen_pattern ctx) pats) ^ "]"
   | PatRecord (fields, _) ->
       let strs = List.map (fun (n, sub) ->
         match sub with
-        | None     -> mangle n.name
+        | None ->
+            (* A punned field binds the field's own name. *)
+            (match Hashtbl.find_opt ctx.pat_renames n.name with
+             | Some js -> mangle n.name ^ ": " ^ js
+             | None -> mangle n.name)
         | Some sub -> mangle n.name ^ ": " ^ gen_pattern ctx sub
       ) fields in
       "{ " ^ String.concat ", " strs ^ " }"
-  | PatAs (id, _)  -> mangle id.name
+  | PatAs (id, _)  -> pattern_binder_js ctx id.name
   | PatCon (id, _) -> mangle id.name
   | PatOr (p, _)   -> gen_pattern ctx p
 
@@ -2360,6 +2451,7 @@ and gen_stmt ctx (stmt : stmt) : string =
         gen_expr ctx sl_value ^ ";"
   | StmtLet { sl_pat; sl_value; sl_mut; sl_quantity = _; sl_ty } ->
       let kw = if sl_mut then "let" else "const" in
+      let binders = pattern_binders sl_pat in
       let js =
         if lowers_to_statements sl_value && expr_contains_return sl_value then begin
           (* `let x = match e { A(v) => v, B(err) => return f(err) };`
@@ -2370,12 +2462,18 @@ and gen_stmt ctx (stmt : stmt) : string =
              `return` is a real function return. *)
           incr let_tmp_counter;
           let tmp = Printf.sprintf "$let_tmp_%d" !let_tmp_counter in
-          "let " ^ tmp ^ "; " ^ gen_assign_tail ctx tmp sl_value ^ " "
-          ^ kw ^ " " ^ gen_pattern ctx sl_pat ^ " = " ^ tmp ^ ";"
-        end else
-          kw ^ " " ^ gen_pattern ctx sl_pat ^ " = "
-          ^ gen_expr ctx sl_value ^ ";"
+          let init = "let " ^ tmp ^ "; " ^ gen_assign_tail ctx tmp sl_value in
+          let renames = let_renames ctx binders init in
+          let pat = gen_let_pattern ctx renames sl_pat in
+          (init ^ " " ^ kw ^ " " ^ pat ^ " = " ^ tmp ^ ";", renames)
+        end else begin
+          let init = gen_expr ctx sl_value in
+          let renames = let_renames ctx binders init in
+          let pat = gen_let_pattern ctx renames sl_pat in
+          (kw ^ " " ^ pat ^ " = " ^ init ^ ";", renames)
+        end
       in
+      let js, renames = js in
       (* Track an [Int]-bound name for the rest of this block (#478).
          {!with_locals_scope} restores the enclosing binding on exit. *)
       (match pat_var_name sl_pat with
@@ -2383,9 +2481,11 @@ and gen_stmt ctx (stmt : stmt) : string =
        | None -> ());
       (* Bound after its initializer is emitted: `let len = len(s);` still
          calls the intrinsic. Lasts to the end of the enclosing scope. *)
-      let binders = pattern_binders sl_pat in
       List.iter
         (fun n ->
+          (match List.assoc_opt n renames with
+           | Some r -> Hashtbl.replace ctx.renames n r
+           | None -> Hashtbl.remove ctx.renames n);
           Hashtbl.replace ctx.locals n ();
           Hashtbl.replace ctx.block_decls n ();
           Hashtbl.remove ctx.int_callables n)
