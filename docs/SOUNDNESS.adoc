@@ -229,6 +229,18 @@ backstop refuses a planted collision in the flattener and in both JS
 emitters); `tests/codegen-bun/same_name_modules` runs #801's reproduction
 under Bun.
 
+| #827
+| Bun-ESM: a `let` that reads or shadows an enclosing name is emitted under
+a fresh name. `const x = x + 1` in a nested block threw `ReferenceError`, and
+a `let` rebinding a parameter was a `SyntaxError` that stopped the module
+loading. A lambda parameter typed `fn(..) -> Int` is an Int callable, so
+`len(s) / 2` truncates: a function declared `-> Int` returned `2.5`.
+| `fixed`
+| `test/test_let_rebind_bun.ml` (emitted JS) and `tests/codegen-bun/let_rebind`
+(run under Bun): parameter, nested,
+callable and mutable rebinds, destructuring, a lambda shadowing a renamed
+binding, an Int-typed lambda parameter.
+
 | #801 (impl methods)
 | Trait impl methods are emitted as free functions under their own names on
 Bun-ESM (trait dispatch is not lowered there), so `impl Eq for Int` and

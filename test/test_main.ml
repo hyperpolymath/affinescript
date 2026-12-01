@@ -34,6 +34,7 @@ let () =
       ("Record update + imported types", Test_records_and_imports.tests);
       ("Module mut (#548)", Test_module_mut.tests);
       ("Int-div on JS-text backend (#478)", Test_int_div_js.tests);
+      ("Bun-ESM let rebinding (#827)", Test_let_rebind_bun.tests);
       ("Deno builtins ↔ stdlib decls consistency", Test_deno_builtins_consistency.tests);
       ("Bun integer block scope", Test_int_scope_bun.tests);
       ("Unicode strings / UTF-8 octets, cross-backend", Test_unicode_octets.tests);
