@@ -138,3 +138,42 @@ jobs:
             exit 1
           fi
           echo "OK: all proofs mechanised; no axioms."
+
+  # Agda theory sources (formal/agda/, PROOF-POLICY §1). FAIL-CLOSED like the
+  # Coq job: the recipe fails if `agda` is absent, and every `*.agda` under
+  # formal/agda/ is checked without being listed.
+  #
+  # NOT the estate's pinned Agda. The proof lanes pin Agda 2.7.0.1 (mathesis
+  # `agda-proof-policy.yml`); this job runs Ubuntu 24.04's `agda-bin`, 2.6.3,
+  # and asserts that version so a silent package change fails the job. A run
+  # here is a real check under the canonical flags but is not receipt-grade.
+  # Provisioning 2.7.0.1 is an open owner decision (formal/agda/README.adoc).
+  agda-proofs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      AGDA_CI_VERSION: "2.6.3"
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Install Agda and just (Ubuntu packages)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq agda-bin just
+
+      - name: Record and assert the prover version
+        run: |
+          set -euo pipefail
+          agda --version
+          just --version
+          agda --version | head -1 | grep -qxF "Agda version ${AGDA_CI_VERSION}"
+
+      - name: Check every Agda module under the canonical flags
+        run: just -f formal/justfile check-agda
+
+      - name: Planted controls — each must fail the gate
+        run: just -f formal/justfile check-agda-controls
