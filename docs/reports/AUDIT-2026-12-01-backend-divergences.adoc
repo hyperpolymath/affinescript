@@ -73,7 +73,7 @@ plausible-wrong result.
 | A local or parameter does not shadow a same-named top-level fn on wasm
 | *Soundness hole*: silent wrong value
 | No (wasm is brought in line with interp and Bun)
-| #838 (fixed in draft #840)
+| #838 (fixed by #840, merged)
 
 | A named fn passed as a value fails to compile on wasm
 | Loud divergence (compile-time refusal)
@@ -285,12 +285,12 @@ Classification::
 The shadowing bug is a *soundness hole* (a silent wrong value). The invalid
 wasm is a loud divergence.
 
-Fix (*most elegant and correct*, implemented in draft #840)::
+Fix (*most elegant and correct*, implemented in #840, merged)::
 Look up locals first in the call arm, as the `ExprVar` paths already do. Add
 one `intern_type` helper and use it at all three `CallIndirect` sites. This
 changes which function a call reaches only where wasm disagreed with the
 interpreter and Bun-ESM. A name that is not a local resolves as before. Four
-run tests fail on `ee211d3` and pass on #840.
+run tests fail on `ee211d3` and pass since #840 (`c2a5493`).
 
 == 8. A named function passed as a value fails to compile on wasm (#839)
 
