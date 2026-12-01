@@ -4,7 +4,7 @@
 // Freshness stamp — a real main-ancestor commit (survives squash-merge); advance
 // it (and --reseal) in any change that touches a soundness path. See "Keeping
 // this honest" and tools/check-soundness-ledger.sh (property 4).
-:ground-truth-sha: 4248912
+:ground-truth-sha: 0cf73b2
 :ground-truth-date: 2026-12-01
 :stamp-verified-by: tools/check-soundness-ledger.sh
 :toc: macro
@@ -291,6 +291,26 @@ write, so a user `int_to_string` / `string_slice` does not capture them.
 core wasm; every wasm case fails on `4248912`. Also: an `extern fn` in scope
 keeps the lowering; the lowerings still run; `show`/`slice` are not captured;
 a local and an imported definition win)
+
+| #830
+| Core-wasm heap allocations can no longer overwrite string literals. The
+heap-pointer global used to start at a fixed 1024 while literals were laid
+out from a fixed 2048, so a program that allocated more than ~1 KiB
+silently corrupted its own literals (#829's 60-line repro printed 21 lines,
+then `label_number_22abe`, then trapped). The heap base is now computed
+after code generation as the 8-aligned end of the last data segment, the
+initial memory covers it, and `generate_module` refuses (compile-time
+error) any module whose heap base lies below the end of static data. There
+is no `memory.grow`; exhausting the heap is an out-of-bounds trap, not a
+write into the literal region. Layout invariant:
+`docs/WASM-MEMORY-LAYOUT.adoc`.
+| `fixed`
+| `test/test_wasm_heap_layout.ml` (`test_wasm_heap_base_below_data_end_refused`
+— the gate refuses the old layout; `test_wasm_heap_after_literals_static`;
+`test_wasm_heap_repro_runs` and
+`test_wasm_heap_literals_intact_after_alloc` — run under Bun's WASI;
+`test_wasm_heap_exhaustion_traps`); `lib/codegen.ml`
+`memory_layout_of_datas` / `check_memory_layout`
 |===
 
 == Still open — read before claiming "sound"
