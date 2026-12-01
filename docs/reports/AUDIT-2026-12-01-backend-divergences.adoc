@@ -63,7 +63,7 @@ plausible-wrong result.
 | A user fn named like a wasm-intercepted intrinsic is silently replaced
 | *Soundness hole*: silent wrong value
 | No
-| #836 (pinned `open (tracked)` in this PR)
+| #836 (fixed by #841, merged)
 
 | An intrinsic used as a value (e.g. `len`) emits a bare name on Bun-ESM
 | Loud divergence, at the wrong phase
@@ -233,12 +233,11 @@ names by spelling (`ExprVar id when id.name = "…"`) before checking whether
 the name resolves to a user declaration.
 
 Classification::
-*Soundness hole*: a silent wrong value on a supported path. This PR pins it
-in `docs/SOUNDNESS.adoc` as `open (tracked)` with an xfail pin,
-`test_wasm_intrinsic_shadow_xfail`. With the `string_sub` intercept removed,
-the pin flips to XPASS, which confirms it detects the hole. It is not fixed
-here: some arms deliberately intercept stdlib `extern fn`s, so each of the 20
-arms needs auditing.
+*Soundness hole*: a silent wrong value on a supported path. Fixed on `main` by
+#841 (`0cf73b2`), which `docs/SOUNDNESS.adoc` records as `fixed`. #841 guards
+all 26 arms through `intrinsic_callee`: a name the program defines wins, and
+an `extern fn` keeps its lowering. An earlier version of this PR pinned the
+hole with an xfail test. The pin was dropped when #841 landed.
 
 Recommended fix (*most elegant and correct*)::
 Tag builtin calls at resolution and match on the tag in codegen, so a user
