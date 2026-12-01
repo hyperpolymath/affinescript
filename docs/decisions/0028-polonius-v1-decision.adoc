@@ -362,7 +362,7 @@ What changes for users:: A reference expression is a parse error with a pointer 
 Soundness exposure:: The smallest of any option. What remains is move tracking and call-site exclusivity, which the checker handles and the controls confirm.
 Precedent:: #558. Refinement predicates parsed but were not enforced, so the surface was removed in v1; `docs/SOUNDNESS.adoc` records it as `removed`, "so there is no unenforced surface left to mislead anyone". References today are a surface that is neither soundly checked nor implemented at run time.
 Proof obligations:: P-3 reduces to use-after-move plus call-site exclusivity. P-4 is unaffected.
-Safe if:: the 41 reference-using test files are converted to parse-reject fixtures or moved behind the post-v1 flag, and `ref`-mode call semantics are confirmed on each backend.
+Safe if:: the 41 reference-using test files are converted to parse-reject fixtures or moved behind the post-v1 flag, and `ref`- and `mut`-mode call semantics are confirmed on each backend. The `mut` case fails that check today (<<experiments>>): E removes the unsound static surface, not the lost write through a `mut` parameter.
 Cost:: It removes a headline feature from v1, and the Rust-to-AffineScript migration campaign would have to translate `&`-heavy code into parameter modes.
 
 === 4.7 Option F — external Datalog oracle (complementary)
@@ -494,14 +494,14 @@ What has to be true for this to be safe:
 
 * the 41 reference-using test files are converted or fenced, and a probing round over parameter modes alone finds nothing;
 * `docs/SOUNDNESS.adoc` gains a row for each class, moving from `open (tracked)` with a pin to `fixed` or `removed` as the rules land;
-* the Wasm reference-copy behaviour is fenced loud or fixed, independently;
+* the run-time behaviour of what E keeps is fenced loud or fixed: a write through a `mut` parameter is silently lost on core Wasm and Bun-ESM today (#848), and option E does not remove `mut` parameters;
 * the capability matrix, README and ADR-022 state the v1 restriction, and #553 is re-scoped to "restore reference expressions, first as second-class (R1–R4), then first-class".
 
 What this recommendation does not claim: that the checker is sound on what option E leaves. It claims that every known unsound program needs a reference expression, which E removes, and that the remaining surface (moves and call-site exclusivity) passes the controls.
 
 Options G and H do not change the recommendation. They change what follows it.
 
-* *G* is adopted as the candidate statement of what D must satisfy, pending the Agda experiment. It is not a route to v1 by itself. (Written before the review finding in <<unsound-g>>; G would have flagged `U-G1` as a liveness failure, part 2 of its obligations.)
+* *G* is adopted as the candidate statement of what D must satisfy, pending the Agda experiment. It is not a route to v1 by itself. (The experiment shows the fibre statement alone does not catch `U-G1`: that program satisfies it and fails only R4, the exclusivity rule. Provenance and liveness are not enough without it.)
 * *H* is where option E leads, and E is now the recommendation: once references are parameter modes only, a single quantity checker is the natural end state. It is not ready, because the quantity checker has two open holes and lacks the grades it would need.
 
 [#regardless]
@@ -521,8 +521,8 @@ Options G and H do not change the recommendation. They change what follows it.
 |===
 | For | Experiment | Pass criterion
 | D
-| Implement R1–R4 behind a flag on a branch. Run the kit plus `U-G1`, the full test suite and the corpus sweep.
-| `U`: 15 of 15 and `U-G1` rejected. `K`: 8 of 8 rejected. `S`: exactly `S-07`, `S-19`, `S-20` newly rejected. Corpus: no change outside `test/` and `tests/`.
+| Implement R1–R4, plus rules or fixes for `D-01`, `D-06` and `D-19`, behind a flag on a branch. Run the kit plus those four programs, the full test suite and the corpus sweep.
+| `U`: 15 of 15 rejected, and `U-G1`, `D-01`, `D-06` and `D-19` rejected (all 19 known programs). R1–R4 do not cover the last three, so D cannot pass until rules or checker fixes for them exist. `K`: 8 of 8 rejected. `S`: exactly `S-07`, `S-19`, `S-20` newly rejected. Corpus: no change outside `test/` and `tests/`.
 
 | D, E
 | Fourth adversarial round restricted to the second-class fragment (or to parameter modes for E), with paired controls, as in `issues-drafts/09`.
@@ -542,7 +542,7 @@ Options G and H do not change the recommendation. They change what follows it.
 
 | All
 | Decide reference run-time semantics per backend: by-reference, or loud refusal.
-| `let mut x = 5; let r = &mut x; *r = 100; x` returns `100` or fails loudly on every backend.
+| Both of these, on every backend: (1) `let mut x = 5; let r = &mut x; *r = 100; x` returns `100` or fails loudly; (2) the `mut` *parameter* case, `fn set(mut m: Int) -> Int { m = 100; return 0; }` then `let mut x = 5; set(x); x`, returns `100` or fails loudly. Rejecting `&mut` at parse time (option E) satisfies only the first. The second is not satisfied today: it returns `5` silently on core Wasm and on Bun-ESM, and fails at run time in the interpreter.
 |===
 
 == 8. Beyond this repository

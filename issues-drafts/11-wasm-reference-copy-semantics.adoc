@@ -93,3 +93,10 @@ a `+mut+` parameter until that exists. The second matches how #555 was
 fenced. Whichever is chosen needs a run-time fixture on every backend.
 
 Refs #553, #563, #555, #520.
+
+=== Addendum (2026-12-01): Bun-ESM loses the `+mut+`-parameter write too
+
+Running the `+mut+`-parameter program above with a `+println(int_to_string(x))+`
+before the final `+x+`, compiled to Bun-ESM and run under Bun, prints `+5+`.
+So the lost write is silent on two backends, core Wasm and Bun-ESM, not one.
+This matters for ADR-028: its recommended option keeps `+mut+` parameters.
