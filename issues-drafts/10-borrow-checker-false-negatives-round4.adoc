@@ -1,0 +1,146 @@
+== Borrow checker accepts use-after-move, aliased `+&mut+` and a dangling reference (round 4: aggregate copy-out, nested reassign, closure capture, deref-reborrow)
+
+____
+*Filed 2026-12-01 as https://github.com/hyperpolymath/affinescript/issues/847[#847].* The issue is the live record; this file is the in-tree copy.
+____
+
+____
+*Parked draft (2026-12-01).* No SPDX header added — owner-only per the
+no-automated-licence-edits directive; owner adds the standard
+issue-draft header (as on 01–08) and commits signed. Written while
+preparing the #553 v1 decision record
+(`+docs/decisions/0028-polonius-v1-decision.adoc+`). Filing this as a
+GitHub issue from that session was blocked by its permission policy, so
+the text is parked here ready to file. Suggested title: "soundness:
+borrow checker accepts use-after-move, aliased &mut and a dangling ref
+via aggregate copy-out, nested reassign, closure capture and
+deref-reborrow (T0; absent from SOUNDNESS.adoc)".
+____
+
+____
+*STATUS: found, NOT fixed.* No soundness-path code was changed. Every
+program below was run against `+main+` at `+4248912+`: each "`unsound`"
+program prints `+Type checking passed+`; each control is rejected.
+____
+
+The production borrow checker (`+lib/borrow.ml+`) accepts programs that
+use a value after it was moved, hold two live `+&mut+` to one place,
+write under a live shared borrow, and return a reference to a dead
+local. These are false negatives of the same class as #554.
+
+This matters for #563 directly. The v1-cut wording there ("`lexical
+checker + #554 fixed + disclosed over-rejection`") assumes the lexical
+checker's only defect is incompleteness. It is not.
+
+=== Reproduce
+
+The probe kit in appendix A.4 of
+`+docs/decisions/0028-polonius-v1-decision.adoc+` writes all programs
+and prints the verdicts (`+bash kit.sh+`). A single case by hand:
+
+[source,sh]
+----
+dune build
+cat > /tmp/p.affine <<'P'
+module P;
+fn pick(ref x: Int) -> ref Int { return &x; }
+fn consume(own v: Int) -> Int { return v; }
+fn main() -> Int { let a: Int = 7; let r = &a; let t = (r, 0); let _g = consume(a); let v = *(t.0); return v; }
+P
+./_build/default/bin/main.exe check /tmp/p.affine    # Type checking passed
+----
+
+=== Accepted, unsound
+
+[cols="1,3,5,2",options="header"]
+|===
+| Id | Class | `+main+` body, or full program | Violation
+| U-A1 | borrow copied out of its binder into a tuple | `+let a: Int = 7; let r = pick(a); let t = (r, 0); let _g = consume(a); let v = *(t.0); return v;+` | use after move
+| U-A2 | same, plain `+&+` | `+let a: Int = 7; let r = &a; let t = (r, 0); let _g = consume(a); let v = *(t.0); return v;+` | use after move
+| U-A3 | same, array | `+let a: Int = 7; let r = &a; let xs = [r]; let _g = consume(a); let v = *(xs[0]); return v;+` | use after move
+| U-A4 | write under a live shared borrow | `+let mut a: Int = 7; let r = &a; let t = (r, 0); a = 9; return *(t.0);+` | shared XOR exclusive
+| U-A5 | two live `+&mut+` | `+let mut x = 5; let r = &mut x; let t = (r, 0); let s = &mut x; *s = 1; *(t.0)+` | shared XOR exclusive
+| U-A6 | dangling reference escapes | `+fn leak() -> ref Int { let x: Int = 5; let t = (&x, 0); return t.0; }+` | borrow outlives owner
+| U-B1 | ref binder reassigned inside a loop | `+let a: Int = 7; let b: Int = 8; let mut r = &a; let mut i = 0; while i < 1 { r = &b; i = i + 1; } let _g = consume(b); let v = *r; return v;+` | use after move
+| U-B2 | reassigned inside `+if+` | `+let a: Int = 7; let b: Int = 8; let c = true; let mut r = pick(a); if c { r = pick(b); } let _g = consume(b); let v = *r; return v;+` | use after move
+| U-B3 | reassigned inside a `+match+` arm | `+let a: Int = 7; let b: Int = 8; let mut r = &a; match 1 { 1 => { r = &b; }, _ => { } } let _g = consume(b); return *r;+` | use after move
+| U-C1 | closure captures a ref binder | `+let a: Int = 7; let r = &a; let f = fn() -> Int { *r }; let _g = consume(a); return f();+` | use after move
+| U-D1 | return-borrow summary misses an aggregate-wrapped borrow | `+fn wrap(ref x: Int) -> ref Int { return (&x, 0).0; }+` then `+let a: Int = 7; let r = wrap(a); let _g = consume(a); return *r;+` | use after move
+| U-D2 | same, tuple-typed return | `+fn wrap(ref x: Int) -> (ref Int, Int) { return (&x, 0); }+` then `+let a: Int = 7; let t = wrap(a); let _g = consume(a); return *(t.0);+` | use after move
+| U-E1 | deref-reborrow records no loan | `+let mut x = 5; let r = &mut x; let r2 = &mut *r; *r2 = 99; *r = 100; *r2+` | two live `+&mut+`
+| U-E2 | same, launders a move | `+let mut x = 5; let r = &mut x; let r2 = &mut *r; let gone = consume(x); *r2 + gone+` | use after move
+| U-E3 | same, shared | `+let x = 5; let r = &x; let r2 = &*r; let gone = consume(x); *r2 + gone+` | use after move
+|===
+
+=== Controls (all correctly rejected)
+
+[cols="1,2,5",options="header"]
+|===
+| Id | Guards | `+main+` body, or full program
+| K-1 | A1, D1 | `+let a: Int = 7; let r = pick(a); let _g = consume(a); return *r;+`
+| K-2 | A2, C1 | `+let a: Int = 7; let r = &a; let _g = consume(a); return *r;+`
+| K-3 | A4 | `+let mut a: Int = 7; let r = &a; a = 9; return *r;+`
+| K-4 | A5, E1 | `+let mut x = 5; let a = &mut x; let b = &mut x; *a + *b+`
+| K-5 | A6 | `+fn leak() -> ref Int { let x: Int = 5; return &x; }+`
+| K-6 | B1–B3 | `+let a: Int = 7; let b: Int = 8; let mut r = &a; r = &b; let _g = consume(b); return *r;+`
+| K-7 | C1 | `+let a: Int = 7; let f = fn() -> Int { a }; let _g = consume(a); return f();+`
+| K-8 | all | `+let a: Int = 7; let _g = consume(a); return a;+`
+|===
+
+=== What is and is not new
+
+* Classes A and B are documented in source, not in the ledger. The
+"`Still deferred`" trailer of `+lib/borrow.ml+` describes the copied-out
+claim and the loop-body reassign as accepted, low-severity residuals for
+#553.
+* Classes D and E are holes 1 and 4 of
+`+issues-drafts/09-round3-borrow-affine-soundness-probe.adoc+`. No
+GitHub issue was found for them. They still reproduce.
+* Class C and probes U-A4 to U-A6 were not found recorded anywhere.
+* Draft 09's holes 2 and 3 (`+@linear+` consumed once per loop
+iteration; `+@linear+` dropped on one branch) are in
+`+lib/quantity.ml+`. Both still reproduce. They need their own issue.
+* `+docs/SOUNDNESS.adoc+` states "`There are no soundness-relevant holes
+outside this table`". None of the above has a row or a pinned xfail. The
+ledger was not edited: it is content-bound and a soundness path.
+
+=== Does the test-only Polonius extractor (#553, M3) catch these?
+
+Partly. `+Borrow_extract.program_has_borrow_error+` rejects U-B1, U-B2
+and U-B3 and accepts the other 12. It also accepts controls K-5, K-7 and
+K-8. Wiring the existing extractor would not close this.
+
+=== Severity, stated carefully
+
+These are accepts-wrong-program defects, the class #563 puts in T0.
+Memory corruption was *not* demonstrated: on core Wasm `+&e+` copies the
+operand into a fresh heap cell, so a stale reference reads a stale copy,
+and the interpreter rejects most reference programs at run time. That
+run-time behaviour is its own defect (draft 11) and is not a soundness
+argument. The static guarantee "`no use after move, no aliased
+`+&mut+``" is false today.
+
+=== Handling
+
+Options are in `+docs/decisions/0028-polonius-v1-decision.adoc+`. In
+short: close these in the origin-based checker (#553), or restrict
+references for v1 so the constructs that defeat the lexical checker
+cannot be written. Measured impact of the restriction on the repo corpus
+is zero files outside `+test/+` and `+tests/+`, because no such file
+contains a `+&+` or `+&mut+` expression.
+
+Refs #553, #563, #554, #515.
+
+=== Addendum (2026-12-01, found during review of ADR-028): a sixteenth program
+
+[source,affinescript]
+----
+module P;
+fn main() -> Int { let mut x = 5; let r = &mut x; let r2 = r; *r2 = 99; *r = 100; *r2 }
+----
+
+`+Type checking passed+`. Copying a `+&mut+` binder leaves two usable
+exclusive references; the copied-from binder is not retired. Control:
+K-4. Unlike the 15 above it uses no aggregate, closure, nested
+reassignment or deref-reborrow, so restricting those constructs does not
+close it. See ADR-028 section 2.4. Not yet added to #847.
