@@ -126,3 +126,5 @@ tools/vendor/
 /affinescript-router/e2e/node_modules/
 /tests/codegen-bun/collision/*.log
 /tests/codegen-bun/collision/*.bun.js
+# Agda >= 2.7 interface cache next to an .agda-lib
+formal/agda-cubical/_build/

@@ -143,27 +143,56 @@ jobs:
   # Coq job: the recipe fails if `agda` is absent, and every `*.agda` under
   # formal/agda/ is checked without being listed.
   #
-  # NOT the estate's pinned Agda. The proof lanes pin Agda 2.7.0.1 (mathesis
-  # `agda-proof-policy.yml`); this job runs Ubuntu 24.04's `agda-bin`, 2.6.3,
-  # and asserts that version so a silent package change fails the job. A run
-  # here is a real check under the canonical flags but is not receipt-grade.
-  # Provisioning 2.7.0.1 is an open owner decision (formal/agda/README.adoc).
+  # The estate's pinned Agda, 2.7.0.1 (mathesis `agda-proof-policy.yml`,
+  # AGDA_VERSION): the official static Linux binary from the agda/agda v2.7.0.1
+  # release, verified against a SHA-256 pinned here before it is unpacked.
+  # The usability check from `--cubical` uses agda/cubical v0.8 (the last
+  # release supporting 2.7.0.1), fetched by commit SHA and asserted.
+  # A green run is a real check on the pinned version; it is still not a
+  # receipt (no recorded receipt, no Lean leg — formal/agda/README.adoc).
   agda-proofs:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     defaults:
       run:
         shell: bash
     env:
-      AGDA_CI_VERSION: "2.6.3"
+      AGDA_CI_VERSION: "2.7.0.1"
+      AGDA_TARBALL_URL: "https://github.com/agda/agda/releases/download/v2.7.0.1/Agda-v2.7.0.1-linux.tar.xz"
+      AGDA_TARBALL_SHA256: "975b515a14877ab6bce5bfc641e16c4a3ee52ca5d7f846577dee80aa2145db8a"
+      CUBICAL_REPO: "https://github.com/agda/cubical"
+      CUBICAL_COMMIT: "3291fc1d8cae1409cc54d4f9cca7366158b573d7" # tag v0.8
     steps:
       - uses: actions/checkout@v7.0.1
 
-      - name: Install Agda and just (Ubuntu packages)
+      - name: Install just (Ubuntu package)
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq agda-bin just
+          sudo apt-get install -y -qq just
+
+      - name: Install Agda 2.7.0.1 (release binary, SHA-256 pinned)
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/agda-dl"; mkdir -p "$d"
+          curl -fsSL --retry 3 -o "$d/agda.tar.xz" "$AGDA_TARBALL_URL"
+          echo "${AGDA_TARBALL_SHA256}  $d/agda.tar.xz" | sha256sum -c -
+          tar -xJf "$d/agda.tar.xz" -C "$RUNNER_TEMP"
+          root="$RUNNER_TEMP/Agda-v${AGDA_CI_VERSION}"
+          echo "$root/bin" >> "$GITHUB_PATH"
+          # The static binary's built-in data dir is the release builder's
+          # path; point it at the unpacked primitives.
+          echo "Agda_datadir=$root/data" >> "$GITHUB_ENV"
+
+      - name: Fetch agda/cubical v0.8 (by commit SHA)
+        run: |
+          set -euo pipefail
+          c="$RUNNER_TEMP/cubical"
+          git init -q "$c"
+          git -C "$c" fetch -q --depth 1 "$CUBICAL_REPO" "$CUBICAL_COMMIT"
+          git -C "$c" checkout -q FETCH_HEAD
+          test "$(git -C "$c" rev-parse HEAD)" = "$CUBICAL_COMMIT"
+          echo "CUBICAL_DIR=$c" >> "$GITHUB_ENV"
 
       - name: Record and assert the prover version
         run: |
@@ -177,3 +206,9 @@ jobs:
 
       - name: Planted controls — each must fail the gate
         run: just -f formal/justfile check-agda-controls
+
+      - name: Usability from --cubical (agda/cubical v0.8)
+        run: just -f formal/justfile check-agda-cubical
+
+      - name: Planted controls — each must fail the --cubical check
+        run: just -f formal/justfile check-agda-cubical-controls
