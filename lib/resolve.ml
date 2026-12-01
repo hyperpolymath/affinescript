@@ -73,6 +73,8 @@ let seed_builtins (symbols : Symbol.t) : unit =
   def "string_char_code_at"; def "string_from_char_code";
   def "to_lowercase"; def "to_uppercase"; def "trim";
   def "int_to_string"; def "float_to_string"; def "string_length";
+  (* Unicode / UTF-8 octet primitives (docs/UNICODE-STRINGS.adoc) *)
+  def "utf8_byte_length"; def "code_points"; def "string_from_code_points";
   (* STDLIB-04e (Refs #332): `string_to_int` typed-alias for `parse_int` *)
   def "string_to_int";
   def "parse_int"; def "parse_float";

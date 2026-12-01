@@ -132,7 +132,30 @@ let mixed_int_and_float_in_same_program () =
     let n = count_occurrences ~needle:"Math.trunc" js in
     Alcotest.(check int) "exactly one Math.trunc in mixed program" 1 n
 
+(* 7. The intrinsic utf8_byte_length returns Int, so its quotient truncates. *)
+let utf8_byte_length_truncates () =
+  let src = "pub fn half(s: String) -> Int { utf8_byte_length(s) / 2 }\n" in
+  match compile_js src with
+  | Error e -> Alcotest.fail ("compile: " ^ e)
+  | Ok js ->
+    Alcotest.(check int) "utf8_byte_length(s) / 2 truncates" 1
+      (count_occurrences ~needle:"Math.trunc(" js)
+
+(* 8. A user fn that shadows the intrinsic name and returns Float is not
+   assumed to return Int: its quotient must not truncate. *)
+let shadowed_intrinsic_not_int () =
+  let src =
+    "fn utf8_byte_length(s: String) -> Float { 3.0 }\n\
+     pub fn ratio(s: String) -> Float { utf8_byte_length(s) / utf8_byte_length(s) }\n" in
+  match compile_js src with
+  | Error e -> Alcotest.fail ("compile: " ^ e)
+  | Ok js ->
+    Alcotest.(check int) "a Float-returning user utf8_byte_length does not truncate" 0
+      (count_occurrences ~needle:"Math.trunc(" js)
+
 let tests = [
+  Alcotest.test_case "utf8_byte_length intrinsic truncates" `Quick utf8_byte_length_truncates;
+  Alcotest.test_case "user fn shadowing an Int intrinsic is not Int" `Quick shadowed_intrinsic_not_int;
   Alcotest.test_case "Int/Int params truncate"          `Quick int_params_truncate;
   Alcotest.test_case "Int param / literal truncates"    `Quick int_param_over_literal_truncates;
   Alcotest.test_case "Float/Float does NOT truncate"    `Quick float_params_no_trunc;

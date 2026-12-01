@@ -88,6 +88,8 @@ let codegen_only_names =
     "float"; "atan2"; "pow_float";
     "string_length"; "string_sub"; "string_get"; "string_find";
     "string_char_code_at"; "string_from_char_code";
+    (* Unicode / UTF-8 octet primitives (docs/UNICODE-STRINGS.adoc) *)
+    "utf8_byte_length"; "code_points"; "string_from_code_points";
     "to_lowercase"; "to_uppercase"; "trim";
     "http_request";
     "hpm_json_array_get"; "hpm_json_array_len"; "hpm_json_bool";
