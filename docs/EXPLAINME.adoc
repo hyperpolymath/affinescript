@@ -122,7 +122,7 @@ rows are not listed here.
 | `proven`
 | coqc 8.18.0
 | `formal/QttSemiring.v`
-| Theory: no Agda source, so PROOF-POLICY gives it no proof witness grade (it is `ungraded`). The tables match `lib/quantity.ml` `q_add`/`q_mul` by inspection only. The CI gate does not cover 16 of the 21 laws.
+| Theory. An Agda source now exists (`formal/agda/QttSemiring.agda`, all 21 statements, compared with this file in `formal/agda/README.adoc`), checked under the canonical flags on Agda 2.6.3 only. It is still `ungraded`: not checked on the pinned Agda 2.7.0.1, no Lean leg, no receipt, comparison not yet reviewed. The tables match `lib/quantity.ml` `q_add`/`q_mul` by inspection only. The CI gate does not cover 16 of the 21 laws.
 
 | P-4. QTT typing soundness for the real quantity checker
 | `open`
@@ -238,7 +238,9 @@ row is a statement about a model, not about the shipped OCaml code, as each
 row's trust boundary says.
 
 *Proof Witness Grades.* Of the theory theorems above, 0 are at `PWG-3` or
-better. All are `ungraded`, because none has an Agda source (PROOF-POLICY §8.1).
+better. All are `ungraded` (PROOF-POLICY §8.1). `QttSemiring` alone has an Agda
+source (`formal/agda/`); it has no receipt and no Lean leg yet. The others have
+no Agda source.
 
 *Policy position.* PROOF-POLICY §1 puts theory proofs in Agda, rechecked in
 Rocq and Lean, and engineering properties of one system in Idris2. This
