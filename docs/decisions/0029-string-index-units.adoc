@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: CC-BY-SA-4.0
 // SPDX-FileCopyrightText: 2026 Jonathan D.A. Jewell <j.d.a.jewell@open.ac.uk>
-= ADR-0028: What a string index counts
+= ADR-0029: What a string index counts
 Jonathan D.A. Jewell <j.d.a.jewell@open.ac.uk>
 :toc:
 :toclevels: 2
@@ -492,7 +492,7 @@ tracked as a source file. Save it as `strbench.mjs` and run `bun strbench.mjs`.
 
 [source,javascript]
 ----
-// Throwaway measurement for ADR-028 (#831). Candidate lowerings of string
+// Throwaway measurement for ADR-0029 (#831). Candidate lowerings of string
 // length / index / slice on Bun. Not shipped; not part of the compiler.
 const enc = new TextEncoder(), dec = new TextDecoder("utf-8", { fatal: true });
 
