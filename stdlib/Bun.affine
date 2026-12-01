@@ -28,8 +28,8 @@ pub type RunResult = {
 /// Run a child process synchronously and capture its standard output and
 /// standard error instead of inheriting them. Standard input is closed.
 /// `cwd` sets the child's working directory; `None` keeps the caller's. A
-/// spawn failure (missing program, output over the host buffer limit) yields
-/// status 1 with the host's error message appended to `stderr`.
+/// spawn failure (missing program, empty command, output over the host buffer
+/// limit) yields status 1 with the host error message in `stderr`. Never throws.
 pub extern fn bun_run_capture(command: String, arguments: [String],
                               cwd: Option<String>) -> RunResult;
 

@@ -51,8 +51,9 @@ File and argument access for command-line tools is part of the same namespace:
 host error (fail loudly); `bun_try_write_text_file` returns `Bool` and
 `bun_path_exists` is total. `bun_run_capture` returns
 `{ status, stdout, stderr }` and never throws: a non-zero exit is returned in
-`status`, and a spawn failure is reported as status 1 with the host message
-appended to `stderr`.
+`status`, and a spawn failure (including an invalid argument such as an empty
+command, which Bun would otherwise throw for) is reported as status 1 with the
+host message in `stderr`.
 
 == Runtime-neutral core and compatibility
 

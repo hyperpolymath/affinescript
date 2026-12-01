@@ -1550,13 +1550,18 @@ let () =
         (arg 0 a) (arg 1 a));
   (* Captured run: stdin closed, stdout/stderr piped as UTF-8. [cwd] is an
      AffineScript Option ({ tag, value }). A host spawn error (ENOENT,
-     ENOBUFS) has no status, so it maps to 1 with its message on stderr. *)
+     ENOBUFS) has no status, so it maps to 1 with its message on stderr. Bun
+     also THROWS synchronously for an invalid argument (e.g. an empty command,
+     ERR_INVALID_ARG_VALUE); that is caught and mapped the same way so the
+     function never throws. *)
   b "bun_run_capture"
     (fun a ->
       Printf.sprintf
-        "((__r) => ({ status: __r.status ?? 1, stdout: __r.stdout ?? \"\", \
-         stderr: (__r.stderr ?? \"\") + (__r.error ? String(__r.error.message) : \"\") }))\
-         (__as_childProcess().spawnSync(%s, %s, { encoding: \"utf8\", \
+        "((__go) => { try { const __r = __go(); \
+         return { status: __r.status ?? 1, stdout: __r.stdout ?? \"\", \
+         stderr: (__r.stderr ?? \"\") + (__r.error ? String(__r.error.message) : \"\") }; } \
+         catch (__e) { return { status: 1, stdout: \"\", stderr: String(__e?.message ?? __e) }; } })\
+         (() => __as_childProcess().spawnSync(%s, %s, { encoding: \"utf8\", \
          stdio: [\"ignore\", \"pipe\", \"pipe\"], \
          cwd: ((__c) => __c.tag === \"Some\" ? __c.value : undefined)(%s) }))"
         (arg 0 a) (arg 1 a) (arg 2 a));
