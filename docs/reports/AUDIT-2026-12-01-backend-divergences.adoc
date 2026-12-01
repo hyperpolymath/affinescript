@@ -4,7 +4,7 @@
 :toc: macro
 :icons: font
 
-This audit follows the #830 fix. Findings 5 and 6 were added after the #829 thread reported them. The Unicode thread (#829) found several ways
+This audit follows the #830 fix. Findings 5 to 8 were added after the #829 thread reported them. The Unicode thread (#829) found several ways
 the backends disagree. The owner asked whether any of the others needs the
 same at-source treatment as the wasm heap/literal overlap.
 
@@ -69,6 +69,16 @@ plausible-wrong result.
 | Loud divergence, at the wrong phase
 | No
 | #837
+
+| A local or parameter does not shadow a same-named top-level fn on wasm
+| *Soundness hole*: silent wrong value
+| No (wasm is brought in line with interp and Bun)
+| #838 (fixed in draft #840)
+
+| A named fn passed as a value fails to compile on wasm
+| Loud divergence (compile-time refusal)
+| No
+| #839
 |===
 
 == 1. Core-wasm heap overlaps string literals (#830)
@@ -256,6 +266,49 @@ it becomes first-class on every backend.
 
 Most dependable::
 Refuse it at codegen on Bun-ESM, as wasm already does.
+
+== 7. A local does not shadow a top-level function on wasm (#838)
+
+Evidence::
+`fn helper(s: String) -> Int { 7 }` together with
+`fn call(helper: fn(String) -> Int) -> Int { helper("x") }` and
+`call(|s| 9)` prints `9` on the interpreter and on Bun-ESM. Core wasm printed
+`7`, and so did a let-bound closure. Cause: the generic `ExprApp` arm of
+`gen_expr` consulted `func_indices` before `ctx.locals`.
++
+While fixing this, a second bug appeared. The three `CallIndirect` sites looked
+up the closure signature in the type section without adding it. A higher-order
+function compiled before any function with that signature therefore emitted
+invalid wasm.
+
+Classification::
+The shadowing bug is a *soundness hole* (a silent wrong value). The invalid
+wasm is a loud divergence.
+
+Fix (*most elegant and correct*, implemented in draft #840)::
+Look up locals first in the call arm, as the `ExprVar` paths already do. Add
+one `intern_type` helper and use it at all three `CallIndirect` sites. This
+changes which function a call reaches only where wasm disagreed with the
+interpreter and Bun-ESM. A name that is not a local resolves as before. Four
+run tests fail on `ee211d3` and pass on #840.
+
+== 8. A named function passed as a value fails to compile on wasm (#839)
+
+Evidence::
+`call(nine)`, where `nine` is a top-level function, fails to compile on core
+wasm with `UnboundVariable "nine"`. The interpreter and Bun-ESM print `9`.
+
+Classification::
+Loud divergence (a compile-time refusal).
+
+Recommended fix (*most elegant and correct*)::
+Lower a named function in value position to a closure with a null
+environment, plus a trampoline that drops the environment argument. This
+reuses the existing `(func_id, env_ptr)` ABI, and the same pass would serve
+#837.
+
+Most dependable::
+Keep the refusal, but name the cause and the workaround (`|s| nine(s)`).
 
 == Reaching beyond this repo
 
