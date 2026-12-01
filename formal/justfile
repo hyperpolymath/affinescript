@@ -27,3 +27,75 @@ check:
 # Remove Coq build artifacts.
 clean:
     rm -f *.vo *.vok *.vos *.glob .*.aux .coqdeps.d
+    find agda -name "*.agdai" -delete
+
+# ── Agda (theory source of truth, PROOF-POLICY §1) ──────────────────────────
+# The Agda version the estate proof lanes pin (mathesis
+# `.github/workflows/agda-proof-policy.yml`, AGDA_VERSION). A run under any
+# other version is a real check but is NOT receipt-grade; the recipe says so.
+agda_pin := "2.7.0.1"
+
+# Check every Agda module under DIR (default `agda/`) with exactly the
+# canonical flags. Fail-closed: a missing `agda` fails; every `*.agda` on disk
+# is checked (nothing is listed by hand, so nothing can be left out); a module
+# must carry the canonical OPTIONS pragma as its first line, must not contain
+# the word `postulate` outside comments, and must check with no output other
+# than `Checking` lines (so a warning, e.g. UnsupportedIndexedMatch, fails).
+check-agda DIR="agda":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export LC_ALL=C.UTF-8
+    cd "{{DIR}}"
+    command -v agda >/dev/null || { echo "::error:: agda is not installed — the gate cannot run, so it fails"; exit 1; }
+    ver="$(agda --version | head -1)"
+    echo "$ver"
+    if [ "$ver" != "Agda version {{agda_pin}}" ]; then
+      echo "::warning:: not the pinned Agda {{agda_pin}}: this run is a check, not a receipt-grade run"
+    fi
+    pragma='{-# OPTIONS --safe --without-K --cubical-compatible #-}'
+    n=0
+    while IFS= read -r m; do
+      n=$((n+1))
+      echo "== agda --safe --without-K --cubical-compatible $m =="
+      if [ "$(head -1 "$m")" != "$pragma" ]; then
+        echo "::error file=$m:: first line is not the canonical OPTIONS pragma"; exit 1
+      fi
+      # Strip `{- … -}` block comments and `--` line comments, then look for
+      # the keyword. `--safe` already refuses postulates; this is a second,
+      # independent check that reads the source, not the checker's verdict.
+      if perl -0pe 's/\{-.*?-\}//gs; s/--.*$//gm' "$m" | grep -qw postulate; then
+        echo "::error file=$m:: contains a postulate"; exit 1
+      fi
+      rm -f "${m%.agda}.agdai"
+      set +e
+      out="$(cd "$(dirname "$m")" && agda --safe --without-K --cubical-compatible "$(basename "$m")" 2>&1)"; rc=$?
+      set -e
+      printf '%s\n' "$out"
+      if [ "$rc" -ne 0 ]; then echo "::error file=$m:: agda exited $rc"; exit 1; fi
+      if printf '%s\n' "$out" | grep -qvE '^ *(Checking|Finished) |^$'; then
+        echo "::error file=$m:: agda printed a warning or other diagnostic"; exit 1
+      fi
+    done < <(find . -name '*.agda' | LC_ALL=C sort)
+    [ "$n" -gt 0 ] || { echo "::error:: no Agda module found under {{DIR}} — refusing to pass on nothing"; exit 1; }
+    echo "OK: $n Agda module(s) check under the canonical flags; no postulates."
+
+# Planted controls for `check-agda`: each must make the gate FAIL. A gate that
+# has never been watched failing is not evidence.
+check-agda-controls:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    t="$(mktemp -d)"; trap 'rm -rf "$t"' EXIT
+    p='{-# OPTIONS --safe --without-K --cubical-compatible #-}'
+    plant() { mkdir -p "$t/$1"; printf '%s\n' "$p" "module C where" "$2" > "$t/$1/C.agda"; }
+    plant postulate  $'data ⊥ : Set where\npostulate bad : ⊥'
+    plant false      $'data B : Set where t f : B\ndata _≡_ (x : B) : B → Set where refl : x ≡ x\nbad : t ≡ f\nbad = refl'
+    plant indexed    $'data N : Set where z : N ; s : N → N\ndata ⊥ : Set where\ndata L (n : N) : N → Set where ln : L n n ; lS : ∀ {m} → L n m → L n (s m)\nbad : L (s (s z)) (s z) → ⊥\nbad (lS ())'
+    mkdir -p "$t/nopragma"; printf 'module C where\n' > "$t/nopragma/C.agda"
+    mkdir -p "$t/empty"
+    for c in postulate false indexed nopragma empty; do
+      if just -f "{{justfile()}}" check-agda "$t/$c" >"$t/$c.log" 2>&1; then
+        echo "::error:: control '$c' PASSED the gate — the gate is broken"; cat "$t/$c.log"; exit 1
+      fi
+      echo "control '$c': gate failed as it must ($(grep -m1 -o '::error.*' "$t/$c.log" | cut -c1-90))"
+    done
+    echo "OK: all 5 planted controls fail the Agda gate."
