@@ -468,9 +468,9 @@ Options G and H do not change the recommendation. They change what follows it.
 == 6. Needed whichever option is chosen
 
 . *Correct the soundness ledger.* It currently states that no holes exist outside its table.
-. *File the holes.* Ready-to-file text is in `issues-drafts/10-borrow-checker-false-negatives-round4.adoc` and `issues-drafts/11-wasm-reference-copy-semantics.adoc`. Filing from the session that wrote this record was blocked by its permission policy, so it is left to the owner.
-. *Fence or fix `&mut` on core Wasm.* A silent wrong result on an accepted program is the #555 class.
-. *Give the `lib/quantity.ml` holes (round-3 holes 2 and 3) their own tracking issue.*
+. *Track the holes.* Filed 2026-12-01 as https://github.com/hyperpolymath/affinescript/issues/847[#847] (the 15 unsound acceptances) and https://github.com/hyperpolymath/affinescript/issues/848[#848] (reference copies on core Wasm), both linked from #563. The parked copies in `issues-drafts/10` and `issues-drafts/11` are kept as the in-tree record.
+. *Fence or fix `&mut` on core Wasm* (#848). A silent wrong result on an accepted program is the #555 class.
+. *Give the `lib/quantity.ml` holes (round-3 holes 2 and 3) their own tracking issue.* They are still unfiled.
 . *Reconcile the divergence count* (6 in the test, 7 in the ledger).
 . *Drop the dead branch reference* to `core-01/polonius-m1-sketch` from the capability matrix and #553.
 
@@ -799,6 +799,6 @@ grep -n "Quantities" -A4 mathesis/docs/proposals/mathesis-research-programme.ado
 * link:../PROOF-NEEDS.adoc[`docs/PROOF-NEEDS.adoc`] — P-3, K-3.
 * link:../CAPABILITY-MATRIX.adoc[`docs/CAPABILITY-MATRIX.adoc`] — borrow-checker row.
 * `issues-drafts/09-round3-borrow-affine-soundness-probe.adoc` — round 3 (holes 1–4).
-* `issues-drafts/10-borrow-checker-false-negatives-round4.adoc`, `issues-drafts/11-wasm-reference-copy-semantics.adoc` — this round.
+* https://github.com/hyperpolymath/affinescript/issues/847[#847], https://github.com/hyperpolymath/affinescript/issues/848[#848] — the issues for this round (in-tree copies: `issues-drafts/10-borrow-checker-false-negatives-round4.adoc`, `issues-drafts/11-wasm-reference-copy-semantics.adoc`).
 * Niko Matsakis, "An alias-based formulation of the borrow checker", 2018.
 * Aaron Weiss, Olek Gierczak, Daniel Patterson, Amal Ahmed, "Oxide: The Essence of Rust", 2019 — a formal account of origin-style borrow checking, relevant to stating P-3 for option A.

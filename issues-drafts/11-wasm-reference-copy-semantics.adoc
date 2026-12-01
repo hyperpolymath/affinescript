@@ -1,6 +1,10 @@
 == Core Wasm: `+&mut+` and `+mut+` parameters copy the operand, so a write through the reference is silently lost
 
 ____
+*Filed 2026-12-01 as https://github.com/hyperpolymath/affinescript/issues/848[#848].* The issue is the live record; this file is the in-tree copy.
+____
+
+____
 *Parked draft (2026-12-01).* No SPDX header added — owner-only per the
 no-automated-licence-edits directive; owner adds the standard
 issue-draft header (as on 01–08) and commits signed. Found while
