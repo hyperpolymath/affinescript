@@ -791,6 +791,80 @@ let gen_box_zero_arg_variant (ctx : context) (tag : int) : (context * instr list
      LocalGet ptr;
    ])
 
+(** Strict UTF-8 decoding loop over the AS string at local [src]
+    ([len: i32][utf8 bytes...]), for the Unicode / UTF-8 octet primitives
+    (docs/UNICODE-STRINGS.adoc). For each scalar value it leaves it in local
+    [cp] and runs [on_cp] (straight-line code: it must not branch out of the
+    loop). An ill-formed sequence — a stray continuation or 0xC0/0xC1/0xF5+
+    lead byte, a truncated sequence, a bad continuation byte, an overlong
+    form, a surrogate or a value above U+10FFFF — traps ([unreachable]),
+    exactly the inputs on which the interpreter's [String.get_utf_8_uchar]
+    and the JS lone-surrogate check fail. Returns the code and the context
+    with the loop's scratch locals allocated. *)
+let gen_utf8_decode_loop (ctx : context) ~(src : int) ~(cp : int)
+    ~(on_cp : instr list) : context * instr list =
+  let (c1, slen) = alloc_local ctx "__u8_slen" in
+  let (c2, i)    = alloc_local c1  "__u8_i"    in
+  let (c3, b)    = alloc_local c2  "__u8_b"    in
+  let (c4, n)    = alloc_local c3  "__u8_n"    in
+  let (c5, k)    = alloc_local c4  "__u8_k"    in
+  let trap_if cond = cond @ [ If (BtEmpty, [ Unreachable ], []) ] in
+  let byte_at off = [ LocalGet src; LocalGet i; I32Add ] @ off @ [ I32Load8U (0, 4) ] in
+  (* lead byte -> (cp := payload bits; n := sequence length), else trap *)
+  let lead =
+    [ LocalGet b; I32Const 0x80l; I32LtU;
+      If (BtEmpty,
+        [ LocalGet b; LocalSet cp; I32Const 1l; LocalSet n ],
+        trap_if [ LocalGet b; I32Const 0xC2l; I32LtU ] @
+        [ LocalGet b; I32Const 0xE0l; I32LtU;
+          If (BtEmpty,
+            [ LocalGet b; I32Const 0x1Fl; I32And; LocalSet cp;
+              I32Const 2l; LocalSet n ],
+            [ LocalGet b; I32Const 0xF0l; I32LtU;
+              If (BtEmpty,
+                [ LocalGet b; I32Const 0x0Fl; I32And; LocalSet cp;
+                  I32Const 3l; LocalSet n ],
+                trap_if [ LocalGet b; I32Const 0xF5l; I32GeU ] @
+                [ LocalGet b; I32Const 0x07l; I32And; LocalSet cp;
+                  I32Const 4l; LocalSet n ]) ]) ]) ]
+  in
+  let continuation =
+    (* the whole sequence must lie inside the string *)
+    trap_if [ LocalGet i; LocalGet n; I32Add; LocalGet slen; I32GtU ] @
+    [ I32Const 1l; LocalSet k;
+      Block (BtEmpty, [ Loop (BtEmpty, [
+        LocalGet k; LocalGet n; I32GeU; BrIf 1;
+        LocalGet src; LocalGet i; I32Add; LocalGet k; I32Add;
+        I32Load8U (0, 4); LocalSet b;
+        LocalGet b; I32Const 0xC0l; I32And; I32Const 0x80l; I32Ne;
+        If (BtEmpty, [ Unreachable ], []);
+        LocalGet cp; I32Const 6l; I32Shl;
+        LocalGet b; I32Const 0x3Fl; I32And; I32Or; LocalSet cp;
+        LocalGet k; I32Const 1l; I32Add; LocalSet k;
+        Br 0 ]) ]) ]
+  in
+  let range_checks =
+    (* overlong 3-byte, surrogates *)
+    trap_if [ LocalGet n; I32Const 3l; I32Eq;
+              LocalGet cp; I32Const 0x800l; I32LtU; I32And ] @
+    trap_if [ LocalGet cp; I32Const 0xD800l; I32GeU;
+              LocalGet cp; I32Const 0xDFFFl; I32LeU; I32And ] @
+    (* overlong 4-byte, above U+10FFFF *)
+    trap_if [ LocalGet n; I32Const 4l; I32Eq;
+              LocalGet cp; I32Const 0x10000l; I32LtU; I32And ] @
+    trap_if [ LocalGet cp; I32Const 0x10FFFFl; I32GtU ]
+  in
+  let code =
+    [ LocalGet src; I32Load (2, 0); LocalSet slen;
+      I32Const 0l; LocalSet i;
+      Block (BtEmpty, [ Loop (BtEmpty,
+        [ LocalGet i; LocalGet slen; I32GeU; BrIf 1 ] @
+        byte_at [] @ [ LocalSet b ] @
+        lead @ continuation @ range_checks @ on_cp @
+        [ LocalGet i; LocalGet n; I32Add; LocalSet i; Br 0 ]) ]) ]
+  in
+  (c5, code)
+
 (** Generate code for an expression, returning instructions and updated context *)
 let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
   match expr with
@@ -1651,6 +1725,108 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
            string-wall slice-8 residual flagged in the migration ledger. *)
         let* (ctx_with_arg, arg_code) = gen_expr ctx (List.hd args) in
         Ok (ctx_with_arg, arg_code @ [I32Load (2, 0)])
+
+      | Some id, _ when id.name = "utf8_byte_length" && List.length args = 1 ->
+        (* Unicode / UTF-8 octet primitives (docs/UNICODE-STRINGS.adoc).
+           A wasm String *is* its UTF-8 octets, so the count is the length
+           word — but only for a well-formed string, so validate first
+           (trapping like the interpreter errors) and then read it. *)
+        let* (c1, s_code) = gen_expr ctx (List.hd args) in
+        let (c2, src) = alloc_local c1 "__u8len_src" in
+        let (c3, cp)  = alloc_local c2 "__u8len_cp"  in
+        let (c4, scan) = gen_utf8_decode_loop c3 ~src ~cp ~on_cp:[] in
+        Ok (c4, s_code @ [ LocalSet src ] @ scan @ [ LocalGet src; I32Load (2, 0) ])
+
+      | Some id, _ when id.name = "code_points" && List.length args = 1 ->
+        (* Two strict decode passes: count the scalar values, allocate the
+           `[len: i32][i32 cells...]` array (the ExprArray layout), fill it. *)
+        let* (c1, s_code) = gen_expr ctx (List.hd args) in
+        let (c2, heap_idx) = ensure_heap_ptr c1 in
+        let (c3, src) = alloc_local c2 "__cps_src" in
+        let (c4, cp)  = alloc_local c3 "__cps_cp"  in
+        let (c5, cnt) = alloc_local c4 "__cps_cnt" in
+        let (c6, dst) = alloc_local c5 "__cps_dst" in
+        let (c7, j)   = alloc_local c6 "__cps_j"   in
+        let (c8, count_pass) =
+          gen_utf8_decode_loop c7 ~src ~cp
+            ~on_cp:[ LocalGet cnt; I32Const 1l; I32Add; LocalSet cnt ] in
+        let (c9, fill_pass) =
+          gen_utf8_decode_loop c8 ~src ~cp
+            ~on_cp:[ LocalGet dst; LocalGet j; I32Const 4l; I32Mul; I32Add;
+                     LocalGet cp; I32Store (2, 4);
+                     LocalGet j; I32Const 1l; I32Add; LocalSet j ] in
+        Ok (c9,
+            s_code @ [ LocalSet src; I32Const 0l; LocalSet cnt ] @ count_pass @
+            [ GlobalGet heap_idx; LocalSet dst;
+              GlobalGet heap_idx; I32Const 4l;
+              LocalGet cnt; I32Const 4l; I32Mul; I32Add; I32Add;
+              GlobalSet heap_idx;
+              LocalGet dst; LocalGet cnt; I32Store (2, 0);
+              I32Const 0l; LocalSet j ] @ fill_pass @ [ LocalGet dst ])
+
+      | Some id, _ when id.name = "string_from_code_points"
+                        && List.length args = 1 ->
+        (* Inverse of code_points: validate every cell is a Unicode scalar
+           value (trap otherwise, like the interpreter's error), sum the
+           UTF-8 widths, allocate `[len][bytes]`, encode. *)
+        let* (c1, a_code) = gen_expr ctx (List.hd args) in
+        let (c2, heap_idx) = ensure_heap_ptr c1 in
+        let (c3, arr) = alloc_local c2 "__sfc_arr" in
+        let (c4, cnt) = alloc_local c3 "__sfc_cnt" in
+        let (c5, j)   = alloc_local c4 "__sfc_j"   in
+        let (c6, v)   = alloc_local c5 "__sfc_v"   in
+        let (c7, w)   = alloc_local c6 "__sfc_w"   in
+        let (c8, dst) = alloc_local c7 "__sfc_dst" in
+        let (c9, pos) = alloc_local c8 "__sfc_pos" in
+        let over_cells body =
+          [ I32Const 0l; LocalSet j;
+            Block (BtEmpty, [ Loop (BtEmpty,
+              [ LocalGet j; LocalGet cnt; I32GeS; BrIf 1;
+                LocalGet arr; LocalGet j; I32Const 4l; I32Mul; I32Add;
+                I32Load (2, 4); LocalSet v ] @ body @
+              [ LocalGet j; I32Const 1l; I32Add; LocalSet j; Br 0 ]) ]) ] in
+        let validate =
+          [ LocalGet v; I32Const 0l; I32LtS;
+            LocalGet v; I32Const 0x10FFFFl; I32GtS; I32Or;
+            LocalGet v; I32Const 0xD800l; I32GeS;
+            LocalGet v; I32Const 0xDFFFl; I32LeS; I32And; I32Or;
+            If (BtEmpty, [ Unreachable ], []) ] in
+        (* width = 1 + [v >= 0x80] + [v >= 0x800] + [v >= 0x10000] *)
+        let add_width =
+          [ LocalGet w; I32Const 1l; I32Add;
+            LocalGet v; I32Const 0x80l; I32GeS; I32Add;
+            LocalGet v; I32Const 0x800l; I32GeS; I32Add;
+            LocalGet v; I32Const 0x10000l; I32GeS; I32Add; LocalSet w ] in
+        let put off byte =
+          [ LocalGet dst; LocalGet pos; I32Add ] @ byte @ [ I32Store8 (0, 4 + off) ] in
+        let cont shift =
+          [ LocalGet v; I32Const (Int32.of_int shift); I32ShrU;
+            I32Const 0x3Fl; I32And; I32Const 0x80l; I32Or ] in
+        let lead mark shift =
+          [ LocalGet v; I32Const (Int32.of_int shift); I32ShrU;
+            I32Const mark; I32Or ] in
+        let advance k = [ LocalGet pos; I32Const k; I32Add; LocalSet pos ] in
+        let encode =
+          [ LocalGet v; I32Const 0x80l; I32LtU;
+            If (BtEmpty, put 0 [ LocalGet v ] @ advance 1l,
+              [ LocalGet v; I32Const 0x800l; I32LtU;
+                If (BtEmpty, put 0 (lead 0xC0l 6) @ put 1 (cont 0) @ advance 2l,
+                  [ LocalGet v; I32Const 0x10000l; I32LtU;
+                    If (BtEmpty,
+                      put 0 (lead 0xE0l 12) @ put 1 (cont 6) @ put 2 (cont 0)
+                      @ advance 3l,
+                      put 0 (lead 0xF0l 18) @ put 1 (cont 12) @ put 2 (cont 6)
+                      @ put 3 (cont 0) @ advance 4l) ]) ]) ] in
+        Ok (c9,
+            a_code @ [ LocalSet arr; LocalGet arr; I32Load (2, 0); LocalSet cnt;
+                       I32Const 0l; LocalSet w ] @
+            over_cells (validate @ add_width) @
+            [ GlobalGet heap_idx; LocalSet dst;
+              GlobalGet heap_idx; I32Const 4l; LocalGet w; I32Add; I32Add;
+              GlobalSet heap_idx;
+              LocalGet dst; LocalGet w; I32Store (2, 0);
+              I32Const 0l; LocalSet pos ] @
+            over_cells encode @ [ LocalGet dst ])
 
       | Some id, _ when id.name = "string_char_code_at"
                         && List.length args = 2 ->

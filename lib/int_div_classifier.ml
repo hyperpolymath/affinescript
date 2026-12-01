@@ -50,7 +50,7 @@ let pat_var_name : pattern -> string option = function
     Option<Int>.) *)
 let int_returning_builtins =
   [ "len"; "string_find"; "string_char_code_at"; "char_to_int";
-    "string_length" ]
+    "string_length"; "utf8_byte_length" ]
 
 (* ---------------------------------------------------------------------- *
  * Mutable per-pass state
@@ -67,12 +67,17 @@ type state = {
   mutable int_vars : (string, unit) Hashtbl.t;
   mutable int_array_vars : (string, unit) Hashtbl.t;
   int_fns : (string, unit) Hashtbl.t;
+  declared_fns : (string, unit) Hashtbl.t;
+    (** every module-level fn the program declares, whatever it returns: a
+        declaration shadows a same-named intrinsic, so the
+        [int_returning_builtins] rule must not apply to it *)
 }
 
 let create () = {
   int_vars = Hashtbl.create 16;
   int_array_vars = Hashtbl.create 16;
   int_fns = Hashtbl.create 64;
+  declared_fns = Hashtbl.create 64;
 }
 
 (* ---------------------------------------------------------------------- *
@@ -102,7 +107,8 @@ let rec expr_is_int (st : state) (e : expr) : bool =
       expr_is_int st ei_then && expr_is_int st e
   | ExprApp (ExprVar id, _) ->
       Hashtbl.mem st.int_fns id.name
-      || List.mem id.name int_returning_builtins
+      || (List.mem id.name int_returning_builtins
+          && not (Hashtbl.mem st.declared_fns id.name))
   (* An element read from a provably-[Array<Int>] value is an [Int]
      (covers `xs[i] / 2` where xs: [Int]). *)
   | ExprIndex (arr, _) -> expr_is_int_array st arr
@@ -152,3 +158,8 @@ let enter_fn_scope (st : state) (params : param list) : unit =
     operands. Call once per module-level decl before emitting bodies. *)
 let register_int_fn (st : state) (name : string) : unit =
   Hashtbl.replace st.int_fns name ()
+
+(** Record that the program declares a module-level fn [name] (any return
+    type), so a same-named intrinsic is not assumed to return [Int]. *)
+let register_declared_fn (st : state) (name : string) : unit =
+  Hashtbl.replace st.declared_fns name ()

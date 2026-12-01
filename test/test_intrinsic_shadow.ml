@@ -149,6 +149,10 @@ let cases = [
     call = "int_to_string(1)"; ret = "String"; expect = "seven";
     report = Println_str; bun_refuses = false };
   int_case Pure "float_to_string" "x: Float" "1.5";
+  (* Unicode / UTF-8 octet primitives (#829, docs/UNICODE-STRINGS.adoc) *)
+  int_case Pure "utf8_byte_length" "s: String" {|"é"|};
+  int_case Pure "code_points" "s: String" {|"é"|};
+  int_case Pure "string_from_code_points" "cps: [Int]" "[233]";
   (* (b) WASI lowerings *)
   int_case Wasi "clock_now_ms" "c: Int" "1";
   int_case Wasi "net_shutdown" "a: Int, b: Int" "1, 2";
@@ -185,7 +189,9 @@ let intrinsic_arm_names () : string list =
   let src = really_input_string ic (in_channel_length ic) in
   close_in ic;
   let arm = Str.regexp {|^      | Some id, _ when|} in
-  let nm = Str.regexp {|id\.name = "\([a-z_]+\)"|} in
+  (* Digits included: an intrinsic such as `utf8_byte_length` (#829) must be
+     seen as an arm, or it would escape this coverage check. *)
+  let nm = Str.regexp {|id\.name = "\([a-z0-9_]+\)"|} in
   let rec arms pos acc =
     match Str.search_forward arm src pos with
     | exception Not_found -> List.rev acc
