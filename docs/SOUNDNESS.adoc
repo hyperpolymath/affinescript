@@ -238,6 +238,20 @@ this reason until impl methods get distinct names.
 | `loud-fail`
 | `test_801_impl_methods_refused` (the AOT smoke pins `traits.affine`'s refusal
 in `expected_refusals`).
+
+| #838
+| On core wasm a local (parameter, let-bound closure) shadows a top-level
+function of the same name, as on the interpreter and Bun-ESM. The generic call
+arm of `gen_expr` used to consult `func_indices` before `ctx.locals`, so
+`fn call(helper: fn(String) -> Int) { helper("x") }` silently called the
+top-level `helper` (wasm printed 7; interp and Bun print 9). Fixed alongside:
+the three `CallIndirect` sites now intern their signature (`intern_type`)
+instead of looking it up without adding it, which made a higher-order
+function compiled before its closure signature existed emit invalid wasm.
+| `fixed`
+| `test/test_wasm_call_resolution.ml` (`test_wasm_param_shadows_fn`,
+`test_wasm_let_shadows_fn`, `test_wasm_unshadowed_fn_still_direct`,
+`test_wasm_call_indirect_type_interned` — all four fail on `ee211d3`)
 |===
 
 == Still open — read before claiming "sound"
