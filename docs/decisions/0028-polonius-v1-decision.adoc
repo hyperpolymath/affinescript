@@ -19,7 +19,7 @@ The question put by #563 is: implement ADR-022's origin-based checker before v1 
 
 The measurements change the question in three ways.
 
-. *The cut as worded is not available.* The lexical checker is not merely incomplete. It accepts 15 probe programs, and a sixteenth found in review (<<unsound-g>>), that use a value after a move, hold two live `&mut` to one place, write under a live shared borrow, or return a reference to a dead local (<<unsound>>). The repo's v1 bar is zero known soundness bugs, so shipping the lexical checker unchanged does not meet it.
+. *The cut as worded is not available.* The lexical checker is not merely incomplete. It accepts 15 probe programs, and four more found in review (<<unsound-g>>), that use a value after a move, hold two live `&mut` to one place, write under a live shared borrow, or return a reference to a dead local (<<unsound>>). The repo's v1 bar is zero known soundness bugs, so shipping the lexical checker unchanged does not meet it.
 . *Over-rejection costs real programs nothing today.* Across 575 tracked `.affine` files the borrow checker rejects 33, all of them negative test fixtures. No file outside `test/` and `tests/` contains a `&` or `&mut` expression at all (<<corpus>>).
 . *The "Polonius" code in the tree is not yet origin-based.* M1 and M2 are plumbing that no verdict reads. The M3 extractor emits no subset constraints, works at top-level-statement granularity, reuses the lexical checker's own helpers, and catches 3 of the 15 unsound programs (<<status>>).
 
@@ -141,7 +141,7 @@ These are accepts-wrong-program defects, the class #563 places in T0. No memory 
 So references have no working run-time semantics on any backend. A sound, precise checker would not by itself make them usable in v1.
 
 [#unsound-g]
-=== 2.4 Found during review: a sixteenth program, inside the second-class fragment
+=== 2.4 Found during review: four more programs, inside the second-class fragment
 
 An automated reviewer questioned this record's claim that rule R3 of option D would make the existing checker reject class E. Testing the claim by hand-applying R3 produced a new unsound acceptance that uses no aggregate, closure, reassignment or deref-reborrow:
 
@@ -153,9 +153,27 @@ fn main() -> Int { let mut x = 5; let r = &mut x; let r2 = r; *r2 = 99; *r = 100
 
 `affinescript check` prints `Type checking passed`. `r` and `r2` are both usable exclusive references to `x`. The control is `K-4` (`let a = &mut x; let b = &mut x; *a + *b`), which is rejected. The same copy with a move in between (`let r2 = r; consume(x); *r2`) is rejected, so the ref-to-ref path protects the owner but does not retire the copied-from binder.
 
-Call this `U-G1`, class F: an exclusive reference is copied, not moved. It is not in the kit, so the kit figures elsewhere in this record still read 15; the count of known unsound programs is 16. It was not run through the extractor.
+Call this `U-G1`, class F: an exclusive reference is copied, not moved. It is not in the kit, so the kit figures elsewhere in this record still read 15. It was not run through the extractor.
 
 It matters more than its size suggests. An earlier draft of this record said every known hole lay outside the fragment option D keeps. That was false, and the record's recommendation has been changed accordingly (<<recommendation>>).
+
+==== Three more, from the Agda experiment session
+
+The session that ran the experiment for option G (draft PR https://github.com/hyperpolymath/affinescript/pull/854[#854]) probed the production checker inside the second-class fragment and reported four accepted programs. One is `U-G1` above. The other three were re-run here on this branch's head and each prints `Type checking passed`; `pick` and `consume` are as in the kit.
+
+[cols="1,5,3",options="header"]
+|===
+| Id | Program | Why it is accepted
+| `D-01` | `fn pass(r: ref Int) -> ref Int { return r; }` then `let r = &a; let s = pass(r); consume(a); *s` | A reference passed by value through a function loses its link to `a`.
+| `D-06` | `let r = &a; let s = pick(*r); consume(a); *s` | `*r` as a `ref`-mode argument is not traced back to `a`.
+| `D-19` | `fn f(ref x: Int, c: Bool) -> ref Int { let r = if c { &x } else { &x }; return r; }` then `let r = f(a, true); consume(a); *r` | The return-borrow summary does not follow a branch-bound local inside the callee.
+|===
+
+Controls, both rejected: `let r = &a; let s = r; consume(a); *s` (for `D-01`), and the same `f` written as `return if c { &x } else { &x };` (for `D-19`).
+
+None of the three uses an aggregate, a closure, a reassignment or a deref-reborrow, so rules R1–R4 do not reject them. The count of known unsound programs is therefore 19: the 15 in the kit, `U-G1`, and these three. Four of the 19 lie inside the fragment option D keeps. None of the 19 survives option E, which removes reference expressions and reference-returning functions.
+
+A small correction from the same report: the "Still deferred" trailer in `lib/borrow.ml` says `let r = if c { &a } else { &b }` is accepted. It is rejected on this build (kit probes of that shape were rejected here too).
 
 [#status]
 == 3. Status of the ADR-022 work
@@ -250,7 +268,7 @@ Effort figures are estimates, not measurements. "Closes" refers to the 15 progra
 | D
 | Second-class references for v1 (a type-formation rule plus three small rules)
 | 1–2 weeks
-| All 16 on paper with R4 added; the first analysis, without R4, was wrong about `U-E1` (<<opt-d>>)
+| 16 of 19 on paper with R4 added; `D-01`, `D-06`, `D-19` are not covered (<<unsound-g>>)
 | Newly rejects `S-07`, `S-19`, `S-20`
 
 | E
@@ -397,8 +415,9 @@ Yes, as its specification, and that is where it is most useful.
 
 What changes for users:: Nothing.
 Soundness exposure:: Unchanged until a checker is proved against it.
-Proof obligations:: Provenance inclusion is one lemma of P-3, not the whole of it. A checker can track every loan and still accept a conflicting access. Full P-3 for a checker needs three parts: (1) *inclusion* — the tracked set contains the provenance fibre; (2) *liveness* — a tracked loan is treated as live at every point where a reference carrying it may still be used; (3) *rejection* — every access or move that conflicts with a live tracked loan is rejected, and the end of an owner's scope counts as a conflicting event for every live tracked loan on it (owner validity: `K-5` is the control, `U-A6` the accepted counterexample). Parts 1 and 2 are where the 16 known programs fail; part 3 is what the controls exercise. Together they would replace the present Coq theorem that holds by definition. New obligation for part 1: an Agda module, under `--safe --without-K --cubical-compatible`, defining the provenance map for a small reference calculus and proving the tracked set contains the fibre.
+Proof obligations:: Provenance inclusion is one lemma of P-3, not the whole of it. A checker can track every loan and still accept a conflicting access. Full P-3 for a checker needs three parts: (1) *inclusion* — the tracked set contains the provenance fibre; (2) *liveness* — a tracked loan is treated as live at every point where a reference carrying it may still be used; (3) *rejection* — every access or move that conflicts with a live tracked loan is rejected, and the end of an owner's scope counts as a conflicting event for every live tracked loan on it (owner validity: `K-5` is the control, `U-A6` the accepted counterexample). Parts 1 and 2 are where the 19 known programs fail; part 3 is what the controls exercise. Together they would replace the present Coq theorem that holds by definition. New obligation for part 1: an Agda module, under `--safe --without-K --cubical-compatible`, defining the provenance map for a small reference calculus and proving the tracked set contains the fibre.
 What the planned Agda experiment could change:: If the statement is provable for the second-class fragment, option D gains a real proof target and its dependability rank improves. If the experiment finds a program inside that fragment whose fibre escapes the tracked set, D fails and the recommendation moves to E. If aggregates turn out to be cheap to handle as a map over fibres, the constraint-design gap in option A narrows.
+Result of the Agda experiment (reported 2026-12-01 by the experiment session; draft PR https://github.com/hyperpolymath/affinescript/pull/854[#854], record `formal/agda/BORROW-PROVENANCE-EXPERIMENT.adoc`; relayed here, not re-run):: In a toy model, the fibre statement is proved for programs obeying option D's rules (`G-holds : (p : Prog) → D p → G p`), with a safety theorem and a proof that a stuck D program is rejected. Four of the unsound kit programs were encoded; each violates D, falsifies G and gets stuck. So the model does not by itself trigger the fallback to E. The limits it reports: the model's checker is not `lib/borrow.ml`; Agda 2.6.3, not the pinned version; no Rocq or Lean recheck; no receipt. It also confirms the liveness reading above (a per-place, per-kind zero/non-zero count carries the verdict; maintaining it needs the per-reference set) and adds that a one-slot aggregate behaves as a reference binder. The same session measured the production checker and found the three further programs of <<unsound-g>>.
 
 [#opt-h]
 === 4.9 Option H — quantity checking only (hypothesis)
@@ -450,7 +469,7 @@ Limit:: It does not reach first-class references. A reference that outlives its 
 | Option | Elegance / correctness | Dependability / security | Note
 | A — full ADR-022 | 1 | 5 | The right end state for first-class references. Longest exposure, unproven solver, unsound oracle.
 | H — quantity checking only | 2 | 4 | One mechanism and one proof target, if the grades exist. Measured today it does not work.
-| D — second-class references | 3 | 2 | One principled rule covers three classes. Its first paper analysis missed a case (<<unsound-g>>), so it needs the experiment before it can be relied on.
+| D — second-class references | 3 | 2 | One principled rule covers three classes. Four known unsound programs lie inside its fragment (<<unsound-g>>); three have no rule yet. Proved against the fibre statement only in a toy model. It keeps second place only because every option below it relies on the same checker with less structure; the gap to E has widened.
 | G — echo fibre as specification | 4 | 6 | Rated as a specification: it unifies the five classes and gives P-3 a real statement. It rejects nothing and depends on open upstream items.
 | E — withdraw reference expressions | 5 | 1 | Smallest trusted surface, largest feature cost.
 | B′ — per-class fences | 6 | 3 | Works if every patch holds; history says they slip.
@@ -468,7 +487,7 @@ This changed during review of this record. It first recommended D with E as fall
 . *A before v1 buys nothing measurable.* No real program in the estate's AffineScript corpus uses a reference expression, so the precision gain lands on zero files, while the 15 holes stay open for the duration.
 . *A would not make references usable.* They have no working run-time semantics on any backend. Spending the dominant v1 item on the static half of a feature whose dynamic half is missing has the order wrong.
 . *A's own gate cannot certify soundness yet.* Its oracle is the checker with the 15 holes, and its extractor has no origins. That is fixable, but it is design work that should not sit on the v1 critical path.
-. *D remains the better design if it survives testing.* With R4 added it closes all 16 known programs on paper, by rule instead of by patch, at a predicted cost of three sound probe programs and no corpus files, and it shrinks P-3 to something `formal/` can plausibly reach. It becomes the recommendation again only if the experiment in <<experiments>> passes and a further probing round inside the fragment finds nothing.
+. *D remains the better design if it survives testing.* With R4 added it closes 16 of the 19 known programs on paper, by rule instead of by patch; `D-01`, `D-06` and `D-19` (<<unsound-g>>) need three further rules or checker fixes, at a predicted cost of three sound probe programs and no corpus files, and it shrinks P-3 to something `formal/` can plausibly reach. It becomes the recommendation again only if the experiment in <<experiments>> passes and a further probing round inside the fragment finds nothing.
 . *E is primary because the record's own criterion for it has been met.* The first version of this record made E the fallback "if a probing round finds a hole inside the second-class fragment". Review found one (<<unsound-g>>). D's paper analysis was wrong about `U-E1`, and a rule set that was wrong once on paper should not carry the v1 soundness claim before it has been run. Removal follows the #558 precedent and meets the bar without depending on that analysis.
 
 What has to be true for this to be safe:
