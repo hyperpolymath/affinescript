@@ -198,15 +198,27 @@ check_stamp() {
   # soundness path set: ledger + cited lib files + anchored fixtures/suites
   local paths=("$LEDGER" "${SOUNDNESS_LIB_PATHS[@]}") a
   while IFS= read -r a; do case "$a" in fixture:*|suite:*) paths+=("${a#*:}") ;; esac; done < <(extract_anchors)
-  # Diff against the WORKING TREE (not HEAD): this catches uncommitted soundness
-  # edits locally, and equals `S..HEAD` in CI where the tree is clean.
-  local changed; changed="$(git diff --name-only "$S" -- "${paths[@]}" 2>/dev/null || true)"
-  if [ -n "$changed" ]; then
-    # was the stamp advanced in the same set of changes?
-    if ! git diff "$S" -- "$LEDGER" 2>/dev/null | grep -qE '^[+-]:ground-truth-sha:'; then
-      note "ERROR (property 4): soundness paths changed since the stamp ${S}, but :ground-truth-sha: was not advanced in this change:"
+  # Was the stamp advanced no earlier than the last soundness-path change?
+  #
+  # The reference point is the last commit that CHANGED the :ground-truth-sha:
+  # line (T), not the stamp commit S itself. Diffing from S was unsound: the
+  # commit that sets the stamp to S always comes after S, so `git diff S` always
+  # showed a stamp-line change and this property passed for every later change,
+  # bumped or not (ten unbumped soundness-path PRs merged that way after #802).
+  #
+  # Rule: no soundness path may differ between T and the WORKING TREE. An
+  # uncommitted stamp edit counts as advancing now. So a change passes if it
+  # bumps the stamp in the same commit (squash-merge) or in a later commit of
+  # the same branch, and fails if it touches a soundness path after the last
+  # bump. Needs full history (CI checks out with fetch-depth: 0).
+  if ! git diff HEAD -- "$LEDGER" 2>/dev/null | grep -qE '^[+-]:ground-truth-sha:'; then
+    local T; T="$(git log -1 --format=%H -G'^:ground-truth-sha:' HEAD -- "$LEDGER" 2>/dev/null || true)"
+    [ -n "$T" ] || { note "ERROR (property 4): no commit in history ever set :ground-truth-sha: (shallow clone? deepen fetch)"; return 1; }
+    local changed; changed="$(git diff --name-only "$T" -- "${paths[@]}" 2>/dev/null || true)"
+    if [ -n "$changed" ]; then
+      note "ERROR (property 4): soundness paths changed after the last stamp advance ($(git log -1 --format='%h %s' "$T")), but :ground-truth-sha: was not advanced:"
       printf '%s\n' "$changed" | sed 's/^/    /' >&2
-      note "    Advance :ground-truth-sha: to the commit you verified against (and --reseal if anchors changed)."
+      note "    Advance :ground-truth-sha: / :ground-truth-date: to the commit you verified against, in this change (and --reseal if anchors changed)."
       return 1
     fi
   fi
