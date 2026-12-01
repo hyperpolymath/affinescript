@@ -1562,13 +1562,18 @@ let () =
         (arg 0 a) (arg 1 a));
   (* Captured run: stdin closed, stdout/stderr piped as UTF-8. [cwd] is an
      AffineScript Option ({ tag, value }). A host spawn error (ENOENT,
-     ENOBUFS) has no status, so it maps to 1 with its message on stderr. *)
+     ENOBUFS) has no status, so it maps to 1 with its message on stderr. Bun
+     also THROWS synchronously for an invalid argument (e.g. an empty command,
+     ERR_INVALID_ARG_VALUE); that is caught and mapped the same way so the
+     function never throws. *)
   b "bun_run_capture"
     (fun a ->
       Printf.sprintf
-        "((__r) => ({ status: __r.status ?? 1, stdout: __r.stdout ?? \"\", \
-         stderr: (__r.stderr ?? \"\") + (__r.error ? String(__r.error.message) : \"\") }))\
-         (__as_childProcess().spawnSync(%s, %s, { encoding: \"utf8\", \
+        "((__go) => { try { const __r = __go(); \
+         return { status: __r.status ?? 1, stdout: __r.stdout ?? \"\", \
+         stderr: (__r.stderr ?? \"\") + (__r.error ? String(__r.error.message) : \"\") }; } \
+         catch (__e) { return { status: 1, stdout: \"\", stderr: String(__e?.message ?? __e) }; } })\
+         (() => __as_childProcess().spawnSync(%s, %s, { encoding: \"utf8\", \
          stdio: [\"ignore\", \"pipe\", \"pipe\"], \
          cwd: ((__c) => __c.tag === \"Some\" ? __c.value : undefined)(%s) }))"
         (arg 0 a) (arg 1 a) (arg 2 a));
@@ -1579,7 +1584,16 @@ let () =
   b "bun_stderr_write"
     (fun a -> Printf.sprintf "(__as_process().stderr.write(String(%s)), 0)" (arg 0 a));
   b "bun_exit"
-    (fun a -> Printf.sprintf "__as_process().exit(%s)" (arg 0 a))
+    (fun a -> Printf.sprintf "__as_process().exit(%s)" (arg 0 a));
+  (* File / argv surface for file-rewriting CLIs: `bun_`-named aliases of the
+     lowerings registered above, so no JS is duplicated. *)
+  List.iter (fun (alias, target) ->
+      Hashtbl.replace bun_builtins alias (Hashtbl.find bun_builtins target))
+    [ "bun_read_text_file", "readTextFile";
+      "bun_write_text_file", "writeTextFile";
+      "bun_try_write_text_file", "tryWriteTextFile";
+      "bun_path_exists", "pathExists";
+      "bun_args", "args" ]
 
 let builtins_for ctx =
   match ctx.host with Deno -> deno_builtins | Bun -> bun_builtins

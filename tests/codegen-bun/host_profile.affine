@@ -66,3 +66,9 @@ pub fn run_captured(script: String, cwd: String) -> RunResult {
 pub fn run_missing_program() -> RunResult {
   bun_run_capture("affinescript-no-such-program", [], None)
 }
+
+/// Capture-run an empty command: Bun throws for it, so the lowering must map
+/// it to status 1 with a message on stderr instead of letting it escape.
+pub fn run_empty_command() -> RunResult {
+  bun_run_capture("", [], None)
+}
