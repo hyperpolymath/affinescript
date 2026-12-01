@@ -237,6 +237,25 @@ let fit_labels =
   [ "fit_exact"; "fit_before_astral"; "fit_never_splits"; "fit_zero";
     "fit_998"; "fit_998_prefix" ]
 
+(* A program that defines its own function with an intrinsic's name must call
+   its own function on every backend, as the interpreter and Bun-ESM always
+   did: core wasm used to emit the intrinsic regardless (printing a heap
+   pointer), and the plain-JS backend used to refuse the declaration. *)
+let shadow_program = {|fn code_points(s: String) -> Int { 7 }
+fn utf8_byte_length(s: String) -> Int { 8 }
+fn string_from_code_points(cps: [Int]) -> String { "mine" }
+|} ^ check_fn ^ {|
+pub fn main() -> () {
+  check("shadow_code_points", code_points("x") == 7);
+  check("shadow_utf8_byte_length", utf8_byte_length("x") == 8);
+  check("shadow_string_from_code_points", string_from_code_points([1]) == "mine");
+}
+|}
+
+let shadow_labels =
+  [ "shadow_code_points"; "shadow_utf8_byte_length";
+    "shadow_string_from_code_points" ]
+
 (* ---- assertions -------------------------------------------------------- *)
 
 let expect_all_ok b ~name src labels () =
@@ -281,3 +300,5 @@ let tests =
     failing_programs
   @ List.map (fun b -> per b "stdlib utf8" stdlib_program stdlib_labels) [ Interp; Bun_esm ]
   @ [ per Bun_esm "stdlib utf8 fit" fit_program fit_labels ]
+  @ List.map (fun b -> per b "user definitions shadow the intrinsics" shadow_program shadow_labels)
+      [ Interp; Bun_esm; Js; Wasm ]

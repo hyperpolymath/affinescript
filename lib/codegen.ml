@@ -612,6 +612,15 @@ let gen_box_zero_arg_variant (ctx : context) (tag : int) : (context * instr list
      LocalGet ptr;
    ])
 
+(** Does the program itself bind [name] (a top-level fn, extern or const, or
+    a local)? An intrinsic arm guarded by [not (user_binds ctx name)] then
+    falls through to the ordinary call, so a user definition that shadows the
+    intrinsic is called rather than silently replaced. Used by the Unicode /
+    UTF-8 primitives below; the older intrinsic arms do not consult it yet
+    (docs/UNICODE-STRINGS.adoc, "Findings"). *)
+let user_binds (ctx : context) (name : string) : bool =
+  List.mem_assoc name ctx.func_indices || List.mem_assoc name ctx.locals
+
 (** Strict UTF-8 decoding loop over the AS string at local [src]
     ([len: i32][utf8 bytes...]), for the Unicode / UTF-8 octet primitives
     (docs/UNICODE-STRINGS.adoc). For each scalar value it leaves it in local
@@ -1545,7 +1554,8 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         let* (ctx_with_arg, arg_code) = gen_expr ctx (List.hd args) in
         Ok (ctx_with_arg, arg_code @ [I32Load (2, 0)])
 
-      | ExprVar id when id.name = "utf8_byte_length" && List.length args = 1 ->
+      | ExprVar id when id.name = "utf8_byte_length" && List.length args = 1
+                        && not (user_binds ctx id.name) ->
         (* Unicode / UTF-8 octet primitives (docs/UNICODE-STRINGS.adoc).
            A wasm String *is* its UTF-8 octets, so the count is the length
            word — but only for a well-formed string, so validate first
@@ -1556,7 +1566,8 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         let (c4, scan) = gen_utf8_decode_loop c3 ~src ~cp ~on_cp:[] in
         Ok (c4, s_code @ [ LocalSet src ] @ scan @ [ LocalGet src; I32Load (2, 0) ])
 
-      | ExprVar id when id.name = "code_points" && List.length args = 1 ->
+      | ExprVar id when id.name = "code_points" && List.length args = 1
+                        && not (user_binds ctx id.name) ->
         (* Two strict decode passes: count the scalar values, allocate the
            `[len: i32][i32 cells...]` array (the ExprArray layout), fill it. *)
         let* (c1, s_code) = gen_expr ctx (List.hd args) in
@@ -1584,7 +1595,8 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
               I32Const 0l; LocalSet j ] @ fill_pass @ [ LocalGet dst ])
 
       | ExprVar id when id.name = "string_from_code_points"
-                        && List.length args = 1 ->
+                        && List.length args = 1
+                        && not (user_binds ctx id.name) ->
         (* Inverse of code_points: validate every cell is a Unicode scalar
            value (trap otherwise, like the interpreter's error), sum the
            UTF-8 widths, allocate `[len][bytes]`, encode. *)

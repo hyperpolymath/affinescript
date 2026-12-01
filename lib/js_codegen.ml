@@ -80,8 +80,10 @@ const read_line = () => {
 };
 // Unicode / UTF-8 octet primitives (docs/UNICODE-STRINGS.adoc): the same
 // contract as the interpreter, Bun-ESM and wasm. A lone surrogate is not a
-// Unicode scalar value, so each primitive throws on one.
-const code_points = (s) => {
+// Unicode scalar value, so each primitive throws on one. Internal names: the
+// source names are bound to these only when the program does not bind them
+// itself (see [unicode_aliases] in [generate]).
+const __as_codePoints = (s) => {
   s = String(s);
   const out = [];
   for (let i = 0; i < s.length; i++) {
@@ -95,12 +97,12 @@ const code_points = (s) => {
   }
   return out;
 };
-const utf8_byte_length = (s) => {
+const __as_utf8ByteLength = (s) => {
   let n = 0;
-  for (const cp of code_points(s)) n += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+  for (const cp of __as_codePoints(s)) n += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
   return n;
 };
-const string_from_code_points = (cps) => {
+const __as_stringFromCodePoints = (cps) => {
   let s = "";
   for (let i = 0; i < cps.length; i++) {
     const n = cps[i];
@@ -653,6 +655,7 @@ let generate (program : program) (symbols : Symbol.t) : string =
      a forward call (or recursive call) counts as an Int operand. *)
   List.iter (function
     | TopFn fd ->
+        Int_div_classifier.register_declared_fn ctx.idc fd.fd_name.name;
         (match fd.fd_ret_ty with
          | Some t when Int_div_classifier.type_head_is_int t ->
              Int_div_classifier.register_int_fn ctx.idc fd.fd_name.name
@@ -682,7 +685,26 @@ let generate (program : program) (symbols : Symbol.t) : string =
   List.iter (fun n -> Hashtbl.replace top_names n "")
     [ "Some"; "None"; "Ok"; "Err"; "Unit"; "print"; "println";
       "__as_stdin_buf"; "__as_stdin_off"; "read_line";
-      "code_points"; "utf8_byte_length"; "string_from_code_points" ];
+      "__as_codePoints"; "__as_utf8ByteLength"; "__as_stringFromCodePoints" ];
+  (* [unicode_aliases]: bind the Unicode primitives' source names to their
+     runtime helpers only when the program declares no top-level binding of
+     that name. A user's own top-level `code_points` then replaces the
+     intrinsic (as on the interpreter and Bun-ESM), and a local or parameter
+     of that name shadows the alias by ordinary JS scoping. *)
+  let declared_top =
+    List.filter_map (function
+        | TopFn fd -> Some fd.fd_name.name
+        | TopConst tc -> Some tc.tc_name.name
+        | _ -> None) program.prog_decls
+  in
+  List.iter (fun (name, helper) ->
+      if not (List.mem name declared_top) then begin
+        emit_line ctx (Printf.sprintf "const %s = %s;" name helper);
+        Hashtbl.replace top_names name ""
+      end)
+    [ ("utf8_byte_length", "__as_utf8ByteLength");
+      ("code_points", "__as_codePoints");
+      ("string_from_code_points", "__as_stringFromCodePoints") ];
   let claim name signature =
     match Hashtbl.find_opt top_names name with
     | None -> Hashtbl.replace top_names name signature; true
