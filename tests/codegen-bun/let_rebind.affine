@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: MPL-2.0
+// Regression: a `let` that reads or shadows a name bound in an enclosing
+// scope. JS `const x` is in its temporal dead zone for its whole block, so
+// `const x = x + 1` threw ReferenceError, and `function f(x) { const x = .. }`
+// was a SyntaxError that stopped the module loading. The binder is now
+// emitted under a fresh name. Also: a lambda parameter typed `-> Int` is an
+// Int callable, so its result divides as an Int.
+
+pub fn param_rebind(x: Int) -> Int {
+  let x = x + 1;
+  x * 10
+}
+pub fn nested(n: Int) -> Int {
+  let x = n;
+  let y = { let x = x + 1; x };
+  y + x
+}
+pub fn outer_fn(s: String) -> Int {
+  let len = fn(t: String) => 40;
+  let r = { let len = len(s); len + 2 };
+  r
+}
+pub fn lambda_int(s: String) -> Int {
+  let f = fn(len: String -> Int) => len(s) / 2;
+  f(fn(t: String) => 5)
+}
+pub fn mut_rebind(x: Int) -> Int {
+  let mut x = x;
+  x = x + 5;
+  x
+}
+
+// Destructuring rebinds through the same renaming.
+pub fn tuple_rebind(x: Int) -> Int {
+  let (x, y) = (x + 1, x + 2);
+  x * 100 + y
+}
+
+// A lambda parameter shadowing a renamed outer binding is the parameter.
+pub fn lambda_shadows_renamed(x: Int) -> Int {
+  let x = x + 1;
+  let g = fn(x: Int) => x * 3;
+  g(10) + x
+}
