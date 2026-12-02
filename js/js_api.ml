@@ -72,7 +72,7 @@ let eval_program_string (code : string) : eval_result Js.t =
       let env_str =
         List.map (fun (name, value) ->
           Printf.sprintf "%s = %s" name (Affinescript.Value.show_value value)
-        ) env
+        ) (Affinescript.Value.env_values env)
         |> String.concat "\n"
       in
       success_result env_str "Environment"

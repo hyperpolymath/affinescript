@@ -21,6 +21,8 @@ target/
 *.install
 # Idris2 build artifacts (nested, e.g. under formal-verification dirs)
 **/solo-core/build/
+# Agda interface files (formal/agda)
+*.agdai
 
 # Dependencies
 /node_modules/
@@ -104,6 +106,7 @@ bisect*.coverage
 # Issue #734: generated native Bun-ESM acceptance outputs.
 /tests/codegen-bun/*.bun.js
 /tests/codegen-bun/backend-conflict.json
+/tests/codegen-bun/deno-removed.json
 # Local-only build workaround (see file header); never committed.
 /dune-workspace
 packages/affinescript-cli/deno.lock
@@ -121,3 +124,7 @@ tools/vendor/
 # affinescript-tea browser test deps
 /affinescript-tea/e2e/node_modules/
 /affinescript-router/e2e/node_modules/
+/tests/codegen-bun/collision/*.log
+/tests/codegen-bun/collision/*.bun.js
+# Agda >= 2.7 interface cache next to an .agda-lib
+formal/agda-cubical/_build/

@@ -105,6 +105,66 @@ if "${COMPILE_CMD[@]}" "$TEST_DIR/unsupported_host.affine" \
   fail "unsupported Bun host operation compiled successfully"
 fi
 
+# 8. Two different top-level bindings of one name must not compile (#801):
+#    Bun keeps the last of two same-named declarations without complaint, so
+#    an emitted collision is a silent wrong call, not a load error.
+collision_log="$TEST_DIR/binding_collision.log"
+if "${COMPILE_CMD[@]}" "$TEST_DIR/binding_collision.affine" \
+    -o "$TEST_DIR/binding_collision.bun.js" --bun-esm >"$collision_log" 2>&1; then
+  fail "colliding top-level bindings compiled successfully (#801)"
+elif ! grep -q '#801' "$collision_log"; then
+  fail "binding_collision refusal lacks its #801 diagnostic"
+  sed 's/^/    /' "$collision_log" >&2
+fi
+
+# 9. Two modules' different public declarations of one name that reach one
+#    program transitively (main -> usea -> a::pick, main -> useb -> b::pick)
+#    stay distinct: each is carried under its module-qualified name (#801), so
+#    usea calls a::pick and useb calls b::pick. Last-wins used to rebind
+#    usea's call to b::pick silently (viaA(1) returned 100, not 2).
+collision_log="$TEST_DIR/collision/collision.log"
+if ! "${COMPILE_CMD[@]}" "$TEST_DIR/collision/main.affine" \
+    -o "$TEST_DIR/collision/main.bun.js" --bun-esm >"$collision_log" 2>&1; then
+  fail "transitive same-named public functions did not compile"
+  sed 's/^/    /' "$collision_log" >&2
+elif ! (cd "$TEST_DIR/collision" && bun both.harness.mjs); then
+  fail "transitive same-named public functions were not kept distinct"
+fi
+
+# 10. File/argv host surface end to end: compile a tiny file-rewriting CLI and
+#     run it under Bun, checking read, write, argv and exit codes. A missing
+#     source file must fail loudly (non-zero exit, host message on stderr).
+cli_src="$TEST_DIR/host_io_cli.affine"
+cli_js="${cli_src%.affine}.bun.js"
+if ! "${COMPILE_CMD[@]}" "$cli_src" -o "$cli_js" --bun-esm; then
+  fail "compile failed for $(basename "$cli_src")"
+else
+  io_dir="$(mktemp -d)"
+  expect_rc() { # expect_rc WANT WHAT -- ARGS...
+    local want="$1" what="$2"; shift 3
+    bun "$cli_js" "$@" >"$io_dir/out" 2>"$io_dir/err"
+    local got=$?
+    [ "$got" = "$want" ] || fail "host_io_cli $what: exit $got, wanted $want"
+  }
+  printf 'h\xc3\xa9llo' >"$io_dir/src"
+  expect_rc 0  "upper (read+write)" -- upper "$io_dir/src" "$io_dir/dst"
+  [ "$(cat "$io_dir/dst")" = "$(printf 'H\xc3\x89LLO')" ] ||
+    fail "host_io_cli upper: wrong UTF-8 output '$(cat "$io_dir/dst")'"
+  expect_rc 0  "try-write ok"        -- put "$io_dir/p" "v1"
+  [ "$(cat "$io_dir/p")" = "v1" ] || fail "host_io_cli put: file content wrong"
+  expect_rc 3  "try-write failure"   -- put "$io_dir/no-such-dir/p" "v"
+  expect_rc 0  "exists (present)"    -- has "$io_dir/p"
+  expect_rc 4  "exists (absent)"     -- has "$io_dir/absent"
+  expect_rc 64 "no arguments"        --
+  expect_rc 64 "unknown command"     -- frobnicate
+  expect_rc 0  "argv"                -- argc x y z
+  [ "$(cat "$io_dir/out")" = "4" ] || fail "host_io_cli argv: expected 4 args, got '$(cat "$io_dir/out")'"
+  expect_rc 1  "missing source throws" -- upper "$io_dir/absent" "$io_dir/dst2"
+  grep -q 'ENOENT' "$io_dir/err" || fail "host_io_cli: missing-source error not surfaced on stderr"
+  [ ! -e "$io_dir/dst2" ] || fail "host_io_cli: output written despite read failure"
+  rm -rf "$io_dir"
+fi
+
 if [ "${#failures[@]}" -gt 0 ]; then
   echo ""
   echo "✗ ${#failures[@]} native Bun-ESM check(s) failed:"
@@ -113,4 +173,4 @@ if [ "${#failures[@]}" -gt 0 ]; then
 fi
 
 echo ""
-echo "All native Bun-ESM tests passed ($harness_total harnesses)."
+echo "All native Bun-ESM tests passed ($harness_total harnesses + host_io_cli)."

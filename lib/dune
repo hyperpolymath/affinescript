@@ -30,6 +30,7 @@
   codegen_deno
   codegen_gc
   codegen_node
+  codegen_userscript
   desugar_traits
   effect
   effect_sites
@@ -40,6 +41,7 @@
   face_pragma
   formatter
   int_div_classifier
+  jcs
   bash_codegen
   cuda_codegen
   faust_codegen
@@ -101,6 +103,8 @@
   wasm_gc
   wasm_gc_encode
   wasi_runtime
+  wasm_dtoa
+  float_format
   wgsl_codegen)
  (libraries str unix sedlex fmt menhirLib yojson borrow_polonius)
  ; Warnings 8 (partial-match) and 9 (missing-record-fields) are demoted from

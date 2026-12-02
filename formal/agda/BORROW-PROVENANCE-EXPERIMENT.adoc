@@ -1,0 +1,460 @@
+// SPDX-License-Identifier: MPL-2.0
+// SPDX-FileCopyrightText: 2026 Jonathan D.A. Jewell (hyperpolymath)
+= Experiment: a provenance fibre as the soundness specification for the v1 borrow cut
+:toc:
+
+Experiment for #553, run against the ADR-028 draft (PR #845, options D, E and
+G) and the unsound programs of #847, including the sixteenth (`U-G1`) and the
+revised cut D+R4. Module: `BorrowProvenance.agda`. Date: 2026-12-01 (UTC).
+Compiler builds probed: `0c9677d` and this branch's head.
+
+This is an experiment on a toy model. It is not a proof about `lib/borrow.ml`,
+and nothing in `lib/` was changed.
+
+== Result in brief
+
+The three obligations are stated and proved separately, in the model.
+
+[cols="1,3,2",options="header"]
+|===
+| Obligation | Statement | Needs
+
+| (i) provenance inclusion
+| The set the checker tracks for a reference contains its provenance fibre
+  at every program point (`G-holds`, `G-everywhere`).
+| D (R1–R3)
+
+| (ii) exclusivity
+| After any execution of an accepted program, two usable references to one
+  place are both shared (`exclusivity`).
+| D and R4
+
+| (iii) rejection
+| A program that gets stuck on a use after move is rejected
+  (`stuck-rejected`, needs D). A program that reaches a non-exclusive store
+  is rejected (`aliasing-rejected`, needs D and R4).
+| as stated
+|===
+
+. *Proved (in the model).* All three hold for D+R4. The #554 `pick` example
+  is rejected.
+. *No refutation inside the model.* No D+R4 program escapes; the theorems
+  exclude one. Five #847 programs were encoded: `U-A2`, `U-B2`, `U-D1`,
+  `U-E3` and `U-G1`. The first four violate D and falsify (i). `U-G1`
+  satisfies D and (i), violates R4, and falsifies (ii). So R4 is needed, and
+  (i) alone does not catch `U-G1`: it is not a provenance failure.
+. *Refuted, by measurement: the production checker is not sound on D+R4 as
+  worded.* Three unsound programs that satisfy R1–R4 are accepted by
+  `lib/borrow.ml` today (<<measured>>). They use only shared references, so
+  R4 does not touch them. They are not among #847's sixteen. The model's
+  checker rejects all three.
+
+So D+R4 has a proof target, and nothing inside the model argues for E. The
+measured holes do: by the ADR's own test ("something inside D+R4 still
+escapes"), the present implementation fails. Whether to close three more
+holes or to take E is the owner's decision. <<adr>> says how the options move.
+
+== The model
+
+[cols="1,3",options="header"]
+|===
+| Part | Content
+
+| Language
+| Owned locals; `&x` and `&mut x`; ref-to-ref copy, annotated with the
+  static kind of the reference copied (`copy shr r`, `copy mut r`);
+  `consume(x)`; `*r`; a call to a reference-returning function, with
+  arguments passed in `ref` mode or as a shared reference by value; a branch
+  at the bind site; `expire r`. Also the first-class forms behind #847: a
+  reference in a tuple (`lettup`, `proj`), re-pointing (`assign`,
+  `assignif`), `&*r` as a primitive (`reborrow`), and a callee that returns
+  `(&x, 0).0` (`retwrap`).
+
+| Dynamic semantics
+| A store of moved places and reference locals. A reference value *is* the
+  loan it came from (`loan x k`). `run` returns `nothing` when a step is
+  stuck: a use of a moved place, a dereference whose owner was moved, or an
+  unbound name. Branch outcomes come from an oracle `ℕ → Bool`. There is no
+  write statement.
+
+| Checker
+| Per reference local, a set of loans (`TEnv`). Verdicts read a count per
+  place and kind (`cnt`, `free`, `noMut`). A copy's kind annotation is
+  checked against the set. On the first-class forms the checker drops the
+  "came from" edge, as the lexical checker is observed to: nothing is
+  tracked for a tuple, for `&*r`, for a wrapped return, or for an assignment
+  under `if`. It allows `copy mut r`, as the lexical checker does.
+
+| Cut D+R4
+| `R1`: a type-formation predicate `WF` (a reference is not a component of
+  an aggregate), applied to every type a statement forms. `R2`: no
+  assignment to a reference local. `R3`: no `reborrow` primitive; `elab`
+  rewrites it to a copy. `R4`: no `copy mut r`. `D p` is R1–R3 on every
+  statement; `R4 p` is separate.
+|===
+
+`Echo` is echo-types' definition (`proofs/agda/Echo.agda` at `140002f`),
+restated at universe level 0 because this directory takes no library. Nothing
+else comes from echo-types. Nothing comes from ephapax.
+
+== Statements
+
+The fibre is taken over executions. `valueAt p r` maps an execution (an
+oracle) to the loan `r` holds after `p`. The fibre over a loan is the set of
+executions that leave that loan in `r`.
+
+[source,agda]
+----
+Echo : {A B : Set} (f : A → B) → B → Set
+Echo {A} f y = Σ A (λ x → f x ≡ y)
+
+valueAt : Prog → Var → Oracle → Maybe Loan
+valueAt p r ρ = run ρ init p >>= λ s → lookup r (snd s)
+
+Fibre : Prog → Var → Loan → Set
+Fibre p r ℓ = Echo (valueAt p r) (just ℓ)
+
+G : Prog → Set
+G p = {M : List Var} {Γ : TEnv} → chk initC p ≡ just (M , Γ) →
+      (r : Var) (ℓ : Loan) → Fibre p r ℓ →
+      Σ (List Loan) (λ L → (lookup r Γ ≡ just L) × (ℓ ∈ L))
+
+-- "v is compatible with the references bound before it"
+Compat : Loan → Env Loan → Set
+Compat (loan x shr) σ = NoMutH x σ     -- none of them is exclusive on x
+Compat (loan x mut) σ = FreeH x σ      -- none of them is on x
+
+Excl : Env Loan → Set
+Excl []            = ⊤
+Excl ((r , v) ∷ σ) = Compat v σ × Excl σ
+----
+
+Proved, with no postulate and no warning:
+
+[source,agda]
+----
+-- (i)
+G-holds        : (p : Prog) → D p → G p
+G-everywhere   : (p q : Prog) → D (p ++ q) → G p
+
+safety         : (p : Prog) → D p → {M : List Var} {Γ : TEnv} →
+                 chk initC p ≡ just (M , Γ) → (ρ : Oracle) →
+                 Σ (Env Loan) (λ σ → (run ρ init p ≡ just (M , σ)) × Inv M σ Γ)
+
+-- (ii)
+exclusivity    : (p : Prog) → D p → R4 p → {M : List Var} {Γ : TEnv} →
+                 chk initC p ≡ just (M , Γ) → (ρ : Oracle) →
+                 Σ (Env Loan) (λ σ → (run ρ init p ≡ just (M , σ)) × Excl σ)
+
+-- (iii)
+stuck-rejected    : (p : Prog) → D p → (ρ : Oracle) →
+                    run ρ init p ≡ nothing → chk initC p ≡ nothing
+aliasing-rejected : (p : Prog) → D p → R4 p → (ρ : Oracle) {s : Store} →
+                    run ρ init p ≡ just s → ¬ Excl (snd s) → chk initC p ≡ nothing
+
+K1-rejected            : chk initC K1 ≡ nothing     -- by running the checker
+K1-rejected-by-theorem : chk initC K1 ≡ nothing     -- from stuck-rejected
+----
+
+`K1` is `let r = pick(a); consume(a); *r`. `S10` (a call that may return
+either argument, a use, expiry, then a move) and `S12` (a shared reference
+copied, both used) are in D+R4 and accepted, so the theorems are not vacuous.
+
+`Inv` is the invariant that carries (i): the two stores bind the same names,
+each held loan is in its tracked set, and no tracked loan is on a moved place.
+(ii) is proved on top of it.
+
+(iii) is the contrapositive of (i)'s safety and of (ii). It says the checker
+rejects every *program whose execution goes wrong*. It does not say the
+checker rejects only those; the model's checker over-rejects (it has no
+inferred liveness).
+
+== The #847 programs
+
+`P` is the program point at which the obligation fails.
+
+[cols="1,3,2,2,3,2",options="header"]
+|===
+| Id | Program | In D+R4? | First-class checker | Obligation that fails at `P` | Run
+
+| `U-A2` (A)
+| `let r = &a; let t = (r, 0); consume(a); *(t.0)`
+| `UA2-not-D`: fails R1
+| `UA2-accepted`
+| (i), `UA2-not-G`: `t` holds `loan a shr`, tracked `[]`
+| `UA2-stuck`
+
+| `U-E3` (E)
+| `let r = &x; let r2 = &*r; consume(x); *r2`
+| `UE3-not-D`: fails R3
+| `UE3-accepted`
+| (i), `UE3-not-G`: `r2` holds `loan x shr`, tracked `[]`
+| `UE3-stuck`
+
+| `U-D1` (D)
+| `fn wrap(ref x) -> ref Int { return (&x, 0).0; }` … `let r = wrap(a); consume(a); *r`
+| `UD1-not-D`: fails R1 in the callee
+| `UD1-accepted`
+| (i), `UD1-not-G`: tracked `[]`
+| `UD1-stuck`
+
+| `U-B2` (B)
+| `let mut r = pick(a); if c { r = pick(b); } consume(b); *r`
+| `UB2-not-D`: fails R2
+| `UB2-accepted`
+| (i), `UB2-not-G`: on the taken branch `r` holds `loan b shr`, tracked `[loan a shr]`
+| `UB2-stuck` (taken branch)
+
+| `U-G1` (16th)
+| `let r = &mut x; let r2 = r;` (then `*r2 = 99; *r = 100; *r2`)
+| in D (`UG1-D`); `UG1-not-R4`: fails R4
+| `UG1-accepted`
+| (ii), `UG1-not-Excl`: `r` and `r2` both hold `loan x mut`. (i) *holds*: `UG1-G`.
+| `UG1-run` (does not get stuck; the writes are not modelled)
+|===
+
+For `U-E3`, the elaborated program is in D (`UE3-elab-D`) and is rejected
+(`UE3-elab-rejected`). That is R3 followed by the ref-to-ref rule, as the ADR
+predicts. The control `K-4` (two direct `&mut x`) is rejected (`K4-rejected`).
+
+Verdict for each: *D+R4 excludes it.* None satisfies D+R4 and escapes.
+
+A caveat on how much this shows. In the model the first-class forms are
+separate constructors and the cut is defined to exclude them, so "violates
+D+R4" is close to true by construction. The informative parts are the
+theorems (the cut is enough), the `…-accepted` facts with the failing
+obligation (without the cut, the obligation is false), and `UG1-G` (the
+provenance statement cannot see `U-G1`). The `expire r` in `U-A2` and `U-E3`
+stands for last-use expiry; without it the model's checker rejects them for a
+different reason.
+
+[#measured]
+== Measured: three holes inside D+R4 in the production checker
+
+While choosing what to encode, unsound programs that satisfy the cut were run
+through the real compiler (`_build/default/bin/main.exe check`). `pick` and
+`consume` are as in the ADR's kit.
+
+[cols="1,4,2,2",options="header"]
+|===
+| Id | Program | Production checker | Model
+
+| `D-01`
+| `fn pass(r: ref Int) -> ref Int { return r; }` … `let r = &a; let s = pass(r); consume(a); *s`
+| *accepts* (use after move)
+| `D01-rejected`; in D+R4 (`D01-D`, `D01-R4`)
+
+| `D-06`
+| `let r = &a; let s = pick(*r); consume(a); *s`
+| *accepts* (use after move)
+| `D06-rejected`, reading the argument `*r` as passing `r`
+
+| `D-19`
+| `fn f(ref x: Int, c: Bool) -> ref Int { let r = if c { &x } else { &x }; return r; }` … `let r = f(a, true); consume(a); *r`
+| *accepts* (use after move). Also with `match`, and with a block `{ &x }`.
+| `D19-rejected`; in D+R4 (`D19-D`, `D19-R4`)
+|===
+
+A fourth program found the same way, `let r = &mut x; let s = r; *s = 1;
+*r = 2; *s`, is `U-G1`, which the #553 thread found independently and added
+to #847. R4 excludes it.
+
+Controls that are rejected, correctly: `pass(&a)` in place of `pass(r)`;
+`return if c { &x } else { &x }` and the early-return form in place of the
+bound local; `K-1`, `K-2`. Baseline: `U-A2`, `U-B2`, `U-D1`, `U-E3` and
+`U-G1` are accepted, as #847 reports.
+
+Each of the three uses a shared reference only as a parameter type, a
+`let`-local or a return type, never re-points one, never writes `&*r`, and
+never copies an exclusive reference. So each passes R1–R4 as worded. All
+three are obligation (i) failures: the production checker loses a "came
+from" edge that the cut does not forbid.
+
+How they relate to the proof:
+
+* `D-01` is the `byref` case of `arg-sim`: a reference passed by value must
+  carry its tracked set through the callee's summary.
+* `D-19` is the `retif` case of `F-sim`: the summary must take the union over
+  the callee's branches. A planted mutation that drops one branch breaks that
+  proof case (<<controls>>).
+* `D-06` needs a reading for `*r` in a `ref`-mode argument. R3 covers only
+  `&*r`. The model treats it as passing `r`.
+
+Not checked: whether these are recorded elsewhere. A search of
+`issues-drafts/`, `docs/SOUNDNESS.adoc`, the "Still deferred" trailer of
+`lib/borrow.ml` and the ADR's kit found none of them. No issue was filed from
+this session.
+
+One more observation, not followed up: that trailer says
+`let r = if c { &a } else { &b }` is accepted. On `0c9677d` it is rejected
+(`consume(b); *r` after it gives a borrow error), as is the `pick` form.
+
+Reproduction: save each row's program after the kit header from ADR-028
+appendix A.4 and run `main.exe check`.
+
+== Liveness: a count or a set?
+
+Only what the proofs used is reported.
+
+=== For (i) and the use-after-move verdict
+
+* *The verdict needs a count, and only whether it is zero.* `free` and
+  `noMut` read `cnt k x Γ`, the number of tracked loans of kind `k` on place
+  `x`. The proof of (i) reads the counts in one lemma, `Inv-consume`, and
+  uses one fact: a zero count means no tracked loan is on `x`.
+* *Keeping the state needs the sets.* `expire r` removes `r`'s entry. The
+  counts then fall for exactly the places in `r`'s set. A state made only of
+  counts cannot take that step. `G` also cannot be stated without the sets.
+
+=== For (ii), exclusivity
+
+* *The statement is count-shaped.* `Excl` says: per place, either no usable
+  exclusive reference, or exactly one usable reference in all. That is a
+  bound on two counts per place (exclusive ≤ 1; exclusive = 1 implies
+  shared = 0). No set of loans appears in it. `Excl` is written by recursion
+  over the store and not as counts; the two forms were not proved equal.
+* *The verdicts that establish it read zero or non-zero counts.* `&mut x`
+  needs both counts on `x` to be zero (`free-held`). `&x` needs the
+  exclusive count to be zero (`nomut-held`). Those two lemmas are the only
+  places (ii) reads the checker's state.
+* *R4 is not a count.* It is a fact about one reference: its kind. In the
+  model that is the annotation on `copy`, checked against the reference's
+  own set (`allKind`). A per-place grade does not carry it; a type does.
+* *Maintenance still needs the sets*, for the same reason as above: expiry
+  must lower the counts of the places one reference held, and a copy of a
+  shared reference must raise them.
+
+So a per-place, per-kind occupancy-style grade fits the *verdict* and the
+*statement* of (ii), with peak 1 for the exclusive kind. It does not fit the
+*bookkeeping*: which entries of the vector change when a reference is made,
+copied or dies is given by provenance, which is set-valued. This agrees with
+the ADR's paragraph "What survives". Not tested: inferred liveness (expiry
+points are given here), loops, two-phase borrows, and whether such a vector
+fits occupancy-types' rule that grades are static.
+
+== Aggregates as a map over fibres
+
+`lettup-is-letref` is proved by `refl`: dynamically, binding a tuple with one
+reference slot is binding that reference. So a checker that gives the
+aggregate the set of its component is covered by the `letref` case, and (i)
+holds for it with no new proof.
+
+Argued, not mechanised: for several slots, track the union and let a
+projection return the whole union. That is sound and field-insensitive.
+Not addressed: field mutation (which is re-pointing, class B, and needs a
+union at joins), nested aggregates, closures (class C), and (ii) for
+aggregates holding exclusive references.
+
+For option A this suggests the soundness side of aggregates is cheap for (i).
+The constraint-design gap that remains is precision (field sensitivity) and
+re-pointing under control flow. The experiment says nothing about either.
+
+[#adr]
+== What changes in ADR-028
+
+[cols="1,3",options="header"]
+|===
+| Option | Change
+
+| G
+| Verified as *one lemma* of P-3, as the revised ADR treats it: an Agda type
+  under the canonical flags, provable for D in a model, false for four #847
+  programs, and true of `U-G1`. So (i) needs (ii) and (iii) beside it.
+
+| D+R4
+| *Proved in the model; not yet true of the implementation.* All three
+  obligations hold for D+R4 against the model's checker, and R4 is shown
+  necessary (`U-G1`). But `D-01`, `D-06` and `D-19` are inside D+R4 and are
+  accepted by `lib/borrow.ml`. D+R4's experiment, as the ADR words it, would
+  fail on them. To pass it D+R4 needs either three checker fixes or three
+  more rules, for example: no reference-typed by-value parameter (or a
+  summary for one); a summary through locals bound by `if`, `match` and a
+  block; `*r` as a `ref`-mode argument is a copy of `r`.
+
+| E
+| Not argued for by the model. Supported by the measurement: each round of
+  probing the reference surface has found holes the previous rule set did
+  not cover (15, then `U-G1`, then these three). That is evidence about the
+  implementation, not a proof that D+R4 cannot be made sound.
+
+| A
+| The aggregate note above; a small narrowing for (i), argued and not proved.
+|===
+
+Overall: *D+R4 proved against an adequate abstract checker; D+R4 as currently
+implemented refuted on three programs.* One result of each kind.
+
+[#controls]
+== What was run
+
+All under Agda 2.6.3 (Ubuntu 24.04 `agda-bin`); the two gate runs below were
+repeated unchanged on the pinned Agda 2.7.0.1 (release binary) on 2026-12-01
+with the same result, and the module also imports into a `--safe --cubical`
+module (`formal/agda-cubical/`, see `README.adoc`). The nine mutations were
+run on 2.6.3 only. No receipt exists, so none of this is receipt-grade.
+
+* `just -f formal/justfile check-agda`: 2 modules, exit 0, no warning.
+* `just -f formal/justfile check-agda-controls`: all 5 planted controls fail
+  the gate.
+* Nine mutations of `BorrowProvenance.agda`, each in a scratch copy. Each made
+  Agda fail (exit 42): R3 admits `reborrow`; R1 admits a reference in a
+  tuple; R2 admits `assignif`; R4 admits `copy mut`; `consume` ignores loans;
+  `&mut` checks only the exclusive count; a by-value argument is not checked
+  to be shared; the summary drops a branch; `expire` leaves the dynamic
+  binding in place.
+* The probe programs of <<measured>> and `U-G1`, through the real compiler.
+* `just check` (lint, `dune runtest`, the five guards): exit 0, 0 test
+  failures. The container first lacked the `tree-sitter` CLI and the vendored
+  grammar, which the walker tests require; they were installed
+  (`cargo install tree-sitter-cli`, `just install-grammar`) and the run
+  repeated. No test was skipped or changed.
+
+[cols="2,2",options="header"]
+|===
+| Measure | Value
+
+| `BorrowProvenance.agda`, total lines | 1358
+| of which code (no comments, no blank lines) | 942
+| of which the D+R4 extension (obligations ii and iii, `U-G1`) | about 350 total lines
+| Agda check time, both modules | about 4 s
+| Agent wall-clock, first read to green gate, obligation (i) | about 20 minutes
+| Agent wall-clock, D+R4 extension | about 15 minutes
+| First full check of each part | passed with no error and no warning
+|===
+
+The one tooling cost: under `--cubical-compatible`, a `refl` match that needs
+constructor injectivity raises `UnsupportedIndexedMatch`, which the gate
+fails. Equations between constructor forms are taken apart with `cong`
+(`just-inj`, `state-inv`), and relations are defined by recursion, as the
+pilot did.
+
+== Not established
+
+* *Any link to `lib/borrow.ml`.* The model's checker was written for this
+  experiment. The measured holes show the real checker differs from it.
+* *Exclusivity under writes.* (ii) is a property of the store of usable
+  references. There is no write statement, so "a write through one reference
+  is not seen through another" is not stated. Moving an exclusive reference
+  (what a user writes instead of the copy R4 forbids) is not modelled either.
+* *Completeness.* Nothing says the checker accepts a sound program.
+* *Closures (class C), loops, block scopes, a dangling return (`U-A6`,
+  `K-5`).* Not in the language.
+* *Inferred liveness.* Expiry points are part of the program text.
+* *Any backend.* #848 (references lowered as copies on core wasm) is outside
+  the model.
+* *Rocq and Lean legs.* None. This is an experiment, so none was attempted,
+  and the module is `ungraded`. No receipt exists.
+* *The pinned Agda.* See above.
+* *A different reading of the fibre.* Here the fibre is over executions. If
+  one reads `f` as the identity on loan-carrying values, the fibre is a
+  singleton and the statement is the invariant `Inv` itself.
+
+== Beyond this repository
+
+* The three holes, if confirmed, belong on the v1 ledger (#563) and in
+  `docs/SOUNDNESS.adoc`, next to #847.
+* If (i) is kept as a lemma of P-3, echo-types could carry a "fibre of a run
+  map" instance. That is for `hyperpolymath/nextgen-typing`
+  `docs/TYPE-CONNECTIONS.adoc`, not for this record.
+* The liveness note bears on occupancy-types' static-grade rule. It was not
+  tested there.

@@ -335,6 +335,8 @@ lift above (`RealWasm.v` / `RealCompile.v`, R0→R2) and the plan in
 [source,sh]
 ----
 just -f formal/justfile check
+just -f formal/justfile check-agda            # Agda theory sources (formal/agda/)
+just -f formal/justfile check-agda-controls   # planted failures: each must fail the gate
 # or, by hand (F-1 Requires K-1, so compile K-1 first):
 cd formal
 for f in K1_CodegenPreservation K1Let_CodegenPreservation \

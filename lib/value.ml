@@ -27,15 +27,34 @@ type value =
   | VMut of value ref
   | VOwn of value ref * bool ref  (** Value + moved flag *)
 
-(** Closure: captures environment *)
+(** Closure: captures environment.
+
+    [cl_env] is a cell so that a declaration can refer to itself and to
+    declarations that follow it (#833). A lambda holds a cell of its own that
+    is never written again. Every top-level function of a program shares one
+    cell, which [Interp.eval_program] advances as declarations are evaluated;
+    the function reads it when it is *called*, not when it is declared. *)
 and closure = {
   cl_params : param list;
   cl_body : expr;
-  cl_env : env;
+  cl_env : env ref;
 }
 
-(** Environment: maps names to values *)
-and env = (string * value) list
+(** How a name is bound.
+
+    [Bound] is an immutable binding. [Cell] is the storage of a `let mut`
+    local or a `const mut` module binding: reading the name yields the
+    cell's current content, assigning to the name replaces it, and a closure
+    that captures the name shares the cell (as a JS `let` does). A cell is
+    not a value: [lookup_env] always reads through it, so it cannot escape
+    into a tuple, an argument or a result. The first-class mutable
+    references are [VRef] / [VMut]. *)
+and binding =
+  | Bound of value
+  | Cell of value ref
+
+(** Environment: maps names to bindings *)
+and env = (string * binding) list
 
 (** Evaluation errors *)
 and eval_error =
@@ -48,6 +67,10 @@ and eval_error =
   | AffineViolation of string  (** Double use of affine value *)
   | RuntimeError of string
   | PerformEffect of string * value list  (** Effect operation name and arguments *)
+  | EarlyReturn of value
+      (** `return e` unwinding to the enclosing function call. Not a failure:
+          [Interp.apply_function] turns it back into the call's result. It
+          surfaces as an error only when no function call encloses it. *)
 
 and 'a result = ('a, eval_error) Result.t
 
@@ -64,27 +87,46 @@ let show_eval_error (e : eval_error) : string =
   | AffineViolation msg -> "Affine violation: " ^ msg
   | RuntimeError msg -> "Runtime error: " ^ msg
   | PerformEffect (name, _) -> "Unhandled effect: " ^ name
+  | EarlyReturn _ -> "`return` outside a function body"
 
 let pp_eval_error fmt e = Format.pp_print_string fmt (show_eval_error e)
 
 (** Empty environment *)
 let empty_env : env = []
 
-(** Extend environment with a binding *)
+(** Extend environment with an immutable binding *)
 let extend_env (name : string) (value : value) (env : env) : env =
-  (name, value) :: env
+  (name, Bound value) :: env
 
-(** Extend environment with multiple bindings *)
+(** Extend environment with multiple immutable bindings *)
 let extend_env_list (bindings : (string * value) list) (env : env) : env =
-  bindings @ env
+  List.map (fun (n, v) -> (n, Bound v)) bindings @ env
 
-(** Look up a variable in the environment *)
-let rec lookup_env (name : string) (env : env) : value result =
+(** Extend environment with multiple mutable bindings, each in a fresh cell
+    (`let mut`, `const mut`). *)
+let extend_env_cells (bindings : (string * value) list) (env : env) : env =
+  List.map (fun (n, v) -> (n, Cell (ref v))) bindings @ env
+
+(** Look up how a name is bound. *)
+let rec lookup_binding (name : string) (env : env) : binding result =
   match env with
   | [] -> Error (UnboundVariable name)
-  | (n, v) :: rest ->
-    if n = name then Ok v
-    else lookup_env name rest
+  | (n, b) :: rest ->
+    if n = name then Ok b
+    else lookup_binding name rest
+
+(** Look up a variable's current value, reading through a mutable cell. *)
+let lookup_env (name : string) (env : env) : value result =
+  match lookup_binding name env with
+  | Ok (Bound v) -> Ok v
+  | Ok (Cell r) -> Ok !r
+  | Error e -> Error e
+
+(** The names of an environment with their current values, innermost
+    first. *)
+let env_values (env : env) : (string * value) list =
+  List.map (fun (n, b) ->
+    (n, match b with Bound v -> v | Cell r -> !r)) env
 
 (** Check if a value is truthy *)
 let is_truthy (v : value) : bool =
@@ -120,6 +162,14 @@ let rec show_value (v : value) : string =
   | VOwn (r, moved) ->
     if !moved then "<moved>"
     else "own(" ^ show_value !r ^ ")"
+
+(** What `print` / `println` write for a value: a String is written as its
+    characters, as every compiled backend does. [show_value] is the debugging
+    form (a quoted, escaped literal) and is still what `show` returns. *)
+let display_value (v : value) : string =
+  match v with
+  | VString s -> s
+  | _ -> show_value v
 
 (** Pretty printer for values *)
 let pp_value fmt v = Format.pp_print_string fmt (show_value v)

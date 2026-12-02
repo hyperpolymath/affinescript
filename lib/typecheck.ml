@@ -127,6 +127,19 @@ type type_error =
       (** Two impls of the same trait have overlapping (unifiable) self
           types, so method resolution would be ambiguous (#559). The string
           is the human-readable overlap description. *)
+  | StatementContinued of { kind : string; ty : ty }
+      (** An `if` or `match` statement whose closing `}` is followed by `(`
+          was read as a call on the statement's value (#644: a statement
+          `if`/`match` followed by `(`, `[`, `*`, `-`, `&` or `|` continues
+          the expression). [kind] is "if" or "match"; [ty] is the value
+          that was called. Reported in place of [NotAFunction] so the
+          message names the rule and its remedy. *)
+  | Located of type_error * Span.t
+      (** An error with the source location it was found at. Phase B of
+          the span threading (json_output.ml): renderers print the
+          location, then the inner error. Raised first at calls
+          ([NotAFunction], [StatementContinued]); other errors gain it as
+          their sites learn a span. *)
 
 (* Known exports of stdlib/prelude.affine. Mirrors the same list in
    lib/face.ml — when an UnboundVariable fires at type-check time with
@@ -149,7 +162,17 @@ let prelude_hint (name : string) : string =
   else ""
 
 (** Format a type error for human consumption. *)
-let show_type_error = function
+let rec show_type_error = function
+  | Located (e, span) ->
+    Format.asprintf "%a: %s" Span.pp_short span (show_type_error e)
+  | StatementContinued { kind; ty } ->
+    Printf.sprintf
+      "Expected a function type, got %s: the `%s` statement before `(` was \
+       read as a call on its value. A statement `if` or `match` followed by \
+       `(`, `[`, `*`, `-`, `&` or `|` continues the expression \
+       (docs/ON-RAMP.adoc, \"Statements and `;`\"). Put `;` after its \
+       closing `}`."
+      (ty_to_string ty) kind
   | UnboundVariable v -> "Unbound variable: " ^ v ^ prelude_hint v
   | TypeMismatch { expected; got } ->
     Printf.sprintf "Type mismatch: expected %s, got %s"
@@ -210,6 +233,65 @@ let show_type_error = function
       msg
 
 let format_type_error = show_type_error
+
+(** Where an expression starts, when the AST knows: identifiers and
+    literals carry spans; compound expressions take the span of their
+    first spanned part. [None] when nothing in it is spanned. *)
+let rec expr_start_span (e : expr) : Span.t option =
+  let known s = if s = Span.dummy then None else Some s in
+  match e with
+  | ExprSpan (_, s) -> known s
+  | ExprVar id -> known id.span
+  | ExprLit (LitInt (_, s) | LitFloat (_, s) | LitBool (_, s)
+            | LitChar (_, s) | LitString (_, s) | LitUnit s) -> known s
+  | ExprIf { ei_cond; _ } -> expr_start_span ei_cond
+  | ExprMatch { em_scrutinee; _ } -> expr_start_span em_scrutinee
+  | ExprApp (f, _) | ExprField (f, _) | ExprTupleIndex (f, _)
+  | ExprIndex (f, _) | ExprBinary (f, _, _) | ExprUnary (_, f) -> expr_start_span f
+  | ExprTuple (f :: _) | ExprArray (f :: _) -> expr_start_span f
+  | _ -> None
+
+(** Calls that stand as a whole statement, or as a block's final
+    expression, with an `if`/`match` callee: the only places a #644
+    continuation can produce. Recorded by [synth_block_body], compared by
+    physical identity. *)
+let statement_calls : expr list ref = ref []
+
+let rec strip_spans = function ExprSpan (e, _) -> strip_spans e | e -> e
+
+let note_statement_call (e : expr) : unit =
+  match strip_spans e with
+  | ExprApp (f, _) as app ->
+    (match strip_spans f with
+     | ExprIf _ | ExprMatch _ -> statement_calls := app :: !statement_calls
+     | _ -> ())
+  | _ -> ()
+
+(** The error for calling [callee] whose type [ty] is not a function:
+    [StatementContinued] when the callee is a statement `if`/`match`
+    continued by `(` (#644), else [NotAFunction]; located when the
+    callee's start is known.
+
+    The evidence for "a statement was continued" is twofold: the call
+    stands as a statement or as a block's final expression
+    ([statement_calls]), and the callee's value is Unit, as a statement
+    `if`/`match` has. A value-position call such as
+    `let y = (if c { () } else { () })(3);` keeps [NotAFunction], so it is
+    not told to add a `;` it does not need. (A parenthesised callee is not
+    visible in the AST, so `(if c { () } else { () })(3);` standing alone
+    as a statement is still read as a continuation.) *)
+let not_a_function_error (app : expr) (callee : expr) (ty : ty) : type_error =
+  let continued =
+    List.memq app !statement_calls
+    && (match ty with TCon "Unit" -> true | TTuple [] -> true | _ -> false) in
+  let err = match strip_spans callee with
+    | ExprIf _ when continued -> StatementContinued { kind = "if"; ty }
+    | ExprMatch _ when continued -> StatementContinued { kind = "match"; ty }
+    | _ -> NotAFunction ty
+  in
+  match expr_start_span callee with
+  | Some s -> Located (err, s)
+  | None -> err
 
 (** Raised by [lower_effect_expr] for an unknown effect name; caught at
     the [check_program] boundary and converted to [UnknownEffect]
@@ -843,6 +925,20 @@ let float_heap_sites : expr list ref = ref []
 (** Discard any recorded Float-heap sites (e.g. before re-checking). *)
 let reset_float_heap_sites () : unit = float_heap_sites := []
 
+(** String-wall #560. Physical-identity map from each call of a polymorphic
+    builtin the core-WASM backend cannot lower untyped (`slice`, `show`) to
+    the instantiated function type at that call. After checking, the first
+    parameter of that type is the argument's type, so
+    {!elaborate_string_concat} can pick a monomorphic lowering:
+    `slice` on a String becomes `__builtin:string_slice`; `show` on Int
+    becomes `__builtin:int_to_string` (names no program can write, so its own
+    `string_slice` / `int_to_string` cannot capture them, #836); on Bool an if
+    over two literals. Same physical-identity
+    discipline as {!string_concat_sites}. *)
+let poly_builtin_sites : (expr * ty) list ref = ref []
+
+let reset_poly_builtin_sites () : unit = poly_builtin_sites := []
+
 (** Float heap wall — heterogeneous tuples. A tuple with at least one scalar
     `Float` field is laid out with uniform 8-byte cells (see {!Ast.ExprCellTuple}).
     These two physical-identity *maps* carry the per-cell kinds (a set is not
@@ -1042,8 +1138,18 @@ let rec synth (ctx : context) (expr : expr) : ty result =
     Ok ty
 
   (* Function application *)
-  | ExprApp (fn_expr, args) ->
+  | ExprApp (fn_expr, args) as app_node ->
     let* fn_ty = synth ctx fn_expr in
+    let locate_call r = match r with
+      | Error (NotAFunction t) -> Error (not_a_function_error app_node fn_expr t)
+      | r -> r
+    in
+    (* #560: remember the instantiated type at `slice`/`show` calls; the
+       argument type is read off it after [apply_args] has unified it. *)
+    (match fn_expr, args with
+     | ExprVar { name = ("slice" | "show"); _ }, _ :: _ ->
+       poly_builtin_sites := (app_node, fn_ty) :: !poly_builtin_sites
+     | _ -> ());
     begin match args with
       | [] ->
         (* A zero-argument call [f()]. Zero-parameter function
@@ -1058,9 +1164,9 @@ let rec synth (ctx : context) (expr : expr) : ty result =
         begin match repr fn_ty with
           | TArrow (param_ty, _q, ret_ty, _eff)
             when repr param_ty = ty_unit -> Ok ret_ty
-          | _ -> apply_args ctx fn_ty args
+          | _ -> locate_call (apply_args ctx fn_ty args)
         end
-      | _ -> apply_args ctx fn_ty args
+      | _ -> locate_call (apply_args ctx fn_ty args)
     end
 
   (* Tuple *)
@@ -1576,7 +1682,29 @@ and block_always_diverges (blk : block) : bool =
     | _ -> false
     end
 
+(* A block is a scope: the names its `let`s bind end with it. Without the
+   restore, a block-local `let x = 1` replaced the type of an outer `x` for
+   the rest of the function, so `let x = "s"; if c { let x = 1; } x + 1` was
+   accepted as an [Int] and returned "s1" at run time. *)
 and synth_block (ctx : context) (blk : block) : ty result =
+  let names =
+    List.sort_uniq compare
+      (List.concat_map (function
+         | StmtLet { sl_pat; _ } -> pattern_binders sl_pat
+         | _ -> []) blk.blk_stmts)
+  in
+  let saved = List.map (fun n -> (n, Hashtbl.find_opt ctx.name_types n)) names in
+  let restore () =
+    List.iter (fun (n, sc) ->
+      match sc with
+      | Some sc -> Hashtbl.replace ctx.name_types n sc
+      | None -> Hashtbl.remove ctx.name_types n) saved
+  in
+  Fun.protect ~finally:restore (fun () -> synth_block_body ctx blk)
+
+and synth_block_body (ctx : context) (blk : block) : ty result =
+  List.iter (function StmtExpr e -> note_statement_call e | _ -> ()) blk.blk_stmts;
+  Option.iter note_statement_call blk.blk_expr;
   (* Type-check each statement for side effects *)
   let* () = List.fold_left (fun acc stmt ->
     let* () = acc in
@@ -1739,6 +1867,29 @@ and synth_and_unify (ctx : context) (expr : expr) (expected : ty) : unit result 
    expression grammar — any constructor it failed to descend into would leave
    a String `++` un-elaborated, where the slice-8a guard would (loudly) catch
    the obvious cases and a var-var case could still miscompile. *)
+let poly_builtin_shadowed : string list ref = ref []
+
+(** #560: monomorphic lowering for a recorded `slice`/`show` call, from the
+    argument type (first parameter of the instantiated [fty]). Cases the
+    backends do not agree on are renamed to `__show_unsupported:<Type>`, so
+    core-WASM codegen reports them by name instead of "unbound `show`". *)
+let elab_poly_builtin (id : ident) (fty : ty) (args : expr list) : expr =
+  let arg_ty = match repr fty with TArrow (a, _, _, _) -> Some (repr a) | _ -> None in
+  let call name = ExprApp (ExprVar { id with name }, args) in
+  match id.name, arg_ty, args with
+  (* #836: `__builtin:` names cannot be written in source, so a program's
+     own `string_slice` / `int_to_string` never captures these calls. *)
+  | "slice", Some (TCon "String"), _ -> call "__builtin:string_slice"
+  | "show", Some (TCon "Int"), _ -> call "__builtin:int_to_string"
+  | "show", Some (TCon "Bool"), [b] ->
+    ExprIf { ei_cond = b;
+             ei_then = ExprLit (LitString ("true", id.span));
+             ei_else = Some (ExprLit (LitString ("false", id.span))) }
+  | "show", Some t, _ ->
+    let tname = match t with TCon c -> c | TApp (TCon c, _) -> c | _ -> "this type" in
+    call ("__show_unsupported:" ^ tname)
+  | _ -> ExprApp (ExprVar id, args)
+
 let rec elab_expr (e : expr) : expr =
   match e with
   | ExprBinary (l, op, r) ->
@@ -1776,7 +1927,13 @@ let rec elab_expr (e : expr) : expr =
     ExprMatch { em_scrutinee = elab_expr r.em_scrutinee;
                 em_arms = List.map elab_arm r.em_arms }
   | ExprLambda r -> ExprLambda { r with elam_body = elab_expr r.elam_body }
-  | ExprApp (f, args) -> ExprApp (elab_expr f, List.map elab_expr args)
+  | ExprApp (f, args) ->
+    let args' = List.map elab_expr args in
+    (match List.assq_opt e !poly_builtin_sites, f with
+     | Some fty, ExprVar ({ name; _ } as id)
+       when not (List.mem name !poly_builtin_shadowed) ->
+       elab_poly_builtin id fty args'
+     | _ -> ExprApp (elab_expr f, args'))
   | ExprTupleIndex (e1, i) ->
     (* Float heap wall: rewrite a float-bearing tuple's `t.i` into the cell load. *)
     (match List.assq_opt e !cell_tuple_index_sites with
@@ -1890,7 +2047,16 @@ let elaborate_string_concat (program : program) : program =
     || !float_binop_sites <> [] || !float_heap_sites <> []
     || !cell_tuple_sites <> [] || !cell_tuple_index_sites <> []
     || !cell_record_sites <> [] || !cell_field_sites <> []
+    || !poly_builtin_sites <> []
   in
+  (* #560: a program that defines its own `slice`/`show` keeps calling it. *)
+  poly_builtin_shadowed :=
+    List.filter_map (function
+      | TopFn fd when fd.fd_name.name = "slice" || fd.fd_name.name = "show" ->
+        Some fd.fd_name.name
+      | TopExternFn { ef_name; _ }
+        when ef_name.name = "slice" || ef_name.name = "show" -> Some ef_name.name
+      | _ -> None) program.prog_decls;
   let result =
     if any_sites
     then { program with prog_decls = List.map elab_top program.prog_decls }
@@ -1905,6 +2071,7 @@ let elaborate_string_concat (program : program) : program =
   reset_cell_tuple_index_sites ();
   reset_cell_record_sites ();
   reset_cell_field_sites ();
+  reset_poly_builtin_sites ();
   result
 
 (** {1 Declaration checking} *)
@@ -1987,6 +2154,14 @@ let register_builtins (ctx : context) : unit =
   bind_var ctx "float" (TArrow (ty_int, QOmega, ty_float, EPure));
   bind_var ctx "float_to_string" (TArrow (ty_float, QOmega, ty_string, EPure));
   bind_var ctx "string_length" (TArrow (ty_string, QOmega, ty_int, EPure));
+  (* Unicode / UTF-8 octet primitives — backend-independent by contract
+     (docs/UNICODE-STRINGS.adoc). Code points are [Int] (Unicode scalar
+     values), not [Char]: Char is one octet on the interpreter and wasm. *)
+  bind_var ctx "utf8_byte_length" (TArrow (ty_string, QOmega, ty_int, EPure));
+  bind_var ctx "code_points"
+    (TArrow (ty_string, QOmega, TApp (TCon "Array", [ty_int]), EPure));
+  bind_var ctx "string_from_code_points"
+    (TArrow (TApp (TCon "Array", [ty_int]), QOmega, ty_string, EPure));
   bind_var ctx "sqrt" (TArrow (ty_float, QOmega, ty_float, EPure));
   bind_var ctx "abs" int_binop;
   bind_var ctx "max" int_binop;
@@ -2065,6 +2240,10 @@ let register_builtins (ctx : context) : unit =
   bind_var ctx "parse_float"  (TArrow (ty_string, QOmega, opt ty_float, EPure));
   bind_var ctx "char_to_int"  (TArrow (ty_char, QOmega, ty_int, EPure));
   bind_var ctx "int_to_char"  (TArrow (ty_int, QOmega, ty_char, EPure));
+  (* One Char as a one-character String. Without it, code that builds a
+     String from code points had no total route: string_from_char_code
+     keeps only the low 8 bits. *)
+  bind_var ctx "char_to_string" (TArrow (ty_char, QOmega, ty_string, EPure));
   (* Byte-oriented String accessors underpinning stdlib/encoding.affine's
      base64. Unlike string_get/int_to_char (which traffic in [Char] and, on
      the interpreter, clamp to ASCII), these go String<->Int directly so a
@@ -2602,6 +2781,7 @@ let check_program ?(import_types : (string, scheme) Hashtbl.t option)
     (symbols : Symbol.t) (prog : Ast.program)
     : (context, type_error) Result.t =
   try
+  statement_calls := [];
   let ctx = create_context symbols in
   register_builtins ctx;
   (* ADR-014 / #228: record `use Mod;` qualifiers so qualified type/effect

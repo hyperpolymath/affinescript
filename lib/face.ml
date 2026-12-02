@@ -316,7 +316,12 @@ let format_unify_error (face : face) (ue : Unify.unify_error) : string =
 (* ─── Type errors ────────────────────────────────────────────────────── *)
 
 (** Format a type-checker error for the given face. *)
-let format_type_error (face : face) (err : Typecheck.type_error) : string =
+let rec format_type_error (face : face) (err : Typecheck.type_error) : string =
+  match err with
+  | Typecheck.Located (inner, span) ->
+    Format.asprintf "%a: %s" Span.pp_short span (format_type_error face inner)
+  | Typecheck.StatementContinued _ -> Typecheck.format_type_error err
+  | _ ->
   match face with
   | Canonical -> Typecheck.format_type_error err
   | Js ->

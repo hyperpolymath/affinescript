@@ -138,6 +138,7 @@ The "no Node.js / no Bun" rules in the language policy table have two approved e
 | Path | Banned thing(s) used | Rationale | Unblock condition |
 |---|---|---|---|
 | `packages/affinescript-cli/mod.js` | `process.platform`/`process.arch`/`process.env`, `node:fs/promises`, `node:child_process`, `Bun.spawn`, `Bun.file`, `Bun.write` | The shim is the **compiler-distribution front door**. Its consumers — LSP installers, IDE extensions, CI scripts wiring AffineScript into a build pipeline — overwhelmingly live in Node and Bun ecosystems, not Deno. Forcing them to install Deno solely to fetch+verify+exec a binary defeats the shim's "ergonomic install" purpose. The branches are guarded by single-line runtime detection at module load; nothing else in the repo depends on this pattern. | None — this is the intended steady state. The shim's whole job is to be runtime-agnostic. |
+| `test/e2e/userscript/*.mjs` | `node:fs`, `node:module`, `node:url`, `node:path`; optionally `playwright` (headless Chromium) or `jsdom` | The **userscript target's page fixture** (`--target userscript`). The emitted artefact is a classic script, so the only way to assert its real behaviour — div append/teardown, menu-command lifetime, storage fallback, add/remove listener balance — is to run it in a page. Compiled-output test harnesses, not shipped code or build tooling; same role as the existing `tests/codegen-*/*.harness.mjs`. `dom_harness.mjs` executes the emitted `stdlib/UserscriptDom.affine` against a recording fake DOM (no engine needed); `harness.mjs` drives a page. | None — test-harness steady state. It reads a build artefact and drives a page; it is never imported by anything in `lib/`, `bin/` or `stdlib/`. |
 | `editors/vscode/test/**/*.js` | `node:*`, Mocha, `@vscode/test-electron` (Electron-based VS Code download + launch) | The **in-editor smoke harness** for issue #139 — loads the compiled `out/extension.cjs` in a real VS Code extension host and asserts activation, command registration, `restartLsp` cycling, and `deactivate` teardown. The VS Code extension host is npm/Node-native; `@vscode/test-electron` (the official runner) downloads a real Electron VS Code and launches it under `xvfb-run`. No Deno equivalent exists, and the test cannot be expressed in any other runtime. Scope is strictly `editors/vscode/test/` — no production code uses Node. | None — this is the intended steady state, paralleling the `affine-vscode-publish.yml` workflow that already uses npm at publish time (#104). |
 
 Browsers and Cloudflare Workers are NOT supported and never will be (the shim's purpose — fetch, save to disk, exec a native binary — cannot be done in a sandboxed JS runtime). The JSR runtime-compatibility checkboxes for this package should be: Deno ✅, Bun ✅, Node ✅, Workers ❌, Browsers ❌.
@@ -272,13 +273,20 @@ resolved; kept here with current status so agents don't re-investigate:
   root files. A real new finding shows as a *delta in your changed files*;
   otherwise ignore. (The Hypatia *check run* gates separately and is green.)
 
-**CI is now standalone and green on `main` (since #604 / `c7922cf`).** Two
-`startup_failure` classes bit `ci` / `governance` / `secret-scanner` for days
-(and `main` itself) — worth knowing so they aren't reintroduced:
+**CI is standalone (since #604 / `c7922cf`).** Two `startup_failure` classes
+(a run that never starts, with zero jobs) have bitten `ci` / `governance` /
+`secret-scanner` and `main` itself. `ci` did not run at all from
+2026-10-11 until the actions.lock fix. Know them so they aren't reintroduced:
 
-1. The repo's Actions "allowed actions" policy **rejects tag-pinned action
-   refs at run-creation** (a `startup_failure` with zero jobs). **Pin every
-   `uses:` to a full commit SHA** — `actions/foo@v4` will fail to start.
+1. **`.github/workflows/actions.lock` is the pin authority** (GitHub's actions
+   lockfile, `gh actions-lock`). Workflows reference actions by tag
+   (`actions/checkout@v7.0.1`) and the lock maps each to a commit SHA. A
+   workflow whose `uses:` refs do not match the lock does not start. A
+   Dependabot bump that does not regenerate the lock causes exactly this
+   (#782 stopped `ci`). **After any change to a `uses:` ref, regenerate
+   `actions.lock`.** `tools/ci/check-actions-lock.sh` (governance check 4)
+   fails on a mismatch. (An older note here said tag pins themselves were
+   rejected; the run history shows tag pins that match the lock start fine.)
 2. A reusable-workflow *caller* that declares `concurrency:` on the same key
    the reusable also declares is rejected at run-creation (BP008 — see
    `.github/workflows/spark-theatre-gate.yml`).

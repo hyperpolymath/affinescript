@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: MPL-2.0
+// Intrinsics used as values (owner ruling 2026-12-01): each is wrapped in an
+// arrow of its type's arity instead of being emitted as a bare name, which
+// failed with a ReferenceError when called.
+fn apply1(f: String -> Int, s: String) -> Int {
+  f(s)
+}
+
+fn apply_s(f: String -> String, s: String) -> String {
+  f(s)
+}
+
+pub fn length_via_value(s: String) -> Int {
+  apply1(len, s)
+}
+
+pub fn upper_via_value(s: String) -> String {
+  apply_s(to_uppercase, s)
+}
+
+pub fn trim_via_let(s: String) -> String {
+  let t = trim;
+  t(s)
+}
+
+pub fn sub_via_let(s: String) -> String {
+  let f = string_sub;
+  f(s, 1, 2)
+}
+
+pub fn find_via_let(s: String) -> Int {
+  let f = string_find;
+  f(s, "c")
+}
+
+pub fn show_int_via_let(n: Int) -> String {
+  let f = int_to_string;
+  f(n)
+}

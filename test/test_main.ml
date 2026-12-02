@@ -3,10 +3,23 @@
 
 (** Main test runner for AffineScript *)
 
+(* [PROVEN_REPORT=FILE]: write a Proven-Tests run report for the lexer suite
+   instead of running Alcotest (tools/ci/proven/proven-report.sh). *)
+let () =
+  match Sys.getenv_opt "PROVEN_REPORT" with
+  | Some path when path <> "" ->
+    let bad =
+      Proven_report.write ~suite:"affinescript-lexer"
+        ~module_path:"test/test_lexer.ml" ~path Test_lexer.tests
+    in
+    exit (if bad = 0 then 0 else 1)
+  | _ -> ()
+
 let () =
   Alcotest.run "AffineScript"
     ([
       ("Lexer", Test_lexer.tests);
+      ("JCS canonical JSON (RFC 7493 + 8785)", Test_jcs.tests);
       (* ("Parser", Test_parser.tests); *)  (* TODO: Re-enable when test_parser is implemented *)
       ("Golden", Test_golden.tests);
       ("Examples", Test_golden.example_tests);
@@ -15,12 +28,26 @@ let () =
       ("TW L13 isolation (#10)", Test_tw_isolation.tests);
       ("Qualified paths (#228, ADR-014)", Test_qualified_paths.tests);
       ("Generic enum kinds", Test_generic_enum_kinds.tests);
+      ("Block-scoped let in the type checker", Test_block_scope.tests);
+      ("Call diagnostics: location, continued statements, char_to_string", Test_call_diagnostics.tests);
+      ("Intrinsics as values on Bun-ESM", Test_intrinsic_values.tests);
       ("Module search path ($AFFINESCRIPT_PATH)", Test_module_search_path.tests);
       ("Module root, decl match, flattening, interp binops, Bun-ESM return-in-arm", Test_module_root_flatten.tests);
       ("Record update + imported types", Test_records_and_imports.tests);
       ("Module mut (#548)", Test_module_mut.tests);
+      ("Interpreter runs what the checker accepts (#833)", Test_interp_eval.tests);
       ("Int-div on JS-text backend (#478)", Test_int_div_js.tests);
+      ("JS-text backend refuses unprovided builtins (#832)", Test_js_builtin_refusal.tests);
+      ("Bun-ESM let rebinding (#827)", Test_let_rebind_bun.tests);
       ("Deno builtins ↔ stdlib decls consistency", Test_deno_builtins_consistency.tests);
+      ("Bun integer block scope", Test_int_scope_bun.tests);
+      ("Unicode strings / UTF-8 octets, cross-backend", Test_unicode_octets.tests);
+      ("Same cube: faces compile alike (#601)", Test_same_cube.tests);
+      ("float_to_string format (#643)", Test_float_format.tests);
+      ("Wasm call resolution", Test_wasm_call_resolution.tests);
+      ("User fn named like an intrinsic (#836)", Test_intrinsic_shadow.tests);
+      ("Wasm heap/literal layout", Test_wasm_heap_layout.tests);
+      ("ESM runtime pruning", Test_runtime_prune.tests);
       ("Stdlib algebraic laws (batch 1)", Test_stdlib_laws.tests);
       ("Solo CESK (VM M1, ADR-0025)", Test_solo_cesk.tests);
       ("Polonius solver (ADR-022 M3)", Test_borrow_polonius.tests);
