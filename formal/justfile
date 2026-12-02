@@ -27,7 +27,8 @@ check:
 # Remove Coq build artifacts.
 clean:
     rm -f *.vo *.vok *.vos *.glob .*.aux .coqdeps.d
-    find agda -name "*.agdai" -delete
+    find agda agda-cubical -name "*.agdai" -delete
+    rm -rf agda-cubical/_build
 
 # ── Agda (theory source of truth, PROOF-POLICY §1) ──────────────────────────
 # The Agda version the estate proof lanes pin (mathesis
@@ -99,3 +100,82 @@ check-agda-controls:
       echo "control '$c': gate failed as it must ($(grep -m1 -o '::error.*' "$t/$c.log" | cut -c1-90))"
     done
     echo "OK: all 5 planted controls fail the Agda gate."
+
+# ── Agda: usability from a full `--cubical` development ─────────────────────
+# The agda/cubical release this check pins. v0.8 is the last release that
+# supports Agda 2.7.0.1 (its README table: v0.8 ↔ 2.6.4.1 / 2.7.0.1; v0.9 needs
+# 2.8.0). Tag v0.8 = commit 3291fc1d8cae1409cc54d4f9cca7366158b573d7.
+cubical_tag := "v0.8"
+cubical_commit := "3291fc1d8cae1409cc54d4f9cca7366158b573d7"
+
+# Check `agda-cubical/CubicalCompat.agda` — a `--safe --cubical` module that
+# imports every theory source under SRC (default `agda/`) through the
+# agda/cubical library. CUBICAL is a git checkout of agda/cubical at exactly
+# `cubical_commit` (env `CUBICAL_DIR`). Fail-closed: a missing agda, a wrong
+# Agda version (cubical v0.8 does not support others), a missing or wrong
+# cubical checkout, a source module the fixture does not import, a postulate,
+# or any diagnostic other than `Checking` lines fails the recipe.
+check-agda-cubical SRC="agda" COMPAT="agda-cubical" CUBICAL=env_var_or_default("CUBICAL_DIR", ""):
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export LC_ALL=C.UTF-8
+    cd "{{justfile_directory()}}"
+    command -v agda >/dev/null || { echo "::error:: agda is not installed — the gate cannot run, so it fails"; exit 1; }
+    ver="$(agda --version | head -1)"; echo "$ver"
+    [ "$ver" = "Agda version {{agda_pin}}" ] || { echo "::error:: cubical {{cubical_tag}} needs Agda {{agda_pin}}; got '$ver'"; exit 1; }
+    cub="{{CUBICAL}}"
+    [ -n "$cub" ] && [ -f "$cub/cubical.agda-lib" ] || { echo "::error:: CUBICAL_DIR must point at an agda/cubical checkout (got '$cub')"; exit 1; }
+    head="$(git -C "$cub" rev-parse HEAD 2>/dev/null || true)"
+    [ "$head" = "{{cubical_commit}}" ] || { echo "::error:: agda/cubical checkout is at '$head', not {{cubical_tag}} = {{cubical_commit}}"; exit 1; }
+    grep -qx 'name: cubical-0.8' "$cub/cubical.agda-lib" || { echo "::error:: $cub/cubical.agda-lib is not cubical-0.8"; exit 1; }
+    fx="{{COMPAT}}/CubicalCompat.agda"
+    [ -f "$fx" ] || { echo "::error:: $fx missing"; exit 1; }
+    [ "$(head -1 "$fx")" = '{-# OPTIONS --safe --cubical #-}' ] || { echo "::error file=$fx:: first line is not '{-# OPTIONS --safe --cubical #-}'"; exit 1; }
+    if perl -0pe 's/\{-.*?-\}//gs; s/--.*$//gm' "$fx" | grep -qw postulate; then echo "::error file=$fx:: contains a postulate"; exit 1; fi
+    n=0
+    while IFS= read -r m; do
+      n=$((n+1)); name="$(basename "$m" .agda)"
+      grep -qE "^import +$name( |$)" "$fx" || { echo "::error file=$fx:: does not import $name — every module under {{SRC}} must be shown usable from --cubical"; exit 1; }
+    done < <(find "{{SRC}}" -name '*.agda' | LC_ALL=C sort)
+    [ "$n" -gt 0 ] || { echo "::error:: no Agda module under {{SRC}}"; exit 1; }
+    ad="$(mktemp -d)"; trap 'rm -rf "$ad"' EXIT
+    printf '%s\n' "$(cd "$cub" && pwd)/cubical.agda-lib" > "$ad/libraries"
+    find "{{SRC}}" "{{COMPAT}}" -name '*.agdai' -delete; rm -rf "{{COMPAT}}/_build" "{{SRC}}/_build"
+    echo "== agda (AGDA_DIR → cubical {{cubical_tag}}) $fx =="
+    set +e
+    out="$(cd "{{COMPAT}}" && AGDA_DIR="$ad" agda CubicalCompat.agda 2>&1)"; rc=$?
+    set -e
+    printf '%s\n' "$out" | grep -vE '^ +Checking (Cubical|Agda)\.' || true
+    if [ "$rc" -ne 0 ]; then echo "::error file=$fx:: agda exited $rc"; exit 1; fi
+    if printf '%s\n' "$out" | grep -qvE '^ *(Checking|Finished) |^$'; then echo "::error file=$fx:: agda printed a warning or other diagnostic"; exit 1; fi
+    echo "OK: $n theory module(s) under {{SRC}} import into a --safe --cubical module (agda/cubical {{cubical_tag}}, Agda {{agda_pin}})."
+
+# Planted controls for `check-agda-cubical`: each must make it FAIL. Run on a
+# scratch copy of `agda/` + `agda-cubical/` with one fault planted.
+check-agda-cubical-controls CUBICAL=env_var_or_default("CUBICAL_DIR", ""):
+    #!/usr/bin/env bash
+    set -euo pipefail
+    here="{{justfile_directory()}}"
+    t="$(mktemp -d)"; trap 'rm -rf "$t"' EXIT
+    mk() { mkdir -p "$t/$1"; cp -r "$here/agda" "$here/agda-cubical" "$t/$1/"; rm -rf "$t/$1/agda-cubical/_build"; find "$t/$1" -name '*.agdai' -delete; }
+    # 1. a theory source loses --cubical-compatible (keeps --safe --without-K)
+    mk nocc;   sed -i '1s/.*/{-# OPTIONS --safe --without-K #-}/' "$t/nocc/agda/QttSemiring.agda"
+    # 2. a theory source with no flags at all (K available)
+    mk nok;    sed -i '1s/.*/{-# OPTIONS --safe #-}/' "$t/nok/agda/QttSemiring.agda"
+    # 3. a new theory module the fixture does not import
+    mk unused; printf '%s\n' '{-# OPTIONS --safe --without-K --cubical-compatible #-}' 'module Extra where' > "$t/unused/agda/Extra.agda"
+    # 4. the fixture is not --cubical
+    mk notcub; sed -i '1s/.*/{-# OPTIONS --safe --without-K #-}/' "$t/notcub/agda-cubical/CubicalCompat.agda"
+    for c in nocc nok unused notcub; do
+      if just -f "{{justfile()}}" check-agda-cubical "$t/$c/agda" "$t/$c/agda-cubical" "{{CUBICAL}}" >"$t/$c.log" 2>&1; then
+        echo "::error:: control '$c' PASSED check-agda-cubical — the gate is broken"; cat "$t/$c.log"; exit 1
+      fi
+      why="$(grep -m1 -oE 'Importing module [^ ]+ not using the [^ ]+' "$t/$c.log" || grep -m1 -o '::error.*' "$t/$c.log")"
+      echo "control '$c': failed as it must (${why:0:110})"
+    done
+    # 5. no cubical checkout
+    if just -f "{{justfile()}}" check-agda-cubical agda agda-cubical "/nonexistent" >"$t/nocub.log" 2>&1; then
+      echo "::error:: control 'nocub' PASSED — the gate is broken"; exit 1
+    fi
+    echo "control 'nocub': failed as it must ($(grep -m1 -o '::error.*' "$t/nocub.log" | cut -c1-90))"
+    echo "OK: all 5 planted controls fail check-agda-cubical."

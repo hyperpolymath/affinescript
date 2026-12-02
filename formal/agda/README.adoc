@@ -22,14 +22,16 @@ file, checked from this directory.
 | `QttSemiring.agda`
 | The QTT quantity semiring `{0, 1, ω}`: 21 statements, the same as
   `formal/QttSemiring.v` (obligation P-4)
-| Checks clean under the canonical flags on Agda 2.6.3. *Not yet checked on
-  the pinned Agda 2.7.0.1.* No Lean leg. No receipt. So still `ungraded`.
+| Checks clean under the canonical flags on the pinned Agda 2.7.0.1 (and on
+  2.6.3); imports into a `--safe --cubical` module. No Lean leg. No receipt.
+  So still `ungraded`.
 
 | `BorrowProvenance.agda`
 | *Experiment* (#553, ADR-028 option G): on a toy reference calculus, the
   checker's tracked loan set contains the provenance fibre for every program
   in the second-class cut D; exclusivity and rejection for D+R4
-| Checks clean under the canonical flags on Agda 2.6.3. A toy model, not
+| Checks clean under the canonical flags on the pinned Agda 2.7.0.1 (and on
+  2.6.3); imports into a `--safe --cubical` module. A toy model, not
   `lib/borrow.ml`. No Rocq or Lean leg, no receipt: `ungraded`. Record:
   `BORROW-PROVENANCE-EXPERIMENT.adoc`.
 |===
@@ -40,6 +42,9 @@ file, checked from this directory.
 ----
 just -f formal/justfile check-agda            # the gate
 just -f formal/justfile check-agda-controls   # five planted failures; each must fail the gate
+# usability from full --cubical; needs an agda/cubical checkout at v0.8:
+CUBICAL_DIR=/path/to/cubical just -f formal/justfile check-agda-cubical
+CUBICAL_DIR=/path/to/cubical just -f formal/justfile check-agda-cubical-controls
 ----
 
 The gate fails when `agda` is missing, when a module lacks the canonical
@@ -47,9 +52,63 @@ pragma, contains `postulate`, exits non-zero, or prints anything but
 `Checking` lines (so a warning fails). Every `*.agda` under this directory is
 checked; nothing is listed by hand.
 
-CI runs both recipes in the `agda-proofs` job of
-`.github/workflows/coq-proof-gate.yml`, on Ubuntu 24.04's `agda-bin` package
-(Agda 2.6.3).
+CI runs all four recipes in the `agda-proofs` job of
+`.github/workflows/coq-proof-gate.yml`, on the pinned toolchain below.
+
+=== Pinned toolchain
+
+[cols="2,5",options="header"]
+|===
+| Component | Pin
+
+| Agda
+| 2.7.0.1, the official static Linux binary
+  `Agda-v2.7.0.1-linux.tar.xz` from the agda/agda `v2.7.0.1` release
+  (tag object `f24f2aaf…`, commit `a6fc20c27ae953149b53a8997ba4a1c8b17d628a`).
+  SHA-256 `975b515a14877ab6bce5bfc641e16c4a3ee52ca5d7f846577dee80aa2145db8a`;
+  CI verifies it before unpacking. The binary's built-in data directory is
+  the release builder's path, so `Agda_datadir` must point at the unpacked
+  `data/`.
+
+| agda/cubical
+| `v0.8`, commit `3291fc1d8cae1409cc54d4f9cca7366158b573d7` (library name
+  `cubical-0.8`). Its README's compatibility table pairs v0.8 with Agda
+  2.6.4.1 and 2.7.0.1; v0.9 (the latest tag, `b150186d…`) and `master`
+  require Agda 2.8.0, so v0.8 is the latest release usable with the pin.
+  CI fetches it by commit SHA and asserts `HEAD`. Used only by the
+  `--cubical` usability check; the theory sources import no library.
+|===
+
+=== Usability from `--cubical`
+
+`formal/agda-cubical/CubicalCompat.agda` is a `--safe --cubical` module, in
+its own library (`affinescript-cubical-compat`, `depend: cubical-0.8`), that
+imports every module under this directory. It re-exports one or more theorems
+of each unchanged, then uses them as cubical paths through the library's
+`eqToPath` / `pathToEq`:
+
+* `qplus-comm-path` — `QttSemiring.qplus-comm` as a `Path`;
+* `qplus-flip-path` — a `Path` between the *functions* `qplus` and its flip:
+  function extensionality, which `--without-K` alone does not give;
+* `qplus-comm-roundtrip` — back to the inductive `_≡_`;
+* `K1-rejected-path` — `BorrowProvenance.K1-rejected-by-theorem` (the #554
+  verdict from the rejection theorem) as a `Path`.
+
+`check-agda-cubical` fails if any module under this directory is not imported
+by the fixture, so a new theory module must join it. Its controls show the
+check is load-bearing: a source whose pragma drops `--cubical-compatible`
+(keeping `--safe --without-K`) is refused by Agda with "Importing module
+QttSemiring not using the --cubical-compatible flag from a module which
+does", and a source with K available is refused for `--without-K` as well.
+
+Decision: the sources stay at the canonical `--cubical-compatible`; nothing
+was ported to full `--cubical`. `--cubical-compatible` is what makes a module
+importable from cubical developments, so usability is proved by the import
+rather than bought by changing the lane. Porting would move the modules out
+of the PROOF-POLICY theory lane, add a library to their import cone, and cut
+the Rocq and Lean legs for any statement using a cubical primitive (see the
+comparison under "Extrapolation" below). A cubical client gets paths and
+funext over these theorems for free, as the fixture shows.
 
 == What is and is not established
 
@@ -67,17 +126,37 @@ Established, by runs in this session (2026-12-01, container Ubuntu 24.04):
   definitions. A mutated table entry made the Agda check fail.
 * The gate fails on each of five planted controls.
 
+Established on the pinned Agda 2.7.0.1 (a later session, 2026-12-01, same
+container image; toolchain pinned as in the table above):
+
+* Both modules, unchanged, check with exit 0 and *no* output other than
+  `Checking` lines under `agda --safe --without-K --cubical-compatible`
+  (`check-agda`). No repair was needed; no statement or proof text changed.
+  Neither draws `UnsupportedIndexedMatch` on 2.7.0.1.
+* `check-agda-controls`: all five planted controls still fail the gate on
+  2.7.0.1; the `indexed` control fails for the intended reason (2.7.0.1
+  prints `-W[no]UnsupportedIndexedMatch` and exits 0, and the gate rejects
+  the output).
+* `check-agda-cubical`: `CubicalCompat.agda` checks against agda/cubical
+  v0.8 with exit 0 and no diagnostic, loading both sources;
+  `check-agda-cubical-controls`: all five controls fail it.
+* All four recipes were replayed from a fresh download and a fresh cubical
+  fetch, exactly as the CI job runs them.
+
 Not established:
 
-* *The pinned Agda 2.7.0.1.* It could not be installed in the session. The
-  official release binary was downloaded (SHA-256
-  `975b515a14877ab6bce5bfc641e16c4a3ee52ca5d7f846577dee80aa2145db8a`, taken
-  from the download itself and not checked against an independent record),
-  but the session's permission policy refused to run it. A build from Hackage
-  failed because `cabal-install` 3.8.1 (Ubuntu) no longer verifies Hackage's
-  root keys; building around that check was refused too, correctly. So the
-  result above is a real check on a different Agda version, and it is *not*
-  receipt-grade.
+* *An independent record of the Agda binary's digest.* The SHA-256 above was
+  computed from the download (twice, identical) and is pinned in CI from
+  then on (trust on first use). It was not compared with a digest published
+  by the Agda project: the release page and API were not reachable from the
+  session. Anyone with access can confirm it against the release asset's
+  `digest` field on GitHub. (An earlier session's attempt to build 2.7.0.1
+  from Hackage failed on `cabal-install` 3.8.1's root-key check; this
+  session used the release binary instead.)
+* *The nine `BorrowProvenance` mutations* were run on 2.6.3 only, not
+  repeated on 2.7.0.1 (they are not scripted).
+* *CI on the pin.* The job was replayed locally; its first GitHub Actions
+  run is on the PR that introduced it.
 * *A Lean leg.* Lean 4.15.0 and 4.13.0 were downloaded and their SHA-256
   digests match the ones `docs/COMPLETION-PLAN.adoc` §5.0 records
   (`af71a256…`, `44ceeac7…`), but running them was refused in this session.
@@ -324,8 +403,10 @@ What drives the uncertainty, largest first:
 . *The prelude.* No stdlib means ℕ and list lemmas are re-proved. `lia` is
   used only 4 times across the seven files, so this is bounded, but
   `QttDynamic`'s one `lia` closes 27 cases at once.
-. *The pinned version.* Nothing here has run on Agda 2.7.0.1. Unification and
-  warning behaviour changed between 2.6.3 and 2.7; the files may need edits.
+. *The pinned version.* The two committed modules needed no edit on Agda
+  2.7.0.1. The probe files above were measured on 2.6.3 only; unification and
+  warning behaviour changed between 2.6.3 and 2.7, so further files may still
+  need edits.
 . *The other two legs.* Each Agda source also needs its statement comparison
   with the Rocq leg and a new Lean leg (no Mathlib). The Lean leg was not
   measured at all.
@@ -404,9 +485,11 @@ and the cross-prover comparison.
 | Measured (Agda 2.6.3): the committed module checks unchanged with its pragma
   replaced by `--safe --cubical`, because it uses only the inductive `_≡_`.
   `--cubical` does not remove F1: the direct indexed match draws the same
-  `UnsupportedIndexedMatch` warning under `--safe --cubical`. Not measured:
-  restating the laws over `Path`, which is what a cubical development would
-  actually use, and which needs the two equalities bridged.
+  `UnsupportedIndexedMatch` warning under `--safe --cubical`. Measured on
+  Agda 2.7.0.1 with agda/cubical v0.8: the bridge works without restating
+  anything — `CubicalCompat.agda` turns the `_≡_` theorems into `Path`s with
+  the library's `eqToPath`, including a funext path. Not measured: proofs
+  written natively over `Path`.
 
 | Other legs
 | Rocq and Lean state the same thing.
@@ -475,10 +558,11 @@ admission record and any shared grade signature are estate-level items.
 
 == Open decisions for the owner
 
-. How to provision the pinned Agda 2.7.0.1 for this repository's CI: the
-  mathesis route (Guix time-machine with its `build/channels.scm`), or the
-  checksum-pinned official release binary. Until then the CI job runs
-  Agda 2.6.3 and says so.
+. _Decided 2026-12-01:_ provisioning of the pinned Agda 2.7.0.1. The owner
+  asked for 2.7.0.1 plus the latest compatible agda/cubical; CI now uses the
+  checksum-pinned official release binary. The mathesis route (Guix
+  time-machine with its `build/channels.scm`) remains the alternative if the
+  estate wants one provisioning path for every lane.
 . Whether `UnsupportedIndexedMatch` fails the gate (as here) or passes (as in
   mathesis's `check-proofs.sh`).
 . Whether to port the remaining theory files as they stand, or first repair
