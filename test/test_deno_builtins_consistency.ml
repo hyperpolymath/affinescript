@@ -82,7 +82,7 @@ let list_stdlib_affine () =
 let codegen_only_names =
   [ "len"; "panic"; "get"; "set"; "slice"; "show"; "error"; "make_ref";
     "int_to_string"; "float_to_string"; "string_to_int"; "parse_int";
-    "parse_float"; "int_to_char"; "char_to_int";
+    "parse_float"; "int_to_char"; "char_to_int"; "char_to_string";
     (* stdlib/math.affine header builtins (resolver-level, no extern decl);
        the rest of that family is registered in a loop the regex skips. *)
     "float"; "atan2"; "pow_float";

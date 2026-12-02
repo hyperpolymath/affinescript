@@ -281,14 +281,13 @@ pub fn f(o: Opt) -> Int {
 }
 ----
 
-* A statement `if` or `match` ends at its own closing `}`, as in Rust (owner
-  ruling 2026-12-01, replacing the #644 continuation rule). The next line is
-  a new statement even when it starts with `(`, `[`, `*`, `-`, `&` or `|`:
-  `if c { .. }` then `(a, b)` is a statement and a tuple, never a call, and
-  `match o { .. } -1;` is the match, then `-1;`. To use an `if`/`match` value
-  in a larger expression, bind it with `let` or wrap it in parentheses.
-* A trailing `if` or `match` with no `;` is the block's value, so
-  `{ let x = 1; if c { x } else { 2 } }` is still an `Int`.
+* A statement that starts with `if` or `match` and is followed by a token
+  that can continue an expression (`*`, `-`, `(`, `[`, `&`, `|`) is read as
+  that longer expression, so `match o { .. } -1;` subtracts. Put a `;` after
+  the `}` when the next statement starts with one of those tokens.
+  When the continued expression is a call on the statement's value, the
+  type checker says so: E0104 names the `if` or `match`, gives its line, and
+  suggests the `;`.
 
 Empty arm bodies (`Pat => {}`) are fine, in any position. Both rules are
 pinned in `test/test_e2e.ml` (`test_match_statement_self_terminates`).

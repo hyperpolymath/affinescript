@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MPL-2.0
+// char_to_string: one Char as a one-character String, for any code point
+// (string_from_char_code keeps only the low 8 bits).
+pub fn one(c: Int) -> String {
+  char_to_string(int_to_char(c))
+}
+
+pub fn spell(a: Int, b: Int, c: Int) -> String {
+  char_to_string(int_to_char(a)) ++ char_to_string(int_to_char(b)) ++ char_to_string(int_to_char(c))
+}
