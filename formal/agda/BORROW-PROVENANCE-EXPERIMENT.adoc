@@ -387,8 +387,11 @@ implemented refuted on three programs.* One result of each kind.
 [#controls]
 == What was run
 
-All under Agda 2.6.3 (Ubuntu 24.04 `agda-bin`). The pinned 2.7.0.1 was not
-available, so these are checks and not receipt-grade runs.
+All under Agda 2.6.3 (Ubuntu 24.04 `agda-bin`); the two gate runs below were
+repeated unchanged on the pinned Agda 2.7.0.1 (release binary) on 2026-12-01
+with the same result, and the module also imports into a `--safe --cubical`
+module (`formal/agda-cubical/`, see `README.adoc`). The nine mutations were
+run on 2.6.3 only. No receipt exists, so none of this is receipt-grade.
 
 * `just -f formal/justfile check-agda`: 2 modules, exit 0, no warning.
 * `just -f formal/justfile check-agda-controls`: all 5 planted controls fail
