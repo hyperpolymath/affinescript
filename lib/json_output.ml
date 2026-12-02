@@ -142,6 +142,20 @@ let of_parse_error (msg : string) (span : Span.t) : diagnostic =
     labels = [];
   }
 
+(** Convert an import-flattening error to a diagnostic. It names no source
+    position, so it is placed at the start of the root file. *)
+let of_flatten_error (e : Module_loader.flatten_error) (file : string)
+    : diagnostic =
+  let start = { Span.line = 1; col = 1; offset = 0 } in
+  {
+    severity = Error;
+    code = "E0206";
+    message = Module_loader.flatten_error_message e;
+    span = Span.make ~file ~start_pos:start ~end_pos:start;
+    help = Some "import the binding under its own name, or rename one of them";
+    labels = [];
+  }
+
 (** Convert a resolve error to a diagnostic.
 
     [Resolve.resolve_error] variants carry [Ast.ident] values which
@@ -182,11 +196,25 @@ let of_resolve_error (e : Resolve.resolve_error) (span : Span.t) : diagnostic =
 
 (** Convert a type error to a diagnostic.
 
-    Type errors currently lack span information in the compiler, so we
-    use [Span.dummy] as a placeholder. Phase B will thread spans through
-    the type checker. *)
-let of_type_error (e : Typecheck.type_error) : diagnostic =
+    Phase B: an error wrapped in [Typecheck.Located] carries its span, and
+    [QuantityError] carries one of its own; every other type error still
+    reports [Span.dummy] until its site learns a span. *)
+let rec of_type_error (e : Typecheck.type_error) : diagnostic =
+  match e with
+  | Typecheck.Located (inner, span) -> { (of_type_error inner) with span }
+  | Typecheck.QuantityError (_, span) when span <> Span.dummy ->
+    { (of_type_error_body e) with span }
+  | _ -> of_type_error_body e
+
+and of_type_error_body (e : Typecheck.type_error) : diagnostic =
   let code, message, help = match e with
+    | Typecheck.Located (inner, _) ->
+      let d = of_type_error inner in d.code, d.message, d.help
+    | Typecheck.StatementContinued { kind; ty } ->
+      "E0104",
+      Printf.sprintf "Expected a function, got %s: the `%s` statement before `(` was read as a call on its value"
+        (Types.show_ty ty) kind,
+      Some "A statement `if` or `match` followed by `(`, `[`, `*`, `-`, `&` or `|` continues the expression (docs/ON-RAMP.adoc, \"Statements and `;`\"). Put `;` after its closing `}`."
     | Typecheck.UnboundVariable v ->
       "E0100", Printf.sprintf "Unbound variable: %s" v,
       Some "Check spelling or add an import"
@@ -295,6 +323,8 @@ let of_eval_error (e : Value.eval_error) : diagnostic =
       "E0799", Printf.sprintf "Runtime error: %s" msg
     | Value.PerformEffect (name, _args) ->
       "E0710", Printf.sprintf "Unhandled effect: %s" name
+    | Value.EarlyReturn _ ->
+      "E0711", "`return` outside a function body"
   in
   {
     severity = Error;

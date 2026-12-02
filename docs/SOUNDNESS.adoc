@@ -4,8 +4,8 @@
 // Freshness stamp — a real main-ancestor commit (survives squash-merge); advance
 // it (and --reseal) in any change that touches a soundness path. See "Keeping
 // this honest" and tools/check-soundness-ledger.sh (property 4).
-:ground-truth-sha: 65c2ae3
-:ground-truth-date: 2026-06-21
+:ground-truth-sha: 220d6f1
+:ground-truth-date: 2026-12-01
 :stamp-verified-by: tools/check-soundness-ledger.sh
 :toc: macro
 :toclevels: 2
@@ -211,6 +211,126 @@ pinned residual).)
 `test_stub_backend_return_fenced` (positive check: asserts
 `Lean_codegen.codegen_lean` returns `Error` on the early-`return` program — it was
 `Ok`; the check would fail if the silent drop regressed).
+
+| #801
+| Two modules' top-level functions or constants of one name stay distinct in
+the flattened program every non-Wasm backend compiles: each imported
+module's declarations, public and private, carry a module-qualified name, so
+`Lib.A`'s code calls `Lib.A.label` (it called `Lib.B.label`, silently, also
+when the two arrived through other modules' imports). The flattener refuses
+two different bindings of one name (E0206), and the Bun-ESM and JS emitters
+refuse a second top-level binding of a JS name: Bun keeps the last of two
+same-named `function`s without complaint, so this is the loud backstop. The
+Wasm backend links imports by module and name and was not affected.
+| `fixed`
+| `test_801_same_name_in_two_modules` + `test_801_transitive_public_and_const`
+(interpreter and Bun-ESM, run) + `test_801_planted_collision_refused` (the
+backstop refuses a planted collision in the flattener and in both JS
+emitters); `tests/codegen-bun/same_name_modules` runs #801's reproduction
+under Bun.
+
+| #827
+| Bun-ESM: a `let` that reads or shadows an enclosing name is emitted under
+a fresh name. `const x = x + 1` in a nested block threw `ReferenceError`, and
+a `let` rebinding a parameter was a `SyntaxError` that stopped the module
+loading. A lambda parameter typed `fn(..) -> Int` is an Int callable, so
+`len(s) / 2` truncates: a function declared `-> Int` returned `2.5`.
+| `fixed`
+| `test/test_let_rebind_bun.ml` (emitted JS) and `tests/codegen-bun/let_rebind`
+(run under Bun): parameter, nested,
+callable and mutable rebinds, destructuring, a lambda shadowing a renamed
+binding, an Int-typed lambda parameter.
+
+| #801 (impl methods)
+| Trait impl methods are emitted as free functions under their own names on
+Bun-ESM (trait dispatch is not lowered there), so `impl Eq for Int` and
+`impl Eq for Bool` gave two `function eq`s and Bun silently kept `Bool`'s.
+The emitter now refuses the program. `stdlib/traits.affine` is refused for
+this reason until impl methods get distinct names.
+| `loud-fail`
+| `test_801_impl_methods_refused` (the AOT smoke pins `traits.affine`'s refusal
+in `expected_refusals`).
+
+| #826
+| A block's `let` bindings end with the block in the type checker, as they
+already did in the resolver. `let x = "s"; if c { let x = 1; } x + 1` used
+to type-check as an `Int` and return the string `"s1"` at run time; it is now
+a type error, and an outer binding's type is back after any block.
+| `fixed`
+| `test/test_block_scope.ml` (if, bare and while blocks; the converse; a
+builtin shadowed in a block; the inner binding in scope).
+
+| #838
+| On core wasm a local (parameter, let-bound closure) shadows a top-level
+function of the same name, as on the interpreter and Bun-ESM. The generic call
+arm of `gen_expr` used to consult `func_indices` before `ctx.locals`, so
+`fn call(helper: fn(String) -> Int) { helper("x") }` silently called the
+top-level `helper` (wasm printed 7; interp and Bun print 9). Fixed alongside:
+the three `CallIndirect` sites now intern their signature (`intern_type`)
+instead of looking it up without adding it, which made a higher-order
+function compiled before its closure signature existed emit invalid wasm.
+| `fixed`
+| `test/test_wasm_call_resolution.ml` (`test_wasm_param_shadows_fn`,
+`test_wasm_let_shadows_fn`, `test_wasm_unshadowed_fn_still_direct`,
+`test_wasm_call_indirect_type_interned` — all four fail on `ee211d3`)
+
+| #836
+| On core wasm a function the program defines is called even when it is named
+like a compiler intrinsic, as on the interpreter and Bun-ESM. The intrinsic
+arms of `gen_expr`'s call dispatch matched the callee by spelling, so
+`fn string_sub(s: String, a: Int, b: Int) -> Int { 7 }` was never called: the
+intrinsic ran and the program printed a heap pointer (1024). All 26 arms
+(28 names) now dispatch on `intrinsic_callee`, which is empty for a name the
+program binds: a `fn` with a body or a `const` (here or imported), or a
+local. A name that is only declared (`extern fn`) keeps its lowering, so the
+WASI lowerings are unchanged. The calls that elaboration makes for `show` on
+Int and `slice` on a String are now named `__builtin:…`, which no program can
+write, so a user `int_to_string` / `string_slice` does not capture them.
+| `fixed`
+| `test/test_intrinsic_shadow.ml` (each name on the interpreter, Bun-ESM and
+core wasm; every wasm case fails on `4248912`. Also: an `extern fn` in scope
+keeps the lowering; the lowerings still run; `show`/`slice` are not captured;
+a local and an imported definition win)
+
+| #830
+| Core-wasm heap allocations can no longer overwrite string literals. The
+heap-pointer global used to start at a fixed 1024 while literals were laid
+out from a fixed 2048, so a program that allocated more than ~1 KiB
+silently corrupted its own literals (#829's 60-line repro printed 21 lines,
+then `label_number_22abe`, then trapped). The heap base is now computed
+after code generation as the 8-aligned end of the last data segment, the
+initial memory covers it, and `generate_module` refuses (compile-time
+error) any module whose heap base lies below the end of static data. There
+is no `memory.grow`; exhausting the heap is an out-of-bounds trap, not a
+write into the literal region. Layout invariant:
+`docs/WASM-MEMORY-LAYOUT.adoc`.
+| `fixed`
+| `test/test_wasm_heap_layout.ml` (`test_wasm_heap_base_below_data_end_refused`
+— the gate refuses the old layout; `test_wasm_heap_after_literals_static`;
+`test_wasm_heap_repro_runs` and
+`test_wasm_heap_literals_intact_after_alloc` — run under Bun's WASI;
+`test_wasm_heap_exhaustion_traps`); `lib/codegen.ml`
+`memory_layout_of_datas` / `check_memory_layout`
+
+| #833
+| The tree-walking interpreter — the oracle the compiled backends are compared
+against — runs the programs the checker accepts and agrees with Bun-ESM on
+them. It used to refuse a function that calls itself, one that calls a later
+declaration, any `let mut` / `const mut` assignment, and any use of an
+imported `Some` / `None` / `Ok` / `Err` (all loud). One shape was *silent*: an
+early `return` evaluated its operand and carried on, so
+`if c { return 1; } 2` yielded `2`. (The assignment arm also ignored a
+compound operator — `a += 5` would have stored `5` — which a
+`let mut` program could not reach, because the assignment failed first.) `affinescript eval` also type-checked
+with its own fold of `Typecheck.check_decl`, without the signature
+pre-registration of `Typecheck.check_program`, so it rejected forward and
+mutual references that `check` and `compile` accept; it now calls
+`check_program`. Not changed: `eval` still does not run the borrow checker
+(`check` and `compile` do), so it accepts programs they reject.
+| `fixed`
+| `test/test_interp_eval.ml` (18 cases: each program passes the full frontend,
+then its interpreter output is compared with the expected lines and with the
+Bun-ESM output of the same program; all 18 fail on `4248912`).
 |===
 
 == Still open — read before claiming "sound"
@@ -252,8 +372,13 @@ so the hand-off is deliberate.
 
 Closing an implementation hole is not the same as having metatheory. The
 soundness arguments for the holes above (`docs/academic/proofs/*.adoc`, the
-comments in `lib/borrow.ml`) remain *prose*, and the Solo core fragment's
-`Soundness.idr` progress / preservation are still `?todo`. Mechanisation has
+comments in `lib/borrow.ml`) remain *prose*. The Solo core fragment's
+`Soundness.idr` progress / preservation are now discharged: all eight
+solo-core modules check under Idris2 0.7.0 with `%default total`, no holes and
+no escape hatches (local check, 2026-11-09, commit `9167b04`; not yet gated in
+CI). They concern the separate Solo model, not `lib/typecheck.ml`, and they are
+a theory result in Idris2 rather than Agda (see the proof ledger in
+`docs/EXPLAINME.adoc`). Mechanisation has
 *grown substantially* — the axiom-free Coq/Rocq `formal/` track now covers the
 Wave-0 codegen-preservation seed (K-1 `K1_CodegenPreservation.v`, K-1-with-`let`
 `K1Let_CodegenPreservation.v`), the F-1 transformer-preservation composition, and

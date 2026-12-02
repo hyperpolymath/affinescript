@@ -154,7 +154,7 @@ let process_line (state : state) (input : string) : (state * string) =
                           let scheme = Typecheck.generalize state.type_ctx rhs_ty in
                           let _ = bind_pattern_to_ctx state.type_ctx lb.el_pat scheme in
                           (* Update environment *)
-                          let state' = { state with env = extend_env_list bindings state.env } in
+                          let state' = { state with env = bind_let ~mut:lb.el_mut bindings state.env } in
                           (state', Printf.sprintf "() : Unit")
                         | Error e ->
                           let msg = Printf.sprintf "Pattern match error: %s"

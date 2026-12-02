@@ -36,6 +36,16 @@ type context = {
   fn_ret_types : (string * value_type) list;
   (** Float wall: function name -> wasm result value type, so a call site
       `let x = f(...)` can infer whether x is f64. *)
+  unit_fns : string list;
+  (** Top-level functions, externs and effect operations declared to return
+      Unit. A block whose tail is a call to one emits the same code as the
+      statement form `f(..);` (#601); see [expr_is_unit]. *)
+  user_fns : string list;
+  (** #836: top-level names the program itself *defines*: a [TopFn] with a
+      body or a [TopConst], here or imported from another module. An
+      `extern fn` (a declaration without a body) is deliberately absent:
+      several intrinsic arms of [gen_expr] are the lowering of such a
+      declaration. See [user_binds]. *)
   loop_depth : int;                  (** current loop nesting depth *)
   func_indices : (string * int) list;
   (** Top-level name environment shared by functions and constants.
@@ -53,6 +63,12 @@ type context = {
   (** Struct type name -> [(field, offset)]. Registered from TopType(TyStruct)
       at decl time so function-parameter and call-result field accesses can
       recover the field layout by type, not by let-binding shape. *)
+  fn_param_structs : (string * string option list) list;
+  (** #817: function name -> the struct type of each parameter (if any), so a
+      record literal passed directly as an argument takes that layout. *)
+  ret_layout : (string * int) list option;
+  (** #817: the current function's return-struct layout, for `return #{..}`
+      and a record literal in tail position. *)
   fn_ret_structs : (string * string) list;
   (** Function name -> struct type name it returns (if any). Lets a
       `let s = make()` call site register s's field layout in field_layouts
@@ -73,6 +89,13 @@ type context = {
       added on-demand in a canonical order, with indices computed by
       position. WASI builtin special-cases look up their own import
       index by name from this map. *)
+  global_inits : (int * instr list * value_type list * bool) list;
+  (** #561: module-level consts whose initialiser is not a wasm constant
+      expression (a call, a string build, a read of another const):
+      (global index, init code, the init code's local types, declared
+      `mut`). The global is declared zero-initialised and mutable, and a
+      start function runs each init in declaration order at instantiation.
+      Most recent first. *)
 }
 
 (** Code generation error *)
@@ -161,6 +184,128 @@ let import_func_count (ctx : context) : int =
     | _ -> acc
   ) 0 ctx.imports
 
+(* ── Linear-memory layout (core-wasm) ──────────────────────────────────
+
+   Every core-wasm module this backend emits uses one linear memory, laid
+   out in three disjoint regions:
+
+     [0, scratch_end)               runtime scratch: the WASI iovec /
+                                    nwritten words and the int-to-string
+                                    buffer that [Wasi_runtime] writes at
+                                    fixed low addresses
+     [static_data_base, data_end)   static data: every active data
+                                    segment (string literals), laid out
+                                    contiguously by [gen_literal]
+     [heap_base, …)                 heap: the bump allocator behind the
+                                    heap-pointer global
+
+   with heap_base = align8 (max scratch_end data_end).
+
+   INVARIANT (no allocation overlaps a static data segment): the heap
+   pointer is initialised to heap_base and only ever increases, so every
+   heap address is >= data_end. [finalise_memory_layout] computes
+   heap_base from the data segments actually emitted, after the whole
+   module has been generated, and refuses (compile-time error) a module
+   whose segments overlap one another, dip into the scratch region, or
+   reach heap_base. There is no `memory.grow` path; heap exhaustion past
+   the module's pages is a wasm out-of-bounds trap (loud), never a write
+   into the static region.
+
+   Before this, the heap global was initialised to a fixed 1024 while
+   literals were laid out from a fixed 2048, so any program that bump-
+   allocated more than ~1 KiB overwrote its own string literals (60
+   concatenated `println`s printed 21 correct lines, then
+   `label_number_22abe`, then trapped). *)
+
+(** End of the fixed-address runtime scratch region. *)
+let scratch_end = 1024
+
+(** First address of the static data (string literal) region. *)
+let static_data_base = scratch_end
+
+(** Heap alignment, in bytes. 8 keeps f64 boxes and i64 scratch aligned. *)
+let heap_align = 8
+
+let wasm_page_size = 65536
+
+let align_up (n : int) (a : int) : int = (n + a - 1) / a * a
+
+(** Computed layout of a module's linear memory. *)
+type memory_layout = {
+  ml_data_end : int;   (** one past the last byte of any data segment *)
+  ml_heap_base : int;  (** initial heap pointer; >= ml_data_end, aligned *)
+  ml_min_pages : int;  (** initial memory size, covering [0, heap_base) *)
+}
+
+(** Compute the layout from the data segments a module will carry, and
+    check the invariant. [Error] means the backend produced an
+    overlapping layout: an internal compiler bug, reported loudly rather
+    than emitted as a module that corrupts itself. *)
+let memory_layout_of_datas (datas : data list) : memory_layout result =
+  let segs =
+    List.sort compare
+      (List.map (fun d -> (d.d_offset, d.d_offset + Bytes.length d.d_data)) datas)
+  in
+  let rec check_disjoint = function
+    | (_, e1) :: (((s2, _) :: _) as rest) ->
+      if s2 < e1 then
+        Error (UnsupportedFeature (Printf.sprintf
+          "internal error (wasm memory layout): data segments overlap at \
+           offset %d" s2))
+      else check_disjoint rest
+    | _ -> Ok ()
+  in
+  let* () = check_disjoint segs in
+  let* () =
+    match segs with
+    | (s, _) :: _ when s < scratch_end ->
+      Error (UnsupportedFeature (Printf.sprintf
+        "internal error (wasm memory layout): data segment at offset %d lies \
+         in the runtime scratch region [0, %d)" s scratch_end))
+    | _ -> Ok ()
+  in
+  let data_end = List.fold_left (fun acc (_, e) -> max acc e) 0 segs in
+  let heap_base = align_up (max scratch_end data_end) heap_align in
+  let min_pages = max 1 ((heap_base + wasm_page_size - 1) / wasm_page_size) in
+  if heap_base < data_end then
+    (* Unreachable by construction; kept as the named, tested check. *)
+    Error (UnsupportedFeature (Printf.sprintf
+      "internal error (wasm memory layout): heap base %d is below the end of \
+       static data %d" heap_base data_end))
+  else Ok { ml_data_end = data_end; ml_heap_base = heap_base;
+            ml_min_pages = min_pages }
+
+(** Check an emitted module against the layout invariant: the heap
+    pointer global (if any) starts at or above the end of every data
+    segment, and the initial memory covers all static data. This is the
+    check the regression suite runs over compiled fixtures. *)
+let check_memory_layout ?heap_global (m : wasm_module) : unit result =
+  let* layout = memory_layout_of_datas m.datas in
+  let* () =
+    match heap_global with
+    | None -> Ok ()
+    | Some idx ->
+      (match List.nth_opt m.globals idx with
+       | Some { g_init = [I32Const base]; _ } ->
+         let base = Int32.to_int base in
+         if base < layout.ml_data_end then
+           Error (UnsupportedFeature (Printf.sprintf
+             "internal error (wasm memory layout): heap base %d is below the \
+              end of static data %d; allocations would overwrite literals"
+             base layout.ml_data_end))
+         else Ok ()
+       | _ ->
+         Error (UnsupportedFeature
+           "internal error (wasm memory layout): heap pointer global is not \
+            an i32 constant"))
+  in
+  match m.mems with
+  | [{ mem_type = { lim_min; _ } }] when lim_min * wasm_page_size < layout.ml_data_end ->
+    Error (UnsupportedFeature (Printf.sprintf
+      "internal error (wasm memory layout): %d page(s) of memory do not hold \
+       static data ending at %d" lim_min layout.ml_data_end))
+  | _ -> Ok ()
+
 (** Create initial context *)
 let create_context () : context = {
   types = [];
@@ -173,6 +318,8 @@ let create_context () : context = {
   next_local = 0;
   local_types = [];
   fn_ret_types = [];
+  unit_fns = [];
+  user_fns = [];
   loop_depth = 0;
   func_indices = [];
   lambda_funcs = [];
@@ -180,13 +327,16 @@ let create_context () : context = {
   heap_ptr = None;
   field_layouts = [];
   struct_layouts = [];
+  fn_param_structs = [];
+  ret_layout = None;
   fn_ret_structs = [];
   variant_tags = [];
   string_data = [];
-  next_string_offset = 2048;  (* Start strings after heap at offset 2048 *)
+  next_string_offset = static_data_base;  (* literals: see "Linear-memory layout" *)
   datas = [];
   ownership_annots = [];
   wasi_func_indices = [];
+  global_inits = [];
 }
 
 (** Extract ownership kind from a parameter declaration.
@@ -259,13 +409,81 @@ let type_to_wasm (ty : type_expr) : value_type result =
 let alloc_local (ctx : context) (name : string) : (context * int) =
   let idx = ctx.next_local in
   let locals' = (name, idx) :: ctx.locals in
-  ({ ctx with locals = locals'; next_local = idx + 1 }, idx)
+  (* A new binding shadows any record layout tracked under the same name
+     (a module const's, #561); the binder registers its own after this. *)
+  let field_layouts =
+    List.filter (fun (n, _) -> n <> name) ctx.field_layouts in
+  ({ ctx with locals = locals'; next_local = idx + 1; field_layouts }, idx)
 
 (** Look up local variable index *)
 let lookup_local (ctx : context) (name : string) : int result =
   match List.assoc_opt name ctx.locals with
   | Some idx -> Ok idx
   | None -> Error (UnboundVariable name)
+
+(** A declared return type that is Unit: omitted, `()` or `Unit`. *)
+let rec ret_ty_is_unit : type_expr option -> bool = function
+  | None | Some (TyTuple []) -> true
+  | Some (TyCon id) -> id.name = "Unit"
+  | Some (TyOwn t | TyRef (_, t) | TyMut (_, t)) -> ret_ty_is_unit (Some t)
+  | Some _ -> false
+
+(** Names of the program's top-level functions, externs and effect
+    operations declared to return Unit (#601). *)
+let unit_fn_names (prog : program) : string list =
+  List.concat_map
+    (function
+      | TopFn fd when ret_ty_is_unit fd.fd_ret_ty -> [ fd.fd_name.name ]
+      | TopExternFn { ef_name; ef_ret_ty; _ } when ret_ty_is_unit ef_ret_ty ->
+          [ ef_name.name ]
+      | TopEffect ed ->
+          List.filter_map
+            (fun (op : effect_op_decl) ->
+              if ret_ty_is_unit op.eod_ret_ty then Some op.eod_name.name else None)
+            ed.ed_ops
+      | _ -> [])
+    prog.prog_decls
+
+(** #836: names this module defines with a body ([TopFn] other than
+    `extern fn`) or as a constant. Imported definitions are added by
+    [gen_imports]. *)
+let user_fn_names (prog : program) : string list =
+  List.filter_map
+    (function
+      | TopFn fd when fd.fd_body <> FnExtern -> Some fd.fd_name.name
+      | TopConst tc -> Some tc.tc_name.name
+      | _ -> None)
+    prog.prog_decls
+
+(** #836: does the program itself define [name] — as a function with a body
+    or a constant (here or imported), or as a local? The intrinsic arms of
+    [gen_expr]'s [ExprApp] dispatch match a callee by spelling; a callee for
+    which this holds is the program's own and takes the ordinary call
+    instead, as it does on the interpreter and Bun-ESM. A name that is only
+    *declared* (`extern fn`, an effect operation) is not user-bound, so the
+    WASI lowerings of the stdlib externs keep working. *)
+let user_binds (ctx : context) (name : string) : bool =
+  List.mem name ctx.user_fns || List.mem_assoc name ctx.locals
+
+(** #836: the callee of a call, if it may be lowered as a compiler
+    intrinsic: a bare name the program does not itself bind. Every
+    name-matched intrinsic arm dispatches on this, never on the raw callee,
+    so an arm added later cannot reintroduce the hijack. *)
+let intrinsic_callee (ctx : context) (func_expr : expr) : ident option =
+  match func_expr with
+  | ExprVar id when not (user_binds ctx id.name) -> Some id
+  | _ -> None
+
+(** Is [e] provably Unit-valued? Conservative: a [false] keeps the tail
+    value as emitted. A call whose callee name is a local (a closure) is
+    not the top-level declaration of that name. *)
+let rec expr_is_unit (ctx : context) (e : expr) : bool =
+  match e with
+  | ExprSpan (e, _) -> expr_is_unit ctx e
+  | ExprLit (LitUnit _) -> true
+  | ExprApp (ExprVar id, _) ->
+      List.mem id.name ctx.unit_fns && not (List.mem_assoc id.name ctx.locals)
+  | _ -> false
 
 (** Generate code to bind a pattern to the value on the WASM stack.
     Assumes the RHS value is already on the stack.
@@ -310,18 +528,34 @@ let rec gen_pattern_bind (ctx : context) (pat : pattern) : (context * instr list
     let (ctx', idx) = alloc_local ctx "__pat_bind" in
     Ok (ctx', [LocalSet idx])
 
+(** Index of [ft] in the module's type section, adding it if absent.
+    A [call_indirect] needs its signature in the type section; looking it up
+    without adding it returned the *next free* index when the signature had
+    not been seen yet (the caller compiled before any function of that type),
+    and a later, different type then took that slot — invalid wasm. *)
+let intern_type (ctx : context) (ft : func_type) : (context * int) =
+  let rec find i = function
+    | [] -> ({ ctx with types = ctx.types @ [ft] }, List.length ctx.types)
+    | t :: _ when t = ft -> (ctx, i)
+    | _ :: rest -> find (i + 1) rest
+  in
+  find 0 ctx.types
+
 (** Ensure heap pointer global is initialized.
     Returns (context, heap_global_idx). *)
 let ensure_heap_ptr (ctx : context) : (context * int) =
   match ctx.heap_ptr with
   | Some idx -> (ctx, idx)
   | None ->
-    (* Create heap pointer global initialized to 1024 (1KB) *)
+    (* Create the heap pointer global. Its initialiser is a placeholder:
+       [finalise_memory_layout] overwrites it with the real heap base
+       (the aligned end of the static data region) once every literal
+       has been laid out. See "Linear-memory layout". *)
     let idx = List.length ctx.globals in
     let heap_global = {
       g_type = I32;
       g_mutable = true;
-      g_init = [I32Const 1024l];  (* Start heap at 1KB *)
+      g_init = [I32Const (Int32.of_int static_data_base)];
     } in
     ({ ctx with
        globals = ctx.globals @ [heap_global];
@@ -380,7 +614,9 @@ let rec is_string_concat_operand (e : expr) : bool =
     (* String-returning builtins (Int/Char-returning ones are excluded). *)
     List.mem id.name
       [ "int_to_string"; "float_to_string"; "to_lowercase"; "to_uppercase";
-        "trim"; "string_sub"; "string_from_char_code"; "show" ]
+        "trim"; "string_sub"; "string_slice"; "string_from_char_code"; "show";
+        (* #836: the names Typecheck.elab_poly_builtin gives `slice`/`show`. *)
+        "__builtin:string_slice"; "__builtin:int_to_string" ]
   | ExprBinary (a, OpConcat, b) ->
     is_string_concat_operand a || is_string_concat_operand b
   | _ -> false
@@ -436,7 +672,14 @@ let rec expr_val_type (ctx : context) (e : expr) : value_type =
     (match lookup_local ctx id.name with
      | Ok idx ->
        (match List.assoc_opt idx ctx.local_types with Some t -> t | None -> I32)
-     | Error _ -> I32)
+     | Error _ ->
+       (* #561: a module-level const is a global of its declared type. *)
+       (match List.assoc_opt id.name ctx.func_indices with
+        | Some k when k < 0 && -(k + 1) < List.length ctx.globals ->
+          (List.nth ctx.globals (-(k + 1))).g_type
+        | _ -> I32))
+  | ExprApp (ExprVar id, _) when List.mem_assoc id.name ctx.locals ->
+    I32  (* a local closure shadows a same-named top-level fn *)
   | ExprApp (ExprVar id, _) ->
     (match List.assoc_opt id.name ctx.fn_ret_types with Some t -> t | None -> I32)
   | ExprIf r -> expr_val_type ctx r.ei_then
@@ -464,6 +707,14 @@ let rle_locals (vts : value_type list) : local list =
       { l_count = l_count + 1; l_type = vt } :: rest
     | _ -> { l_count = 1; l_type = vt } :: acc)
     vts []
+
+(** #561: is [code] a wasm constant expression, valid as a global's
+    initialiser? (Numeric constants and the extended-const i32 ops.) *)
+let is_const_init (code : instr list) : bool =
+  List.for_all (function
+      | I32Const _ | I64Const _ | F32Const _ | F64Const _
+      | I32Add | I32Sub | I32Mul -> true
+      | _ -> false) code
 
 (** Generate code for binary operation *)
 let gen_binop (op : binary_op) : instr =
@@ -539,6 +790,80 @@ let gen_box_zero_arg_variant (ctx : context) (tag : int) : (context * instr list
      I32Store (2, 0);
      LocalGet ptr;
    ])
+
+(** Strict UTF-8 decoding loop over the AS string at local [src]
+    ([len: i32][utf8 bytes...]), for the Unicode / UTF-8 octet primitives
+    (docs/UNICODE-STRINGS.adoc). For each scalar value it leaves it in local
+    [cp] and runs [on_cp] (straight-line code: it must not branch out of the
+    loop). An ill-formed sequence — a stray continuation or 0xC0/0xC1/0xF5+
+    lead byte, a truncated sequence, a bad continuation byte, an overlong
+    form, a surrogate or a value above U+10FFFF — traps ([unreachable]),
+    exactly the inputs on which the interpreter's [String.get_utf_8_uchar]
+    and the JS lone-surrogate check fail. Returns the code and the context
+    with the loop's scratch locals allocated. *)
+let gen_utf8_decode_loop (ctx : context) ~(src : int) ~(cp : int)
+    ~(on_cp : instr list) : context * instr list =
+  let (c1, slen) = alloc_local ctx "__u8_slen" in
+  let (c2, i)    = alloc_local c1  "__u8_i"    in
+  let (c3, b)    = alloc_local c2  "__u8_b"    in
+  let (c4, n)    = alloc_local c3  "__u8_n"    in
+  let (c5, k)    = alloc_local c4  "__u8_k"    in
+  let trap_if cond = cond @ [ If (BtEmpty, [ Unreachable ], []) ] in
+  let byte_at off = [ LocalGet src; LocalGet i; I32Add ] @ off @ [ I32Load8U (0, 4) ] in
+  (* lead byte -> (cp := payload bits; n := sequence length), else trap *)
+  let lead =
+    [ LocalGet b; I32Const 0x80l; I32LtU;
+      If (BtEmpty,
+        [ LocalGet b; LocalSet cp; I32Const 1l; LocalSet n ],
+        trap_if [ LocalGet b; I32Const 0xC2l; I32LtU ] @
+        [ LocalGet b; I32Const 0xE0l; I32LtU;
+          If (BtEmpty,
+            [ LocalGet b; I32Const 0x1Fl; I32And; LocalSet cp;
+              I32Const 2l; LocalSet n ],
+            [ LocalGet b; I32Const 0xF0l; I32LtU;
+              If (BtEmpty,
+                [ LocalGet b; I32Const 0x0Fl; I32And; LocalSet cp;
+                  I32Const 3l; LocalSet n ],
+                trap_if [ LocalGet b; I32Const 0xF5l; I32GeU ] @
+                [ LocalGet b; I32Const 0x07l; I32And; LocalSet cp;
+                  I32Const 4l; LocalSet n ]) ]) ]) ]
+  in
+  let continuation =
+    (* the whole sequence must lie inside the string *)
+    trap_if [ LocalGet i; LocalGet n; I32Add; LocalGet slen; I32GtU ] @
+    [ I32Const 1l; LocalSet k;
+      Block (BtEmpty, [ Loop (BtEmpty, [
+        LocalGet k; LocalGet n; I32GeU; BrIf 1;
+        LocalGet src; LocalGet i; I32Add; LocalGet k; I32Add;
+        I32Load8U (0, 4); LocalSet b;
+        LocalGet b; I32Const 0xC0l; I32And; I32Const 0x80l; I32Ne;
+        If (BtEmpty, [ Unreachable ], []);
+        LocalGet cp; I32Const 6l; I32Shl;
+        LocalGet b; I32Const 0x3Fl; I32And; I32Or; LocalSet cp;
+        LocalGet k; I32Const 1l; I32Add; LocalSet k;
+        Br 0 ]) ]) ]
+  in
+  let range_checks =
+    (* overlong 3-byte, surrogates *)
+    trap_if [ LocalGet n; I32Const 3l; I32Eq;
+              LocalGet cp; I32Const 0x800l; I32LtU; I32And ] @
+    trap_if [ LocalGet cp; I32Const 0xD800l; I32GeU;
+              LocalGet cp; I32Const 0xDFFFl; I32LeU; I32And ] @
+    (* overlong 4-byte, above U+10FFFF *)
+    trap_if [ LocalGet n; I32Const 4l; I32Eq;
+              LocalGet cp; I32Const 0x10000l; I32LtU; I32And ] @
+    trap_if [ LocalGet cp; I32Const 0x10FFFFl; I32GtU ]
+  in
+  let code =
+    [ LocalGet src; I32Load (2, 0); LocalSet slen;
+      I32Const 0l; LocalSet i;
+      Block (BtEmpty, [ Loop (BtEmpty,
+        [ LocalGet i; LocalGet slen; I32GeU; BrIf 1 ] @
+        byte_at [] @ [ LocalSet b ] @
+        lead @ continuation @ range_checks @ on_cp @
+        [ LocalGet i; LocalGet n; I32Add; LocalSet i; Br 0 ]) ]) ]
+  in
+  (c5, code)
 
 (** Generate code for an expression, returning instructions and updated context *)
 let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
@@ -885,7 +1210,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
   | ExprReturn e_opt ->
     begin match e_opt with
       | Some e ->
-        let* (ctx', code) = gen_expr ctx e in
+        let* (ctx', code) = gen_expr_laid ctx ctx.ret_layout e in
         Ok (ctx', code @ [Return])
       | None ->
         Ok (ctx, [Return])
@@ -893,12 +1218,15 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
 
   | ExprLet lb ->
     let* (ctx', rhs_code) = gen_expr ctx lb.el_value in
+    (* Infer the initialiser's type before binding: in `let x = x` the new
+       local would otherwise shadow the f64 source it reads (#561). *)
+    let rhs_vt = expr_val_type ctx' lb.el_value in
     let* (ctx'', pat_code) = gen_pattern_bind ctx' lb.el_pat in
     (* Float wall: record a float-bound local's f64 type (see StmtLet). *)
     let ctx'' = match lb.el_pat with
       | PatVar id ->
         (match lookup_local ctx'' id.name with
-         | Ok idx when expr_val_type ctx'' lb.el_value = F64 ->
+         | Ok idx when rhs_vt = F64 ->
            { ctx'' with local_types = (idx, F64) :: ctx''.local_types }
          | _ -> ctx'')
       | _ -> ctx''
@@ -980,7 +1308,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
     let lambda_ctx =
       { ctx_after_env with
         locals = []; next_local = 0; loop_depth = 0;
-        next_lambda_id = lambda_id + 1 } in
+        next_lambda_id = lambda_id + 1; ret_layout = None } in
 
     (* Environment is always first parameter (even if unused) for uniform calling convention *)
     let (ctx_with_env, _) = alloc_local lambda_ctx "__env" in
@@ -1117,9 +1445,11 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
     Ok (ctx_final3, closure_code)
 
   | ExprApp (func_expr, args) ->
-    (* Check for built-in WASI functions first *)
-    begin match func_expr with
-      | ExprVar id when id.name = "print" && List.length args = 1 ->
+    (* Check for built-in WASI functions first. The intrinsic arms match on
+       [intrinsic_callee], which is [None] for a name the program defines
+       itself (#836). *)
+    begin match intrinsic_callee ctx func_expr, func_expr with
+      | Some id, _ when id.name = "print" && List.length args = 1 ->
         (* print(x) - print integer without newline *)
         let* (ctx_with_arg, arg_code) = gen_expr ctx (List.hd args) in
 
@@ -1138,7 +1468,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
 
         Ok (ctx_with_heap, print_code)
 
-      | ExprVar id when id.name = "println" && List.length args = 0 ->
+      | Some id, _ when id.name = "println" && List.length args = 0 ->
         (* println() - print newline *)
         let (ctx_with_temp, temp_local) = alloc_local ctx "__println_temp" in
         (* Ensure heap pointer is initialized *)
@@ -1147,7 +1477,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         let println_code = Wasi_runtime.gen_println heap_idx fd_write_idx temp_local in
         Ok (ctx_with_heap, println_code)
 
-      | ExprVar id when id.name = "println" && List.length args = 1 ->
+      | Some id, _ when id.name = "println" && List.length args = 1 ->
         (* println(s) - print string and newline *)
         let* (ctx_with_arg, arg_code) = gen_expr ctx (List.hd args) in
         let (ctx_with_ptr, str_ptr) = alloc_local ctx_with_arg "__println_str_ptr" in
@@ -1163,7 +1493,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (ctx_with_heap, print_code)
 
-      | ExprVar id when id.name = "clock_now_ms" && List.length args = 1 ->
+      | Some id, _ when id.name = "clock_now_ms" && List.length args = 1 ->
         (* ADR-015 S4a (#180): clock_now_ms(clock_id) -> Int ms. Lowers
            to a `wasi_snapshot_preview1.clock_time_get` call; the import
            is added on-demand at module assembly (S4b refactor), and the
@@ -1187,7 +1517,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (ctx_with_heap, code)
 
-      | ExprVar id when id.name = "net_shutdown" && List.length args = 2 ->
+      | Some id, _ when id.name = "net_shutdown" && List.length args = 2 ->
         (* ADR-015 S6b (#180): net_shutdown(fd, how) -> Int errno.
            Lowers to a `wasi_snapshot_preview1.sock_shutdown` import
            (on-demand, via the same Effect_sites pre-scan as the S4
@@ -1202,7 +1532,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         let code = fd_code @ how_code @ [Call sock_func_idx] in
         Ok (ctx_how, code)
 
-      | ExprVar id when id.name = "file_open" && List.length args = 2 ->
+      | Some id, _ when id.name = "file_open" && List.length args = 2 ->
         (* ADR-015 S5 (#485): file_open(path, oflags) -> Int fd.
            Lowers to wasi_snapshot_preview1.path_open against dirfd 3
            (first --dir preopen). Failure returns -errno. *)
@@ -1226,7 +1556,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (ctx_h, code)
 
-      | ExprVar id when id.name = "file_fd_write" && List.length args = 2 ->
+      | Some id, _ when id.name = "file_fd_write" && List.length args = 2 ->
         (* ADR-015 S5 (#485): file_fd_write(fd, data) -> Int errno.
            Reuses the always-present fd_write import with a caller fd. *)
         let* (ctx_fd, fd_code) = gen_expr ctx (List.nth args 0) in
@@ -1247,7 +1577,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (ctx_h, code)
 
-      | ExprVar id when id.name = "file_read" && List.length args = 2 ->
+      | Some id, _ when id.name = "file_read" && List.length args = 2 ->
         (* ADR-015 S5 (#485): file_read(fd, max_len) -> String. *)
         let* (ctx_fd, fd_code) = gen_expr ctx (List.nth args 0) in
         let* (ctx_n, n_code) = gen_expr ctx_fd (List.nth args 1) in
@@ -1273,7 +1603,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (ctx_h, code)
 
-      | ExprVar id when id.name = "file_close" && List.length args = 1 ->
+      | Some id, _ when id.name = "file_close" && List.length args = 1 ->
         (* ADR-015 S5 (#485): file_close(fd) -> Int errno. *)
         let* (ctx_fd, fd_code) = gen_expr ctx (List.hd args) in
         let fd_close_idx =
@@ -1283,7 +1613,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         let code = fd_code @ Wasi_runtime.gen_file_close fd_close_idx in
         Ok (ctx_fd, code)
 
-      | ExprVar id when id.name = "net_recv" && List.length args = 2 ->
+      | Some id, _ when id.name = "net_recv" && List.length args = 2 ->
         (* #487: net_recv(fd, max_len) -> String. *)
         let* (ctx_fd, fd_code) = gen_expr ctx (List.nth args 0) in
         let* (ctx_n, n_code) = gen_expr ctx_fd (List.nth args 1) in
@@ -1309,7 +1639,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (ctx_h, code)
 
-      | ExprVar id when id.name = "net_send" && List.length args = 2 ->
+      | Some id, _ when id.name = "net_send" && List.length args = 2 ->
         (* #487: net_send(fd, data) -> Int errno. *)
         let* (ctx_fd, fd_code) = gen_expr ctx (List.nth args 0) in
         let* (ctx_s, str_code) = gen_expr ctx_fd (List.nth args 1) in
@@ -1329,7 +1659,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (ctx_h, code)
 
-      | ExprVar id when id.name = "net_accept" && List.length args = 1 ->
+      | Some id, _ when id.name = "net_accept" && List.length args = 1 ->
         (* #487: net_accept(fd) -> Int new_fd (or -errno). *)
         let* (ctx_fd, fd_code) = gen_expr ctx (List.hd args) in
         let (ctx1, fd_local) = alloc_local ctx_fd "__net_accept_fd" in
@@ -1347,7 +1677,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (ctx_h, code)
 
-      | ExprVar id when (id.name = "env_count" || id.name = "arg_count")
+      | Some id, _ when (id.name = "env_count" || id.name = "arg_count")
                         && List.length args = 1 ->
         (* ADR-015 S4b (#180): env_count(u: Unit) / arg_count(u: Unit)
            — i32 count returns. Lower to the matching
@@ -1375,7 +1705,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (ctx_with_heap, code)
 
-      | ExprVar id when (id.name = "string_length" || id.name = "len")
+      | Some id, _ when (id.name = "string_length" || id.name = "len")
                         && List.length args = 1 ->
         (* STDLIB-04e (#332) wasm-backend lowering. AS string layout is
            `[len: i32][bytes...]` at the pointer the arg evaluates to —
@@ -1396,7 +1726,109 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         let* (ctx_with_arg, arg_code) = gen_expr ctx (List.hd args) in
         Ok (ctx_with_arg, arg_code @ [I32Load (2, 0)])
 
-      | ExprVar id when id.name = "string_char_code_at"
+      | Some id, _ when id.name = "utf8_byte_length" && List.length args = 1 ->
+        (* Unicode / UTF-8 octet primitives (docs/UNICODE-STRINGS.adoc).
+           A wasm String *is* its UTF-8 octets, so the count is the length
+           word — but only for a well-formed string, so validate first
+           (trapping like the interpreter errors) and then read it. *)
+        let* (c1, s_code) = gen_expr ctx (List.hd args) in
+        let (c2, src) = alloc_local c1 "__u8len_src" in
+        let (c3, cp)  = alloc_local c2 "__u8len_cp"  in
+        let (c4, scan) = gen_utf8_decode_loop c3 ~src ~cp ~on_cp:[] in
+        Ok (c4, s_code @ [ LocalSet src ] @ scan @ [ LocalGet src; I32Load (2, 0) ])
+
+      | Some id, _ when id.name = "code_points" && List.length args = 1 ->
+        (* Two strict decode passes: count the scalar values, allocate the
+           `[len: i32][i32 cells...]` array (the ExprArray layout), fill it. *)
+        let* (c1, s_code) = gen_expr ctx (List.hd args) in
+        let (c2, heap_idx) = ensure_heap_ptr c1 in
+        let (c3, src) = alloc_local c2 "__cps_src" in
+        let (c4, cp)  = alloc_local c3 "__cps_cp"  in
+        let (c5, cnt) = alloc_local c4 "__cps_cnt" in
+        let (c6, dst) = alloc_local c5 "__cps_dst" in
+        let (c7, j)   = alloc_local c6 "__cps_j"   in
+        let (c8, count_pass) =
+          gen_utf8_decode_loop c7 ~src ~cp
+            ~on_cp:[ LocalGet cnt; I32Const 1l; I32Add; LocalSet cnt ] in
+        let (c9, fill_pass) =
+          gen_utf8_decode_loop c8 ~src ~cp
+            ~on_cp:[ LocalGet dst; LocalGet j; I32Const 4l; I32Mul; I32Add;
+                     LocalGet cp; I32Store (2, 4);
+                     LocalGet j; I32Const 1l; I32Add; LocalSet j ] in
+        Ok (c9,
+            s_code @ [ LocalSet src; I32Const 0l; LocalSet cnt ] @ count_pass @
+            [ GlobalGet heap_idx; LocalSet dst;
+              GlobalGet heap_idx; I32Const 4l;
+              LocalGet cnt; I32Const 4l; I32Mul; I32Add; I32Add;
+              GlobalSet heap_idx;
+              LocalGet dst; LocalGet cnt; I32Store (2, 0);
+              I32Const 0l; LocalSet j ] @ fill_pass @ [ LocalGet dst ])
+
+      | Some id, _ when id.name = "string_from_code_points"
+                        && List.length args = 1 ->
+        (* Inverse of code_points: validate every cell is a Unicode scalar
+           value (trap otherwise, like the interpreter's error), sum the
+           UTF-8 widths, allocate `[len][bytes]`, encode. *)
+        let* (c1, a_code) = gen_expr ctx (List.hd args) in
+        let (c2, heap_idx) = ensure_heap_ptr c1 in
+        let (c3, arr) = alloc_local c2 "__sfc_arr" in
+        let (c4, cnt) = alloc_local c3 "__sfc_cnt" in
+        let (c5, j)   = alloc_local c4 "__sfc_j"   in
+        let (c6, v)   = alloc_local c5 "__sfc_v"   in
+        let (c7, w)   = alloc_local c6 "__sfc_w"   in
+        let (c8, dst) = alloc_local c7 "__sfc_dst" in
+        let (c9, pos) = alloc_local c8 "__sfc_pos" in
+        let over_cells body =
+          [ I32Const 0l; LocalSet j;
+            Block (BtEmpty, [ Loop (BtEmpty,
+              [ LocalGet j; LocalGet cnt; I32GeS; BrIf 1;
+                LocalGet arr; LocalGet j; I32Const 4l; I32Mul; I32Add;
+                I32Load (2, 4); LocalSet v ] @ body @
+              [ LocalGet j; I32Const 1l; I32Add; LocalSet j; Br 0 ]) ]) ] in
+        let validate =
+          [ LocalGet v; I32Const 0l; I32LtS;
+            LocalGet v; I32Const 0x10FFFFl; I32GtS; I32Or;
+            LocalGet v; I32Const 0xD800l; I32GeS;
+            LocalGet v; I32Const 0xDFFFl; I32LeS; I32And; I32Or;
+            If (BtEmpty, [ Unreachable ], []) ] in
+        (* width = 1 + [v >= 0x80] + [v >= 0x800] + [v >= 0x10000] *)
+        let add_width =
+          [ LocalGet w; I32Const 1l; I32Add;
+            LocalGet v; I32Const 0x80l; I32GeS; I32Add;
+            LocalGet v; I32Const 0x800l; I32GeS; I32Add;
+            LocalGet v; I32Const 0x10000l; I32GeS; I32Add; LocalSet w ] in
+        let put off byte =
+          [ LocalGet dst; LocalGet pos; I32Add ] @ byte @ [ I32Store8 (0, 4 + off) ] in
+        let cont shift =
+          [ LocalGet v; I32Const (Int32.of_int shift); I32ShrU;
+            I32Const 0x3Fl; I32And; I32Const 0x80l; I32Or ] in
+        let lead mark shift =
+          [ LocalGet v; I32Const (Int32.of_int shift); I32ShrU;
+            I32Const mark; I32Or ] in
+        let advance k = [ LocalGet pos; I32Const k; I32Add; LocalSet pos ] in
+        let encode =
+          [ LocalGet v; I32Const 0x80l; I32LtU;
+            If (BtEmpty, put 0 [ LocalGet v ] @ advance 1l,
+              [ LocalGet v; I32Const 0x800l; I32LtU;
+                If (BtEmpty, put 0 (lead 0xC0l 6) @ put 1 (cont 0) @ advance 2l,
+                  [ LocalGet v; I32Const 0x10000l; I32LtU;
+                    If (BtEmpty,
+                      put 0 (lead 0xE0l 12) @ put 1 (cont 6) @ put 2 (cont 0)
+                      @ advance 3l,
+                      put 0 (lead 0xF0l 18) @ put 1 (cont 12) @ put 2 (cont 6)
+                      @ put 3 (cont 0) @ advance 4l) ]) ]) ] in
+        Ok (c9,
+            a_code @ [ LocalSet arr; LocalGet arr; I32Load (2, 0); LocalSet cnt;
+                       I32Const 0l; LocalSet w ] @
+            over_cells (validate @ add_width) @
+            [ GlobalGet heap_idx; LocalSet dst;
+              GlobalGet heap_idx; I32Const 4l; LocalGet w; I32Add; I32Add;
+              GlobalSet heap_idx;
+              LocalGet dst; LocalGet w; I32Store (2, 0);
+              I32Const 0l; LocalSet pos ] @
+            over_cells encode @ [ LocalGet dst ])
+
+      | Some id, _ when id.name = "string_char_code_at"
                         && List.length args = 2 ->
         (* PHASE-F string-wall slice 1 (proposals/MIGRATION-PLAN.adoc
            §"The two walls"). String indexing on the read-side
@@ -1428,7 +1860,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (ctx4, code)
 
-      | ExprVar id when id.name = "char_to_int"
+      | Some id, _ when id.name = "char_to_int"
                         && List.length args = 1 ->
         (* PHASE-F string-wall slice 1. `char_to_int` is identity on the
            wasm value lattice: a Char is already an i32 byte code (cf. the
@@ -1440,7 +1872,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         let* (ctx_with_arg, arg_code) = gen_expr ctx (List.hd args) in
         Ok (ctx_with_arg, arg_code)
 
-      | ExprVar id when id.name = "string_from_char_code"
+      | Some id, _ when id.name = "string_from_char_code"
                         && List.length args = 1 ->
         (* PHASE-F string-wall slice 2: the write-side of the
            `[len: i32 LE][utf8 bytes...]` ABI. `string_from_char_code(n)`
@@ -1470,7 +1902,80 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (ctx_v, code)
 
-      | ExprVar id when id.name = "string_sub"
+      | Some id, _ when id.name = "__builtin:string_slice"
+                        && List.length args = 3 ->
+        (* #560: `slice(s, lo, hi)` on a String, after
+           Typecheck.elaborate_string_concat picked the String case of the
+           polymorphic builtin. Half-open [lo, hi); a negative index counts
+           from the end; both are clamped. This matches the interpreter
+           oracle (lib/interp.ml `slice`) and JS `.slice` on the Deno backend:
+             norm i = i < 0 ? max 0 (n + i) : min i n
+             len    = max 0 (norm hi - norm lo)
+           followed by the same allocate-then-copy as `string_sub`. *)
+        let* (ctx1, s_code)  = gen_expr ctx  (List.nth args 0) in
+        let* (ctx2, lo_code) = gen_expr ctx1 (List.nth args 1) in
+        let* (ctx3, hi_code) = gen_expr ctx2 (List.nth args 2) in
+        let (ctx4, heap_idx) = ensure_heap_ptr ctx3 in
+        let (c5,  src) = alloc_local ctx4 "__sslc_src" in
+        let (c6,  n)   = alloc_local c5   "__sslc_n"   in
+        let (c7,  lo)  = alloc_local c6   "__sslc_lo"  in
+        let (c8,  hi)  = alloc_local c7   "__sslc_hi"  in
+        let (c9,  dst) = alloc_local c8   "__sslc_dst" in
+        let (c10, k)   = alloc_local c9   "__sslc_k"   in
+        (* local := (local < 0) ? max(0, n + local) : min(local, n) *)
+        let norm v =
+          [ LocalGet v; I32Const 0l; I32LtS;
+            If (BtEmpty,
+              (* n + v, floored at 0 *)
+              [ LocalGet n; LocalGet v; I32Add; I32Const 0l;
+                LocalGet n; LocalGet v; I32Add; I32Const 0l; I32GtS;
+                Select; LocalSet v ],
+              (* min(v, n) *)
+              [ LocalGet v; LocalGet n; LocalGet v; LocalGet n; I32LtS;
+                Select; LocalSet v ]) ] in
+        let code =
+          s_code  @ [LocalSet src] @
+          lo_code @ [LocalSet lo] @
+          hi_code @ [LocalSet hi] @
+          [ LocalGet src; I32Load (2, 0); LocalSet n ] @
+          norm lo @ norm hi @
+          (* hi := max(0, hi - lo), now the byte count *)
+          [ LocalGet hi; LocalGet lo; I32Sub; I32Const 0l;
+            LocalGet hi; LocalGet lo; I32Sub; I32Const 0l; I32GtS;
+            Select; LocalSet hi ] @
+          (* dst = heap; heap += 4 + count; dst[0] = count *)
+          [ GlobalGet heap_idx; LocalSet dst;
+            GlobalGet heap_idx; I32Const 4l; LocalGet hi; I32Add; I32Add;
+            GlobalSet heap_idx;
+            LocalGet dst; LocalGet hi; I32Store (2, 0) ] @
+          (* for k in 0..count: dst[4+k] = src[4 + lo + k] *)
+          [ I32Const 0l; LocalSet k;
+            Block (BtEmpty, [ Loop (BtEmpty, [
+              LocalGet k; LocalGet hi; I32GeS; BrIf 1;
+              LocalGet dst; LocalGet k; I32Add;
+              LocalGet src; LocalGet lo; I32Add; LocalGet k; I32Add;
+              I32Load8U (0, 4);
+              I32Store8 (0, 4);
+              LocalGet k; I32Const 1l; I32Add; LocalSet k;
+              Br 0 ]) ]) ] @
+          [ LocalGet dst ]
+        in
+        Ok (c10, code)
+
+      | Some id, _ when String.length id.name > 19
+                        && String.sub id.name 0 19 = "__show_unsupported:" ->
+        (* #560: `show` on a type whose rendering the backends do not agree
+           on (the interpreter quotes Strings and Chars and prints Float 3.0
+           as "3."; the Deno backend does not), so core WASM refuses it by
+           name rather than pick one. Int and Bool are lowered. *)
+        let tname = String.sub id.name 19 (String.length id.name - 19) in
+        Error (UnsupportedFeature (Printf.sprintf
+          "show on %s is not lowered on the core-WASM backend (its output \
+           differs between backends; only Int and Bool are lowered). Use \
+           the type's own to-string function, e.g. float_to_string. (#560)"
+          tname))
+
+      | Some id, _ when id.name = "string_sub"
                         && List.length args = 3 ->
         (* PHASE-F string-wall slice 3: the runtime-length copy op.
            `string_sub(s, start, length)` returns the substring of `length`
@@ -1536,7 +2041,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (c11, code)
 
-      | ExprVar id when (id.name = "to_lowercase" || id.name = "to_uppercase")
+      | Some id, _ when (id.name = "to_lowercase" || id.name = "to_uppercase")
                         && List.length args = 1 ->
         (* PHASE-F string-wall slice 4: ASCII case-folding — a copy-with-
            transform over the runtime-length idiom established in slice 3
@@ -1596,7 +2101,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (c7, code)
 
-      | ExprVar id when id.name = "trim"
+      | Some id, _ when id.name = "trim"
                         && List.length args = 1 ->
         (* PHASE-F string-wall slice 5: `trim` — scan-for-bounds then copy,
            over the slice-3 runtime-length idiom. Matches the interp oracle
@@ -1662,7 +2167,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (c9, code)
 
-      | ExprVar id when id.name = "string_find"
+      | Some id, _ when id.name = "string_find"
                         && List.length args = 2 ->
         (* PHASE-F string-wall slice 6: substring search (read-side, no
            allocation). `string_find(haystack, needle)` returns the index of
@@ -1727,7 +2232,8 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (c10, code)
 
-      | ExprVar id when id.name = "int_to_string"
+      | Some id, _ when (id.name = "int_to_string"
+                         || id.name = "__builtin:int_to_string")
                         && List.length args = 1 ->
         (* PHASE-F string-wall slice 7: decimal rendering. `int_to_string(n)`
            produces the base-10 text of an i32 — matching the interp oracle
@@ -1800,7 +2306,17 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (c10, code)
 
-      | ExprVar id when (id.name = "env_at" || id.name = "arg_at")
+      | Some id, _ when id.name = "float_to_string"
+                        && List.length args = 1 ->
+        (* #643: shortest round-trip rendering, the same text as Bun's
+           `String(x)` and the interpreter. The printer is emitted once per
+           module by [Wasm_dtoa]; this call is patched to its index when the
+           module is assembled. It allocates from the bump heap. *)
+        let* (ctx1, x_code) = gen_expr ctx (List.hd args) in
+        let (ctx2, _heap_idx) = ensure_heap_ptr ctx1 in
+        Ok (ctx2, x_code @ [Call Wasm_dtoa.call_sentinel])
+
+      | Some id, _ when (id.name = "env_at" || id.name = "arg_at")
                         && List.length args = 1 ->
         (* ADR-015 S5 (#180): env_at(i) / arg_at(i) — fetch the i-th
            entry from the WASI environ/argv vector and return as a
@@ -1843,7 +2359,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (ctx_with_heap, code)
 
-      | ExprVar id when List.mem_assoc id.name ctx.variant_tags ->
+      | _, ExprVar id when List.mem_assoc id.name ctx.variant_tags ->
         (* Enum constructor called as a function: Circle(5), Rect({x:1,y:2}), etc.
            Layout: [tag: i32][field1: i32][field2: i32]...
            Reuses the same heap-boxing approach as ExprVariant with args. *)
@@ -1876,17 +2392,40 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
       | _ ->
         (* Not a built-in, proceed with normal function call *)
         (* Generate code for arguments (left to right) *)
-        let* (ctx_after_args, all_arg_code) = List.fold_left (fun acc arg ->
+        let param_structs = match func_expr with
+          | ExprVar id when not (List.mem_assoc id.name ctx.locals) ->
+            Option.value ~default:[] (List.assoc_opt id.name ctx.fn_param_structs)
+          | _ -> [] in
+        let* (ctx_after_args, all_arg_code) = List.fold_left (fun acc (i, arg) ->
           let* (ctx', accumulated_code) = acc in
-          let* (ctx'', arg_code) = gen_expr ctx' arg in
+          let layout = Option.bind (List.nth_opt param_structs i) (fun so ->
+            Option.bind so (fun s -> List.assoc_opt s ctx'.struct_layouts)) in
+          let* (ctx'', arg_code) = gen_expr_laid ctx' layout arg in
           Ok (ctx'', accumulated_code @ arg_code)
-        ) (Ok (ctx, [])) args in
+        ) (Ok (ctx, [])) (List.mapi (fun i a -> (i, a)) args) in
 
         (* Generate code for function expression *)
         begin match func_expr with
           | ExprVar id ->
-            (* Check if it's a named function or a variable holding a lambda *)
-            begin match List.assoc_opt id.name ctx_after_args.func_indices with
+            (* Check if it's a named function or a variable holding a lambda.
+               A local (parameter, let, pattern binder) shadows a top-level
+               function of the same name, as it does on the interpreter and
+               Bun-ESM: look in [ctx.locals] first. Matching [func_indices]
+               first made `fn call(helper: fn(String) -> Int) { helper("x") }`
+               call the top-level `helper`, silently ignoring the argument. *)
+            let fn_index =
+              if List.mem_assoc id.name ctx_after_args.locals then None
+              else List.assoc_opt id.name ctx_after_args.func_indices
+            in
+            begin match fn_index with
+          | Some func_idx when func_idx < 0 ->
+            (* #561: a negative index is a top-level const (global
+               sentinel), not a function. Calling a function-valued const
+               would emit `call` with an invalid index; refuse it by name. *)
+            Error (UnsupportedFeature
+              (Printf.sprintf "calling the top-level constant `%s` is not \
+                               supported on the core-WASM backend; declare it \
+                               as a `fn` instead (#561)" id.name))
           | Some func_idx ->
             (* Direct function call *)
             let call_instr = Call func_idx in
@@ -1921,15 +2460,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
                 let call_type = { ft_params = param_types; ft_results = result_type } in
 
                 (* Find or add this type *)
-                let type_idx =
-                  (* OCaml 4.14 compat: List.find_index is 5.1+. Inline equivalent. *)
-                  let rec find_idx i = function
-                    | [] -> List.length ctx_temp2.types
-                    | t :: _ when t = call_type -> i
-                    | _ :: rest -> find_idx (i + 1) rest
-                  in
-                  find_idx 0 ctx_temp2.types
-                in
+                let (ctx_temp2, type_idx) = intern_type ctx_temp2 call_type in
 
                 (* Call: push env, push user args, push func_id, call indirect *)
                 let call_instrs = [
@@ -1953,16 +2484,8 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         let result_type = [I32] in
         let call_type = { ft_params = param_types; ft_results = result_type } in
 
-        (* Find matching type index *)
-        let type_idx =
-          (* OCaml 4.14 compat: List.find_index is 5.1+. Inline equivalent. *)
-          let rec find_idx i = function
-            | [] -> List.length ctx_with_lambda.types
-            | t :: _ when t = call_type -> i
-            | _ :: rest -> find_idx (i + 1) rest
-          in
-          find_idx 0 ctx_with_lambda.types
-        in
+        (* Find or add the matching type *)
+        let (ctx_with_lambda, type_idx) = intern_type ctx_with_lambda call_type in
 
         Ok (ctx_with_lambda, all_arg_code @ lambda_code @ [CallIndirect type_idx])
 
@@ -2022,16 +2545,8 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         let result_type = [I32] in
         let call_type = { ft_params = param_types; ft_results = result_type } in
 
-        (* Find matching type index *)
-        let type_idx =
-          (* OCaml 4.14 compat: List.find_index is 5.1+. Inline equivalent. *)
-          let rec find_idx i = function
-            | [] -> List.length ctx_final.types
-            | t :: _ when t = call_type -> i
-            | _ :: rest -> find_idx (i + 1) rest
-          in
-          find_idx 0 ctx_final.types
-        in
+        (* Find or add the matching type *)
+        let (ctx_final, type_idx) = intern_type ctx_final call_type in
 
         Ok (ctx_final, all_arg_code @ func_code @ [CallIndirect type_idx])
         end
@@ -2202,46 +2717,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
     ) (Ok (ctx_with_temp, [])) (List.mapi (fun i e -> (i, e)) elements) in
     Ok (ctx_final, alloc_code @ save_code @ length_code @ store_code @ [LocalGet temp_idx])
 
-  | ExprRecord rec_expr ->
-    let* () =
-      guard_no_float_elems ctx
-        (List.map (fun (id, eopt) -> match eopt with Some e -> e | None -> ExprVar id)
-           rec_expr.er_fields) "record" in
-    (* Allocate memory for record fields *)
-    let num_fields = List.length rec_expr.er_fields in
-    let size_in_bytes = num_fields * 4 in  (* Each field is 4 bytes (I32) *)
-
-    (* Allocate heap memory and save pointer to temp local *)
-    let (ctx_with_heap, alloc_code) = gen_heap_alloc ctx size_in_bytes in
-    let (ctx_with_temp, temp_idx) = alloc_local ctx_with_heap "__rec_ptr" in
-
-    (* Save allocated address to temp *)
-    let save_code = [LocalSet temp_idx] in
-
-    (* Generate code to store each field *)
-    let* (ctx_final, store_code) = List.fold_left (fun acc (idx, (field, expr_opt)) ->
-      let* (ctx_acc, code_acc) = acc in
-      (* Get field value expression *)
-      let field_expr = match expr_opt with
-        | Some e -> e
-        | None -> ExprVar field  (* Field punning: {x} means {x: x} *)
-      in
-      (* Generate code for field value *)
-      let* (ctx', field_code) = gen_expr ctx_acc field_expr in
-
-      (* Store at offset (field_index * 4) from base address *)
-      let offset = idx * 4 in
-      let store_instrs = [
-        LocalGet temp_idx;  (* Get base address *)
-      ] @ field_code @ [
-        I32Store (2, offset);  (* Store at offset with alignment 2 (4-byte) *)
-      ] in
-      Ok (ctx', code_acc @ store_instrs)
-    ) (Ok (ctx_with_temp, [])) (List.mapi (fun i x -> (i, x)) rec_expr.er_fields) in
-
-    (* Complete code: allocate, save to temp (leaving on stack), store fields, leave address *)
-    (* But we already consumed the address from stack when storing, so push it again *)
-    Ok (ctx_final, alloc_code @ save_code @ store_code @ [LocalGet temp_idx])
+  | ExprRecord rec_expr -> gen_record ctx None rec_expr.er_fields
 
   | ExprCellRecord fields ->
     (* Float heap wall (issue-draft 05): closed float-bearing record — uniform
@@ -2460,16 +2936,85 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
   | ExprSpan (e, _) ->
     gen_expr ctx e
 
+(** #817: a record literal. With [layout] (the expected type's field
+    offsets, same field set), each field is stored at its layout offset;
+    field values still run in source order. *)
+and gen_record (ctx : context) (layout : (string * int) list option)
+    (er_fields : (ident * expr option) list) : (context * instr list) result =
+    let* () =
+      guard_no_float_elems ctx
+        (List.map (fun (id, eopt) -> match eopt with Some e -> e | None -> ExprVar id)
+           er_fields) "record" in
+    (* Allocate memory for record fields *)
+    let num_fields = List.length er_fields in
+    let size_in_bytes = num_fields * 4 in  (* Each field is 4 bytes (I32) *)
+
+    (* Allocate heap memory and save pointer to temp local *)
+    let (ctx_with_heap, alloc_code) = gen_heap_alloc ctx size_in_bytes in
+    let (ctx_with_temp, temp_idx) = alloc_local ctx_with_heap "__rec_ptr" in
+
+    (* Save allocated address to temp *)
+    let save_code = [LocalSet temp_idx] in
+
+    (* Generate code to store each field *)
+    let* (ctx_final, store_code) = List.fold_left (fun acc (idx, (field, expr_opt)) ->
+      let* (ctx_acc, code_acc) = acc in
+      (* Get field value expression *)
+      let field_expr = match expr_opt with
+        | Some e -> e
+        | None -> ExprVar field  (* Field punning: {x} means {x: x} *)
+      in
+      (* Generate code for field value *)
+      let* (ctx', field_code) = gen_expr ctx_acc field_expr in
+
+      (* Store at the layout offset, else at source position * 4 *)
+      let offset = match layout with
+        | Some l -> List.assoc field.name l
+        | None -> idx * 4 in
+      let store_instrs = [
+        LocalGet temp_idx;  (* Get base address *)
+      ] @ field_code @ [
+        I32Store (2, offset);  (* Store at offset with alignment 2 (4-byte) *)
+      ] in
+      Ok (ctx', code_acc @ store_instrs)
+    ) (Ok (ctx_with_temp, [])) (List.mapi (fun i x -> (i, x)) er_fields) in
+
+    (* Complete code: allocate, save to temp (leaving on stack), store fields, leave address *)
+    (* But we already consumed the address from stack when storing, so push it again *)
+    Ok (ctx_final, alloc_code @ save_code @ store_code @ [LocalGet temp_idx])
+
+(** #817: generate [e], laying out a record literal in a direct position
+    (through spans and a block's tail) by [layout] when its field set
+    matches. Anything else is plain [gen_expr]. *)
+and gen_expr_laid (ctx : context) (layout : (string * int) list option)
+    (e : expr) : (context * instr list) result =
+  match layout, e with
+  | Some _, ExprSpan (inner, _) -> gen_expr_laid ctx layout inner
+  | Some l, ExprRecord r
+    when List.sort compare (List.map (fun ((f : ident), _) -> f.name) r.er_fields)
+         = List.sort compare (List.map fst l) ->
+    gen_record ctx layout r.er_fields
+  | Some _, ExprBlock blk -> gen_block ~tail_layout:layout ctx blk
+  | _ -> gen_expr ctx e
+
 (** Generate code for a block *)
-and gen_block (ctx : context) (blk : block) : (context * instr list) result =
+and gen_block ?(tail_layout = None) (ctx : context) (blk : block)
+    : (context * instr list) result =
   let* (ctx', stmt_codes) = List.fold_left (fun acc stmt ->
     let* (c, codes) = acc in
     let* (c', code) = gen_stmt c stmt in
     Ok (c', codes @ code)
   ) (Ok (ctx, [])) blk.blk_stmts in
   match blk.blk_expr with
-  | Some e ->
+  | Some e when expr_is_unit ctx' e ->
+    (* A Unit tail `{ ..; f(x) }` emits exactly what the statement form
+       `{ ..; f(x); }` does, so the two spellings (which faces choose
+       differently) compile to identical bytes (#601). The block's value
+       is the canonical unit 0 either way, whatever [f] leaves behind. *)
     let* (ctx_final, expr_code) = gen_expr ctx' e in
+    Ok (ctx_final, stmt_codes @ expr_code @ [Drop] @ [I32Const 0l])
+  | Some e ->
+    let* (ctx_final, expr_code) = gen_expr_laid ctx' tail_layout e in
     Ok (ctx_final, stmt_codes @ expr_code)
   | None ->
     Ok (ctx', stmt_codes @ [I32Const 0l])
@@ -2712,7 +3257,9 @@ and gen_pattern (ctx : context) (scrutinee_local : int) (pat : pattern)
 and gen_stmt (ctx : context) (stmt : stmt) : (context * instr list) result =
   match stmt with
   | StmtLet sl ->
-    let* (ctx', rhs_code) = gen_expr ctx sl.sl_value in
+    let annot_layout = Option.bind sl.sl_ty (fun ty ->
+      Option.bind (struct_name_of_ty ty) (fun s -> List.assoc_opt s ctx.struct_layouts)) in
+    let* (ctx', rhs_code) = gen_expr_laid ctx annot_layout sl.sl_value in
     begin match sl.sl_pat with
       | PatVar id ->
         (* Track the bound variable's field layout so subsequent `.field_N`
@@ -2750,10 +3297,13 @@ and gen_stmt (ctx : context) (stmt : stmt) : (context * instr list) result =
           | Some _ as s -> s
           | None -> layout_from_rhs ()
         in
+        (* Infer before allocating: in `let x = x` the new local would
+           otherwise shadow the f64 source it reads (#561). *)
+        let rhs_vt = expr_val_type ctx' sl.sl_value in
         let (ctx'', idx) = alloc_local ctx' id.name in
         (* Float wall: a float-bound local must be declared f64 (else a LocalSet
            of an f64 into an i32 slot fails wasm validation). *)
-        let ctx'' = match expr_val_type ctx'' sl.sl_value with
+        let ctx'' = match rhs_vt with
           | F64 -> { ctx'' with local_types = (idx, F64) :: ctx''.local_types }
           | _ -> ctx''
         in
@@ -2775,10 +3325,119 @@ and gen_stmt (ctx : context) (stmt : stmt) : (context * instr list) result =
 
   | StmtAssign (lhs, op, rhs) ->
     begin match lhs with
+      | ExprVar id when Result.is_error (lookup_local ctx id.name) ->
+        (* #561: a write to a module-level `const mut` binding. Top-level
+           consts live in [func_indices] under the negative-sentinel
+           convention (global index = -(k+1)); only a global declared
+           mutable may be written. Imported consts are copied into the
+           importer as immutable globals, so a write to one fails here
+           rather than silently updating a private copy. *)
+        begin match List.assoc_opt id.name ctx.func_indices with
+          | Some k when k < 0
+                        && (List.nth ctx.globals (-(k + 1))).g_mutable
+                        && not (List.exists (fun (g, _, _, m) ->
+                                    g = -(k + 1) && not m) ctx.global_inits) ->
+            let gidx = -(k + 1) in
+            (* A record global's field offsets are fixed at its declaration
+               ([field_layouts]) and every reader, in any function, loads at
+               them. Each value the right-hand side can produce (every
+               `if`/`match` branch) must have that layout; a different one
+               (e.g. a literal listing the fields in another order) or one
+               that cannot be determined is rejected by name (#561). *)
+            let* () = match op, List.assoc_opt id.name ctx.field_layouts with
+              | AssignEq, Some decl_layout ->
+                (* Every value the right-hand side can produce: the
+                   branches of an `if`/`match` and a block's tail. A leaf
+                   under a block's `let`s or a match arm's pattern may name
+                   a binding that shadows a module name, so its names are
+                   not looked up in the enclosing scope ([scoped]). *)
+                let rec leaves scoped e = match e with
+                  | ExprIf ei ->
+                    leaves scoped ei.ei_then
+                    @ (match ei.ei_else with
+                       | Some e' -> leaves scoped e' | None -> [])
+                  | ExprMatch m ->
+                    List.concat_map (fun arm -> leaves true arm.ma_body)
+                      m.em_arms
+                  | ExprBlock { blk_stmts; blk_expr = Some e' } ->
+                    leaves (scoped || blk_stmts <> []) e'
+                  | _ -> [(scoped, e)]
+                in
+                let leaf_layout (scoped, e) = match e with
+                  | ExprRecord r ->
+                    `Layout (List.mapi (fun i (fn, _) -> (fn.name, i * 4))
+                               r.er_fields)
+                  | _ when scoped -> `Unknown
+                  | ExprVar src when src.name = id.name -> `Ok
+                  (* Any other variable or call is unknown: a tracked
+                     layout is a compile-time guess that a later
+                     reassignment of a local (or a callee building its
+                     record in another order) silently invalidates. *)
+                  | _ -> `Unknown
+                in
+                let decl_names = String.concat ", " (List.map fst decl_layout) in
+                List.fold_left (fun acc leaf ->
+                    let* () = acc in
+                    match leaf_layout leaf with
+                    | `Ok -> Ok ()
+                    | `Layout l when l = decl_layout -> Ok ()
+                    | `Layout l ->
+                      Error (UnsupportedFeature
+                        (Printf.sprintf
+                           "assignment to `%s`: the new record's field layout \
+                            (%s) differs from the declared one (%s); list the \
+                            fields in the declared order on the core-WASM \
+                            backend (#561)" id.name
+                           (String.concat ", " (List.map fst l)) decl_names))
+                    | `Unknown ->
+                      Error (UnsupportedFeature
+                        (Printf.sprintf
+                           "assignment to `%s`: the new record's field layout \
+                            cannot be determined, so it may not match the \
+                            declared one (%s); assign a record literal in the \
+                            declared order on the core-WASM backend (#561)"
+                           id.name decl_names)))
+                  (Ok ()) (leaves false rhs)
+              | _ -> Ok ()
+            in
+            let* (ctx', rhs_code) = gen_expr ctx rhs in
+            begin match op with
+              | AssignEq -> Ok (ctx', rhs_code @ [GlobalSet gidx])
+              | AssignAdd | AssignSub | AssignMul | AssignDiv ->
+                let binop = match op with
+                  | AssignAdd -> OpAdd
+                  | AssignSub -> OpSub
+                  | AssignMul -> OpMul
+                  | _ -> OpDiv
+                in
+                (* The arithmetic follows the global's type: a `Float`
+                   global takes the f64 family, not [gen_binop]'s i32. *)
+                let op_instr =
+                  match (List.nth ctx.globals gidx).g_type, binop with
+                  | F64, OpAdd -> F64Add
+                  | F64, OpSub -> F64Sub
+                  | F64, OpMul -> F64Mul
+                  | F64, _ -> F64Div
+                  | _ -> gen_binop binop
+                in
+                Ok (ctx', [GlobalGet gidx] @ rhs_code
+                          @ [op_instr; GlobalSet gidx])
+            end
+          | Some k when k < 0 ->
+            Error (UnsupportedFeature
+              (Printf.sprintf
+                 "assignment to `%s`: it is not a mutable module-level \
+                  binding in this module (declare it `const mut`; an \
+                  imported binding cannot be written on the core-WASM \
+                  backend) (#561)" id.name))
+          | _ -> Error (UnboundVariable id.name)
+        end
       | ExprVar id ->
         (* Variable assignment: x = expr or x += expr *)
         let* idx = lookup_local ctx id.name in
-        let* (ctx', rhs_code) = gen_expr ctx rhs in
+        let* (ctx', rhs_code) = match op with
+          | AssignEq -> gen_expr_laid ctx (List.assoc_opt id.name ctx.field_layouts) rhs
+          | _ -> gen_expr ctx rhs in
         begin match op with
           | AssignEq ->
             (* Simple assignment *)
@@ -2837,7 +3496,8 @@ and gen_stmt (ctx : context) (stmt : stmt) : (context * instr list) result =
         let* (ctx', arr_code) = gen_expr ctx arr_expr in
         let* (ctx'', idx_code) = gen_expr ctx' idx_expr in
         let* (ctx''', rhs_code) = gen_expr ctx'' rhs in
-        (* Array is a pointer, need to compute: arr + (idx * 4) *)
+        (* Element i is at arr + 4 + i*4: the store and load use the address
+           arr + i*4 with a memarg offset of 4 to skip the length header. *)
         let (ctx_with_temp, temp_ptr) = alloc_local ctx''' "__arr_ptr" in
         begin match op with
           | AssignEq ->
@@ -2846,7 +3506,8 @@ and gen_stmt (ctx : context) (stmt : stmt) : (context * instr list) result =
               I32Mul;              (* idx * 4 *)
               I32Add;              (* arr + (idx * 4) *)
             ] @ rhs_code @ [
-              I32Store (2, 0)      (* Store value *)
+              (* offset 4 skips the length header, as [ExprIndex] reads do *)
+              I32Store (2, 4)
             ])
           | AssignAdd | AssignSub | AssignMul | AssignDiv ->
             let binop = match op with
@@ -2863,13 +3524,13 @@ and gen_stmt (ctx : context) (stmt : stmt) : (context * instr list) result =
               I32Mul;              (* idx * 4 *)
               I32Add;              (* arr + (idx * 4) *)
               LocalTee temp_ptr;   (* Save computed address *)
-              I32Load (2, 0);      (* Load current value *)
+              I32Load (2, 4);      (* Load current value (past the header) *)
             ] @ rhs_code @ [
               op_instr;            (* Perform operation *)
               LocalSet temp_val;   (* Save result *)
               LocalGet temp_ptr;   (* Load address *)
               LocalGet temp_val;   (* Load result *)
-              I32Store (2, 0)      (* Store result *)
+              I32Store (2, 4)      (* Store result (past the header) *)
             ])
         end
       | ExprFloatIndex (arr_expr, idx_expr) ->
@@ -3318,7 +3979,10 @@ let gen_function (ctx : context) (fd : fn_decl) : (context * func) result =
      later function's i32 local at the same index is mis-declared f64). Keep
      [fn_ret_types]: it is module-level (cross-function call inference). *)
   let fn_ctx = { ctx with locals = []; next_local = 0; loop_depth = 0;
-                          local_types = [] } in
+                          local_types = [];
+                          ret_layout = Option.bind fd.fd_ret_ty (fun ty ->
+                            Option.bind (struct_name_of_ty ty)
+                              (fun s -> List.assoc_opt s ctx.struct_layouts)) } in
 
   (* Parameters become locals 0..n-1. When a parameter's declared type
      names a known struct, register its field layout under the parameter
@@ -3400,7 +4064,7 @@ let gen_function (ctx : context) (fd : fn_decl) : (context * func) result =
            continuation before the async result settles. Use `--interp` / \
            `-i`, or a backend where `thenableThen` is importable."
           fd.fd_name.name))
-    | None -> gen_expr ctx_with_params body_expr
+    | None -> gen_expr_laid ctx_with_params ctx_with_params.ret_layout body_expr
   in
 
   (* Compute additional locals (beyond parameters) *)
@@ -3542,25 +4206,101 @@ let gen_decl (ctx : context) (decl : top_level) : context result =
             final index = insert order is preserved by the reverse. *)
          funcs = func_with_type :: ctx_after_gen.funcs;
          num_funcs = ctx_after_gen.num_funcs + 1;
-         exports = ctx_after_gen.exports @ export
+         exports = ctx_after_gen.exports @ export;
+         (* Record layouts of this body's locals stay in it; the module's
+            (const records, #561) are what the next function starts from. *)
+         field_layouts = ctx.field_layouts;
        }
 
   | TopConst tc ->
     (* Constants are compiled as WASM globals.
        The initial value must be a constant expression (I32Const etc).
        For complex initialisers, fall back to a local. *)
-    let* (ctx', init_code) = gen_expr ctx tc.tc_value in
+    (* The initialiser is generated in a fresh local frame: when it is not
+       a constant expression it becomes the body of an init function, whose
+       locals start at 0. *)
+    (* #561: a record literal is stored in its source field order, but a
+       read through a parameter of the named type ([gen_function]) uses the
+       type's declared order. Reject a literal whose order differs, so the
+       const is never read at the wrong offset. *)
+    let* () = match tc.tc_value,
+                    Option.bind (struct_name_of_ty tc.tc_ty)
+                      (fun s -> Option.map (fun l -> (s, l))
+                                  (List.assoc_opt s ctx.struct_layouts)) with
+      | ExprRecord r, Some (s, decl_layout) ->
+        let lit_layout = List.mapi (fun i (fn, _) -> (fn.name, i * 4)) r.er_fields in
+        if lit_layout = decl_layout then Ok ()
+        else
+          let names l = String.concat ", " (List.map fst l) in
+          Error (UnsupportedFeature (Printf.sprintf
+            "const `%s`: the record literal's field order (%s) differs from \
+             type `%s` (%s); list the fields in the declared order on the \
+             core-WASM backend (#561)"
+            tc.tc_name.name (names lit_layout) s (names decl_layout)))
+      | _ -> Ok ()
+    in
+    (* #561: a deferred initialiser becomes the body of a void helper that
+       ends in `global.set`; a `return` in it would exit before the store
+       and leave the const zero. A lambda's own `return` is not scanned. *)
+    let* () =
+      if Ast.expr_contains_return tc.tc_value then
+        Error (UnsupportedFeature (Printf.sprintf
+          "const `%s`: `return` is not allowed in a const initialiser"
+          tc.tc_name.name))
+      else Ok ()
+    in
+    let ctx_init = { ctx with locals = []; next_local = 0; local_types = [] } in
+    let* (ctx', init_code) = gen_expr ctx_init tc.tc_value in
+    let init_vts = List.init ctx'.next_local (fun i ->
+      match List.assoc_opt i ctx'.local_types with Some t -> t | None -> I32) in
+    let ctx' = { ctx' with locals = ctx.locals; next_local = ctx.next_local;
+                           local_types = ctx.local_types;
+                           (* The initialiser's locals may have shadowed a
+                              module record const's layout ([alloc_local]). *)
+                           field_layouts = ctx.field_layouts } in
     let global_idx = List.length ctx'.globals in
-    let global = {
-      g_type = I32;
-      g_mutable = false;
-      g_init = init_code;
-    } in
-    let ctx'' = { ctx' with
-      globals = ctx'.globals @ [global];
-      func_indices = (tc.tc_name.name, -(global_idx + 1)) :: ctx'.func_indices;
-    } in
-    Ok ctx''
+    (* #561: the global takes the declared type (a `Float` const is an f64
+       global; it was always i32, which the engine rejected), and a
+       `const mut` binding becomes a mutable global so [StmtAssign] can
+       `global.set` it. *)
+    let* g_type = type_to_wasm tc.tc_ty in
+    let is_const_expr = init_vts = [] && is_const_init init_code in
+    let ctx'' =
+      if is_const_expr then
+        { ctx' with globals = ctx'.globals @ [{ g_type; g_mutable = tc.tc_mut;
+                                                g_init = init_code }] }
+      else
+        (* #561 global init ordering: wasm only accepts a constant
+           expression as a global initialiser, and this one (a call, a
+           heap-built string, a read of another const) produced a module
+           the engine refused. Zero-initialise a mutable global and set it
+           from the start function, in declaration order. *)
+        let zero = if g_type = F64 then F64Const 0.0 else I32Const 0l in
+        { ctx' with
+          globals = ctx'.globals @ [{ g_type; g_mutable = true;
+                                      g_init = [zero] }];
+          global_inits =
+            (global_idx, init_code, init_vts, tc.tc_mut) :: ctx'.global_inits }
+    in
+    (* A record const holds a pointer; register its field layout so
+       `c.field` loads at the field's offset, not offset 0. A literal's
+       layout is its store order; otherwise the declared struct's. *)
+    let layout_opt = match tc.tc_value with
+      | ExprRecord r ->
+        Some (List.mapi (fun i (fn, _) -> (fn.name, i * 4)) r.er_fields)
+      | _ ->
+        Option.bind (struct_name_of_ty tc.tc_ty)
+          (fun s -> List.assoc_opt s ctx''.struct_layouts)
+    in
+    let field_layouts = match layout_opt with
+      | Some l -> (tc.tc_name.name, l)
+                  :: List.filter (fun (n, _) -> n <> tc.tc_name.name)
+                       ctx''.field_layouts
+      | None -> ctx''.field_layouts
+    in
+    Ok { ctx'' with
+         field_layouts;
+         func_indices = (tc.tc_name.name, -(global_idx + 1)) :: ctx''.func_indices }
 
   | TopType td ->
     begin match td.td_body with
@@ -3632,7 +4372,45 @@ let gen_decl (ctx : context) (decl : top_level) : context result =
 
     Silent on missing modules / unresolved items / loader errors: the
     resolver runs before codegen and would have already errored. *)
-let gen_imports (loader : Module_loader.t) (imports : import_decl list) (ctx : context)
+(** #561: every name a program's bodies mention (function bodies, impl
+    methods, const initialisers), less each function's parameters (#815).
+    Locals are already excluded by {!free_names}. It is a filter: `use Mod;` imports the
+    public items of [Mod] that appear here, not all of them, so the host
+    is not asked to supply a `Dom.*` import for each of Dom's 38 functions
+    when the program calls one. *)
+let program_free_names (prog : program) : (string, unit) Hashtbl.t =
+  let h = Hashtbl.create 64 in
+  let add = List.iter (fun n -> Hashtbl.replace h n ()) in
+  (* #815: a parameter is not an import reference. Resolve refuses a
+     qualified `Mod.f` that a local `f` would capture, so every free
+     occurrence of a parameter name in the body is the parameter. *)
+  let of_fn (fd : fn_decl) =
+    let params = List.map (fun (p : param) -> p.p_name.name) fd.fd_params in
+    let add ns = add (List.filter (fun n -> not (List.mem n params)) ns) in
+    match fd.fd_body with
+    | FnBlock b -> add (free_names_block b)
+    | FnExpr e -> add (free_names e)
+    | FnExtern -> ()
+  in
+  List.iter (function
+    | TopFn fd -> of_fn fd
+    | TopConst { tc_value; _ } -> add (free_names tc_value)
+    | TopImpl ib ->
+      List.iter (function ImplFn fd -> of_fn fd | ImplType _ -> ())
+        ib.ib_items
+    | _ -> ()
+  ) prog.prog_decls;
+  h
+
+(* #822: Crypto externs from #746 with a JS lowering only. No core-WASM
+   host supplies them, so an import would fail at load with a LinkError. *)
+let wasm_unsupported_crypto =
+  [ "sha256"; "hmac_sha256"; "base64url_encode"; "base64url_decode";
+    "rsa_sign_pkcs1_sha256"; "rsa_verify_pkcs1_sha256" ]
+
+let gen_imports ?(used : (string, unit) Hashtbl.t option)
+    ?(local_names : string list = [])
+    (loader : Module_loader.t) (imports : import_decl list) (ctx : context)
     : context result =
   let process_one ctx (mod_path, orig_name, alias_opt) =
     match Module_loader.load_module loader mod_path with
@@ -3646,12 +4424,20 @@ let gen_imports (loader : Module_loader.t) (imports : import_decl list) (ctx : c
          so the constructor's anonymous record type does not escape. *)
       let item = List.find_map (function
         | TopFn fd when fd.fd_name.name = orig_name -> Some (`Fn fd)
-        | TopConst { tc_name; tc_value; _ } when tc_name.name = orig_name ->
-          Some (`Const tc_value)
+        | TopConst { tc_name; tc_value; tc_ty; _ } when tc_name.name = orig_name ->
+          Some (`Const (tc_value, tc_ty))
         | _ -> None
       ) loaded.mod_program.prog_decls in
       match item with
       | None -> Ok ctx
+      | Some (`Fn _) when mod_path = ["Crypto"]
+                         && List.mem orig_name wasm_unsupported_crypto ->
+        (match used with
+         | Some u when not (Hashtbl.mem u local_name) -> Ok ctx
+         | _ ->
+           Error (UnsupportedFeature (Printf.sprintf
+             "Crypto.%s is not supported on the core-WASM backend; compile \
+              with --bun-esm (#822)" orig_name)))
       | Some (`Fn fd) ->
         let ft = func_type_of_fn_decl fd in
         let (type_idx, types_after) = intern_func_type ctx.types ft in
@@ -3665,42 +4451,90 @@ let gen_imports (loader : Module_loader.t) (imports : import_decl list) (ctx : c
              types = types_after;
              imports = ctx.imports @ [import];
              func_indices = (local_name, import_func_idx) :: ctx.func_indices;
+             (* #836: an imported function with a body is the program's own;
+                an imported `extern fn` stays an intrinsic's declaration. *)
+             user_fns = (if fd.fd_body <> FnExtern
+                         then local_name :: ctx.user_fns else ctx.user_fns);
+             (* The alias carries the result type, so `let r = M.f()` declares
+                r f64 when f returns Float. *)
+             fn_ret_types = (local_name,
+               (match ft.ft_results with t :: _ -> t | [] -> I32))
+               :: ctx.fn_ret_types;
            }
-      | Some (`Const tc_value) ->
+      | Some (`Const (tc_value, tc_ty)) ->
         let* (ctx', init_code) = gen_expr ctx tc_value in
+        (* #561: the importer's copy takes the const's declared type (a
+           `Float` const is f64), and its initialiser must be a wasm
+           constant expression: a call would name a function of the other
+           module, which this module does not have. *)
+        let* g_type = type_to_wasm tc_ty in
+        let* () =
+          (* The imported initialiser has not been through the Float
+             elaboration the defining module gets, so `1.0 + 0.5` would
+             reach [gen_expr] as an i32 add over f64 constants (invalid
+             wasm that [is_const_init] cannot see). Only a literal copies. *)
+          if g_type = F64
+             && (match init_code with [F64Const _] -> false | _ -> true) then
+            Error (UnsupportedFeature
+              (Printf.sprintf
+                 "imported Float const `%s` from %s: only a literal \
+                  initialiser can be copied into the importer on the \
+                  core-WASM backend; export a `fn` returning the value \
+                  instead (#561)"
+                 orig_name (String.concat "." mod_path)))
+          else if is_const_init init_code then Ok ()
+          else Error (UnsupportedFeature
+            (Printf.sprintf
+               "imported const `%s` from %s: its initialiser is not a \
+                constant expression, which the core-WASM backend cannot \
+                copy into the importer (#561)"
+               orig_name (String.concat "." mod_path)))
+        in
         let global_idx = List.length ctx'.globals in
         let global = {
-          g_type = I32;
+          g_type;
           g_mutable = false;
           g_init = init_code;
         } in
         Ok { ctx' with
              globals = ctx'.globals @ [global];
              func_indices = (local_name, -(global_idx + 1)) :: ctx'.func_indices;
+             user_fns = local_name :: ctx'.user_fns;
            }
   in
   let expand_import imp : (string list * string * string option) list =
     let path_strs path = List.map (fun (id : ident) -> id.name) path in
+    let public_items p =
+      match Module_loader.load_module loader p with
+      | Error _ -> []
+      | Ok lm ->
+        List.filter_map (function
+          | TopFn fd when fd.fd_vis = Public || fd.fd_vis = PubCrate ->
+            Some (p, fd.fd_name.name, None)
+          | TopConst { tc_vis; tc_name; _ }
+            when tc_vis = Public || tc_vis = PubCrate ->
+            Some (p, tc_name.name, None)
+          | _ -> None
+        ) lm.mod_program.prog_decls
+    in
     match imp with
-    | ImportSimple _ -> []
+    | ImportSimple (path, _) ->
+      (* #561: `use Mod;` flat-imports Mod's public items, and the resolver
+         lowers a qualified `Mod.f(x)` to a bare `f(x)` (#178). This arm
+         returned [] so every qualified call — `Console.log(..)`,
+         `Dom.domDateNow()` — reached codegen unbound. Register the public
+         items the program actually names ([used]), each as the same host
+         import an item import would produce. *)
+      let items = public_items (path_strs path) in
+      (match used with
+       | None -> items
+       | Some u -> List.filter (fun (_, n, _) -> Hashtbl.mem u n) items)
     | ImportList (path, items) ->
       let p = path_strs path in
       List.map (fun item ->
         (p, item.ii_name.name, Option.map (fun (id : ident) -> id.name) item.ii_alias)
       ) items
-    | ImportGlob path ->
-      let p = path_strs path in
-      (match Module_loader.load_module loader p with
-       | Error _ -> []
-       | Ok lm ->
-         List.filter_map (function
-           | TopFn fd when fd.fd_vis = Public || fd.fd_vis = PubCrate ->
-             Some (p, fd.fd_name.name, None)
-           | TopConst { tc_vis; tc_name; _ }
-             when tc_vis = Public || tc_vis = PubCrate ->
-             Some (p, tc_name.name, None)
-           | _ -> None
-         ) lm.mod_program.prog_decls)
+    | ImportGlob path -> public_items (path_strs path)
   in
   (* #138: register the constructor tags (and struct field layouts) of
      imported PUBLIC types. [gen_imports] is the WASM backend's native
@@ -3760,6 +4594,44 @@ let gen_imports (loader : Module_loader.t) (imports : import_decl list) (ctx : c
     ) (Ok ctx) imports
   in
   let entries = List.concat_map expand_import imports in
+  (* #561: the resolver lowers a qualified `Mod.f` to a bare `f`, so the
+     module qualifier is gone by codegen. If two `use Mod;` imports, or a
+     `use Mod;` import and a top-level declaration of this module, both
+     supply a name the program uses, the call would silently bind to
+     whichever was registered last. Reject it instead. *)
+  let simple_names = Hashtbl.create 8 in
+  List.iter (function
+    | ImportSimple (path, _) ->
+      List.iter (fun (p, n, _) ->
+        Hashtbl.replace simple_names n
+          (String.concat "." p ::
+           Option.value (Hashtbl.find_opt simple_names n) ~default:[]))
+        (expand_import (ImportSimple (path, None)))
+    | _ -> ()) imports;
+  let clash =
+    Hashtbl.fold (fun n mods acc ->
+      match acc with
+      | Some _ -> acc
+      | None ->
+        let mods = List.sort_uniq compare mods in
+        let local = List.mem n local_names in
+        if List.length mods > 1 then
+          Some (Printf.sprintf "`%s` is exported by both %s" n
+                  (String.concat " and " mods))
+        else if local then
+          Some (Printf.sprintf "`%s` is both declared in this module and \
+                                exported by %s" n (List.hd mods))
+        else None)
+      simple_names None
+  in
+  let* () = match clash with
+    | None -> Ok ()
+    | Some what ->
+      Error (UnsupportedFeature
+        (what ^ ", and a qualified call to it cannot be told apart on the \
+                 core-WASM backend; rename one, or import it by name \
+                 (`use Mod::{f as g};`) (#561)"))
+  in
   let* ctx = register_imported_types ctx in
   List.fold_left (fun acc e ->
     let* ctx = acc in
@@ -3783,7 +4655,9 @@ let generate_module ?loader (prog : program) : wasm_module result =
     | Some l -> l
     | None -> Module_loader.create (Module_loader.default_config ())
   in
-  let ctx = create_context () in
+  let user_fns = user_fn_names prog in
+  let ctx = { (create_context ()) with unit_fns = unit_fn_names prog;
+                                       user_fns } in
 
   (* Add WASI fd_write import at index 0 *)
   let (fd_write_import, fd_write_type) = Wasi_runtime.create_fd_write_import () in
@@ -3808,6 +4682,9 @@ let generate_module ?loader (prog : program) : wasm_module result =
         | ExprApp (ExprVar id, _) -> id.name = builtin
         | _ -> false)
       false prog
+    (* #836: a program that defines [builtin] itself calls its own function,
+       so the WASI import would be unused. *)
+    && not (List.mem builtin user_fns)
   in
   let optional_wasi =
     (* (guest_builtin_name, wasi_import_name, factory) — canonical order.
@@ -3864,12 +4741,49 @@ let generate_module ?loader (prog : program) : wasm_module result =
       }
   in
 
-  let* ctx_with_imports = gen_imports loader prog.prog_imports ctx_with_wasi in
+  let* ctx_with_imports =
+    gen_imports ~used:(program_free_names prog)
+      ~local_names:(List.filter_map (function
+          | TopFn fd -> Some fd.fd_name.name
+          | TopConst tc -> Some tc.tc_name.name
+          | _ -> None) prog.prog_decls)
+      loader prog.prog_imports ctx_with_wasi in
 
+  (* #561: register this module's record-type layouts up front, so a const
+     declared before its type is still checked against the declared field
+     order ([TopConst]). The [TopType] fold re-adds the same layouts. *)
+  let ctx_with_imports = List.fold_left (fun c decl -> match decl with
+    | TopType { td_name; td_body = TyStruct fields; _ } ->
+      { c with struct_layouts =
+          (td_name.name, List.mapi (fun i sf -> (sf.sf_name.name, i * 4)) fields)
+          :: c.struct_layouts }
+    | TopType { td_name; td_body = TyAlias (TyRecord (rfs, _)); _ } ->
+      { c with struct_layouts =
+          (td_name.name, List.mapi (fun i rf -> (rf.rf_name.name, i * 4)) rfs)
+          :: c.struct_layouts }
+    | TopFn fd ->
+      { c with fn_param_structs =
+          (fd.fd_name.name, List.map (fun p -> struct_name_of_ty p.p_ty) fd.fd_params)
+          :: c.fn_param_structs }
+    | _ -> c) ctx_with_imports prog.prog_decls in
+
+  (* Host imports must occupy the low function indices before any defined
+     function, lambda or deferred const initialiser takes an index: an
+     `extern fn` declared after a function would otherwise reuse that
+     function's index (imports are numbered from 0, defined functions from
+     [import_func_count] at the time they are generated), so calls to the
+     earlier function silently hit the host import. Generate the extern
+     declarations first; their relative order is kept. *)
+  let is_extern_decl = function
+    | TopFn fd -> fd.fd_body = FnExtern
+    | TopExternFn _ -> true
+    | _ -> false
+  in
+  let (extern_decls, other_decls) = List.partition is_extern_decl prog.prog_decls in
   let* ctx' = List.fold_left (fun acc decl ->
     let* c = acc in
     gen_decl c decl
-  ) (Ok ctx_with_imports) prog.prog_decls in
+  ) (Ok ctx_with_imports) (extern_decls @ other_decls) in
 
   (* Merge regular functions and lambda functions *)
   let num_regular_funcs = List.length ctx'.funcs in
@@ -3964,24 +4878,137 @@ let generate_module ?loader (prog : program) : wasm_module result =
     | _ -> (ctx'.types, all_funcs, exports_with_mem)
   in
 
+  (* #561 global init ordering: one `() -> ()` function per deferred
+     initialiser (each has its own locals), called in declaration order by
+     a runner. They are appended after every other function, so no
+     existing index moves.
+
+     The runner is not the wasm start function: that runs inside
+     instantiation, before a host has bound the exported memory, so an
+     initialiser that prints (fd_write reads memory) would fail the whole
+     load. Each export is instead a thunk that calls the runner, then the
+     function itself. Calls inside the module go to the function, not the
+     thunk, so an initialiser that calls a `pub fn` does not re-enter the
+     runner.
+
+     The guard global is 0 before, 1 while, and 2 after the initialisers
+     run. Finding it at 1 on entry means a previous run trapped part-way
+     (or a host callback re-entered during initialisation): the runner
+     traps rather than let the export run with globals still zeroed, and
+     it never replays an initialiser that completed. A failed module
+     initialisation stays failed, as an ES module whose evaluation threw
+     does. *)
+  let (final_types, final_funcs, final_globals, final_exports, thunk_annots) =
+    match List.rev ctx'.global_inits with
+    | [] -> (final_types, final_funcs, ctx'.globals, final_exports, [])
+    | inits ->
+      let void_ft = { ft_params = []; ft_results = [] } in
+      let (void_idx, types) = intern_func_type final_types void_ft in
+      let base = import_offset + List.length final_funcs in
+      let guard = List.length ctx'.globals in
+      let init_funcs = List.map (fun (gidx, code, vts, _) ->
+          { f_type = void_idx; f_locals = rle_locals vts;
+            f_body = code @ [GlobalSet gidx] }) inits in
+      let runner_idx = base + List.length inits in
+      let runner = {
+        f_type = void_idx; f_locals = [];
+        f_body = [GlobalGet guard; I32Const 2l; I32Eq; BrIf 0;
+                  GlobalGet guard; If (BtEmpty, [Unreachable], []);
+                  I32Const 1l; GlobalSet guard]
+                 @ List.mapi (fun i _ -> Call (base + i)) inits
+                 @ [I32Const 2l; GlobalSet guard];
+      } in
+      let n_funcs = List.length final_funcs in
+      let exported = List.sort_uniq compare (List.filter_map (fun e ->
+          match e.e_desc with
+          | ExportFunc i when i >= import_offset && i < import_offset + n_funcs ->
+            Some i
+          | _ -> None) final_exports) in
+      let thunk_base = runner_idx + 1 in
+      let thunk_of = List.mapi (fun j i -> (i, thunk_base + j)) exported in
+      let thunks = List.map (fun i ->
+          let f = List.nth final_funcs (i - import_offset) in
+          let ft = List.nth types f.f_type in
+          { f_type = f.f_type; f_locals = [];
+            f_body = Call runner_idx
+                     :: List.mapi (fun p _ -> LocalGet p) ft.ft_params
+                     @ [Call i] }) exported in
+      let exports = List.map (fun e ->
+          match e.e_desc with
+          | ExportFunc i ->
+            (match List.assoc_opt i thunk_of with
+             | Some t -> { e with e_desc = ExportFunc t }
+             | None -> e)
+          | _ -> e) final_exports in
+      (* A thunk carries its function's ownership annotation, so the
+         export interface the verifier reads is unchanged. *)
+      let annots = List.filter_map (fun (fidx, pk, rk) ->
+          Option.map (fun t -> (t, pk, rk)) (List.assoc_opt fidx thunk_of))
+          ctx'.ownership_annots in
+      (types, final_funcs @ init_funcs @ [runner] @ thunks,
+       ctx'.globals @ [{ g_type = I32; g_mutable = true;
+                         g_init = [I32Const 0l] }],
+       exports, annots)
+  in
+
+  (* #643: a module that calls float_to_string gets the shortest-digits
+     printer appended after every other function (so no existing index
+     moves), and its call sites are patched to the printer's index. *)
+  let final_types, final_funcs =
+    let uses_dtoa =
+      List.exists (fun f -> Wasm_dtoa.body_calls_sentinel f.f_body) final_funcs
+    in
+    match uses_dtoa, ctx'.heap_ptr with
+    | true, Some heap ->
+      let base = import_offset + List.length final_funcs in
+      let types = ref final_types in
+      let intern ft =
+        let (idx, ts) = intern_func_type !types ft in
+        types := ts; idx
+      in
+      let helpers = Wasm_dtoa.funcs ~base ~heap ~intern in
+      let patched =
+        List.map (fun f -> { f with f_body = Wasm_dtoa.patch_calls base f.f_body })
+          final_funcs
+      in
+      (!types, patched @ helpers)
+    | _ -> (final_types, final_funcs)
+  in
+
   (* Stage 2: Build [typedwasm.ownership] custom section from collected annotations *)
-  let ownership_payload = build_ownership_section (List.rev ctx'.ownership_annots) in  (* cons-accumulated; restore entry order *)
+  let ownership_payload = build_ownership_section (List.rev ctx'.ownership_annots @ thunk_annots) in  (* cons-accumulated; restore entry order *)
   let custom_sections = if Bytes.length ownership_payload > 0 then
     [("typedwasm.ownership", ownership_payload)]
   else
     []
   in
 
-  Ok {
+  (* Linear-memory layout: place the heap after the last static data
+     segment and size the initial memory to cover it. Done here, after
+     every literal has been laid out, so the heap base is computed from
+     the segments actually emitted rather than assumed. *)
+  let* layout = memory_layout_of_datas ctx'.datas in
+  let final_globals =
+    match ctx'.heap_ptr with
+    | None -> final_globals
+    | Some hidx ->
+      List.mapi (fun i g ->
+          if i = hidx then
+            { g with g_init = [I32Const (Int32.of_int layout.ml_heap_base)] }
+          else g) final_globals
+  in
+  let m = {
     types = final_types;
     funcs = final_funcs;
     tables = tables;
-    mems = [{ mem_type = { lim_min = 1; lim_max = None } }];  (* 1 page default *)
-    globals = ctx'.globals;
+    mems = [{ mem_type = { lim_min = layout.ml_min_pages; lim_max = None } }];
+    globals = final_globals;
     exports = final_exports;
     imports = ctx'.imports;
     elems = elems;
     datas = List.rev ctx'.datas;  (* Reverse to get original order *)
     start = None;
     custom_sections;
-  }
+  } in
+  let* () = check_memory_layout ?heap_global:ctx'.heap_ptr m in
+  Ok m

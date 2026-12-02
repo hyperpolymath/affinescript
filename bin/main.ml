@@ -173,17 +173,23 @@ let parse_file (face : Affinescript.Face.face) path =
         Affinescript.Span.pp_short span msg;
       `Error (false, "Parse error")
 
-(** Build a loader rooted at the source file's directory.  The historical
-    CLI used the process CWD as [current_dir], so compiling `src/Main.affine`
-    could not find a sibling `src/Helper.affine` even though the module
-    loader already supported relative sibling paths (#642). *)
-let loader_config_for_file path =
-  let absolute_path =
-    if Filename.is_relative path then Filename.concat (Sys.getcwd ()) path
-    else path
+(** Build the loader for a source file: rooted at its package root when its
+    `module` declaration matches its directories, with its own directory
+    still searchable (#642).  See [Module_loader.config_for_file]. *)
+let loader_config_for_file ?prog path =
+  let mod_path =
+    Option.bind prog (fun (p : Affinescript.Ast.program) ->
+      Option.map (List.map (fun (id : Affinescript.Ast.ident) -> id.name))
+        p.prog_module)
   in
-  let config = Affinescript.Module_loader.default_config () in
-  { config with current_dir = Filename.dirname absolute_path }
+  Affinescript.Module_loader.config_for_file ~file_path:path mod_path
+
+(* Auto-call `main` only when the root program declares it
+   (Module_loader.declares_main). *)
+let lookup_root_main (prog : Affinescript.Ast.program) env =
+  if Affinescript.Module_loader.declares_main prog
+  then Affinescript.Value.lookup_env "main" env
+  else Error (Affinescript.Value.UnboundVariable "main")
 
 (** Type-check a file.  With [--json], emits a structured diagnostic
     report on stderr. *)
@@ -196,7 +202,7 @@ let check_file face json path =
     let resolve_refs = ref [] in
     begin try
       let prog = parse_with_face face path in
-      let loader_config = loader_config_for_file path in
+      let loader_config = loader_config_for_file ~prog path in
       let loader = Affinescript.Module_loader.create loader_config in
       (match Affinescript.Resolve.resolve_program_with_loader prog loader with
       | Error (e, span) ->
@@ -244,7 +250,7 @@ let check_file face json path =
   end else begin
     try
       let prog = parse_with_face face path in
-      let loader_config = loader_config_for_file path in
+      let loader_config = loader_config_for_file ~prog path in
       let loader = Affinescript.Module_loader.create loader_config in
       (match Affinescript.Resolve.resolve_program_with_loader prog loader with
       | Error (e, _span) ->
@@ -294,32 +300,32 @@ let eval_file face json path =
     let add d = diags := d :: !diags in
     begin try
       let prog = parse_with_face face path in
-      let loader_config = loader_config_for_file path in
+      let loader_config = loader_config_for_file ~prog path in
       let loader = Affinescript.Module_loader.create loader_config in
       (match Affinescript.Resolve.resolve_program_with_loader prog loader with
       | Error (e, span) ->
         add (Affinescript.Json_output.of_resolve_error e span)
       | Ok (resolve_ctx, type_ctx) ->
-        let type_ctx = { type_ctx with symbols = resolve_ctx.symbols } in
-        (* Register builtins (print, int_to_string, tea_run, etc.) before type-checking *)
-        Affinescript.Typecheck.register_builtins type_ctx;
-        (match List.fold_left (fun acc decl ->
-          match acc with
-          | Error _ as e -> e
-          | Ok () -> Affinescript.Typecheck.check_decl type_ctx decl
-        ) (Ok ()) prog.prog_decls with
+        (* The same type-checking entry as `check` and `compile` (#833). `eval`
+           used to fold [Typecheck.check_decl] itself, without the pass that
+           pre-registers every top-level signature, so it rejected forward
+           and mutual references that `compile` accepts. *)
+        (match Affinescript.Typecheck.check_program
+                 ~import_types:type_ctx.Affinescript.Typecheck.name_types
+                 resolve_ctx.symbols prog with
         | Error e ->
           add (Affinescript.Json_output.of_type_error e)
-        | Ok () ->
+        | Ok _type_ctx ->
           (* Stage 1: QTT quantity enforcement *)
           (match Affinescript.Quantity.check_program_quantities prog with
           | Error (err, span) ->
             add (Affinescript.Json_output.of_quantity_error (err, span))
           | Ok () ->
-            (match Affinescript.Interp.eval_program prog with
+            (match Affinescript.Interp.eval_program
+                     (Affinescript.Module_loader.flatten_imports loader prog) with
             | Ok env ->
               (* Auto-call main() if defined — entry point for TEA apps and scripts *)
-              (match Affinescript.Value.lookup_env "main" env with
+              (match lookup_root_main prog env with
               | Ok main_fn ->
                 (match Affinescript.Interp.apply_function main_fn [] with
                 | Ok _ -> ()
@@ -332,12 +338,14 @@ let eval_file face json path =
       add (Affinescript.Json_output.of_lexer_error msg pos path)
     | Affinescript.Parse_driver.Parse_error (msg, span) ->
       add (Affinescript.Json_output.of_parse_error msg span)
+    | Affinescript.Module_loader.Flatten_error e ->
+      add (Affinescript.Json_output.of_flatten_error e path)
     end;
     json_finish (List.rev !diags)
   end else begin
     try
       let prog = parse_with_face face path in
-      let loader_config = loader_config_for_file path in
+      let loader_config = loader_config_for_file ~prog path in
       let loader = Affinescript.Module_loader.create loader_config in
       (match Affinescript.Resolve.resolve_program_with_loader prog loader with
       | Error (e, _span) ->
@@ -345,19 +353,18 @@ let eval_file face json path =
           (Affinescript.Face.format_resolve_error face e);
         `Error (false, "Resolution error")
       | Ok (resolve_ctx, type_ctx) ->
-        let type_ctx = { type_ctx with symbols = resolve_ctx.symbols } in
-        (* Register builtins (print, int_to_string, tea_run, etc.) before type-checking *)
-        Affinescript.Typecheck.register_builtins type_ctx;
-        (match List.fold_left (fun acc decl ->
-          match acc with
-          | Error _ as e -> e
-          | Ok () -> Affinescript.Typecheck.check_decl type_ctx decl
-        ) (Ok ()) prog.prog_decls with
+        (* The same type-checking entry as `check` and `compile` (#833). `eval`
+           used to fold [Typecheck.check_decl] itself, without the pass that
+           pre-registers every top-level signature, so it rejected forward
+           and mutual references that `compile` accepts. *)
+        (match Affinescript.Typecheck.check_program
+                 ~import_types:type_ctx.Affinescript.Typecheck.name_types
+                 resolve_ctx.symbols prog with
         | Error e ->
           Format.eprintf "@[<v>%s@]@."
             (Affinescript.Face.format_type_error face e);
           `Error (false, "Type error")
-        | Ok () ->
+        | Ok _type_ctx ->
           (* Stage 1: QTT quantity enforcement *)
           (match Affinescript.Quantity.check_program_quantities prog with
           | Error (err, _span) ->
@@ -365,10 +372,11 @@ let eval_file face json path =
               (Affinescript.Face.format_quantity_error face err);
             `Error (false, "Quantity error")
           | Ok () ->
-            (match Affinescript.Interp.eval_program prog with
+            (match Affinescript.Interp.eval_program
+                     (Affinescript.Module_loader.flatten_imports loader prog) with
             | Ok env ->
               (* Auto-call main() if defined — entry point for TEA apps and scripts *)
-              (match Affinescript.Value.lookup_env "main" env with
+              (match lookup_root_main prog env with
               | Ok main_fn ->
                 (match Affinescript.Interp.apply_function main_fn [] with
                 | Ok _ -> `Ok ()
@@ -392,6 +400,10 @@ let eval_file face json path =
         Format.eprintf "@[<v>%a: parse error: %s@]@."
           Affinescript.Span.pp_short span msg;
         `Error (false, "Parse error")
+    | Affinescript.Module_loader.Flatten_error e ->
+        Format.eprintf "@[<v>%s: %s@]@." path
+          (Affinescript.Module_loader.flatten_error_message e);
+        `Error (false, "Import error")
   end
 
 (** Generate the AffineScript TEA bridge Wasm module.
@@ -608,7 +620,7 @@ let compile_file face json wasm_gc vscode_ext vscode_adapter vscode_no_lc
     let add d = diags := d :: !diags in
     begin try
       let prog = parse_with_face face path in
-      let loader_config = loader_config_for_file path in
+      let loader_config = loader_config_for_file ~prog path in
       let loader = Affinescript.Module_loader.create loader_config in
       (match Affinescript.Resolve.resolve_program_with_loader prog loader with
       | Error (e, span) ->
@@ -859,12 +871,14 @@ let compile_file face json wasm_gc vscode_ext vscode_adapter vscode_no_lc
       add (Affinescript.Json_output.of_lexer_error msg pos path)
     | Affinescript.Parse_driver.Parse_error (msg, span) ->
       add (Affinescript.Json_output.of_parse_error msg span)
+    | Affinescript.Module_loader.Flatten_error e ->
+      add (Affinescript.Json_output.of_flatten_error e path)
     end;
     json_finish (List.rev !diags)
   end else begin
     try
       let prog = parse_with_face face path in
-      let loader_config = loader_config_for_file path in
+      let loader_config = loader_config_for_file ~prog path in
       let loader = Affinescript.Module_loader.create loader_config in
       (match Affinescript.Resolve.resolve_program_with_loader prog loader with
       | Error (e, _span) ->
@@ -1142,6 +1156,10 @@ let compile_file face json wasm_gc vscode_ext vscode_adapter vscode_no_lc
         Format.eprintf "@[<v>%a: parse error: %s@]@."
           Affinescript.Span.pp_short span msg;
         `Error (false, "Parse error")
+    | Affinescript.Module_loader.Flatten_error e ->
+        Format.eprintf "@[<v>%s: %s@]@." path
+          (Affinescript.Module_loader.flatten_error_message e);
+        `Error (false, "Import error")
   end
 
 (** Format a file.  Only canonical face is supported — non-canonical face
@@ -1187,7 +1205,7 @@ let lint_file face json path =
     let add d = diags := d :: !diags in
     begin try
       let prog = parse_with_face face path in
-      let loader_config = loader_config_for_file path in
+      let loader_config = loader_config_for_file ~prog path in
       let loader = Affinescript.Module_loader.create loader_config in
       (match Affinescript.Resolve.resolve_program_with_loader prog loader with
       | Error (e, span) ->
@@ -1207,7 +1225,7 @@ let lint_file face json path =
   end else begin
     try
       let prog = parse_with_face face path in
-      let loader_config = loader_config_for_file path in
+      let loader_config = loader_config_for_file ~prog path in
       let loader = Affinescript.Module_loader.create loader_config in
       (match Affinescript.Resolve.resolve_program_with_loader prog loader with
       | Error (e, _span) ->
@@ -1246,7 +1264,7 @@ let compile_to_wasm_module face path
   : (Affinescript.Wasm.wasm_module, string) Result.t =
   try
     let prog = parse_with_face face path in
-    let loader_config = loader_config_for_file path in
+    let loader_config = loader_config_for_file ~prog path in
     let loader = Affinescript.Module_loader.create loader_config in
     match Affinescript.Resolve.resolve_program_with_loader prog loader with
     | Error (e, _span) ->
@@ -1310,7 +1328,7 @@ let verify_file face path =
   let face = resolve_face face path in
   try
     let prog = parse_with_face face path in
-    let loader_config = loader_config_for_file path in
+    let loader_config = loader_config_for_file ~prog path in
     let loader = Affinescript.Module_loader.create loader_config in
     (match Affinescript.Resolve.resolve_program_with_loader prog loader with
     | Error (e, _span) ->
@@ -1862,7 +1880,7 @@ let preview_cafe_cmd =
 let run_pipeline_for_query face path =
   try
     let prog = parse_with_face face path in
-    let loader_config = loader_config_for_file path in
+    let loader_config = loader_config_for_file ~prog path in
     let loader = Affinescript.Module_loader.create loader_config in
     match Affinescript.Resolve.resolve_program_with_loader prog loader with
     | Error (e, _span) ->

@@ -1089,13 +1089,12 @@ let test_empty_match_arm_block_parses () =
        - empty arm, `match` mid-block, no `;`       -> fails AT the match's `}`
        - empty arm, `match` mid-block, with `;`     -> parses
        - non-empty arm, `match` mid-block, no `;`   -> fails at the same place
-     So the empty arm was never the cause: only `if`/`while`/`for` are
+     So the empty arm was never the cause: only `if`/`while`/`for` were
      self-terminating statements (`lib/parser.mly`, `stmt:`), and a `match`
-     that is not a block's final expression is an ordinary expression
-     statement needing its `;`. This case keeps the empty arm *and*
-     terminates the statement, so it asserts #644's actual property rather
-     than the `;`-less shape the grammar has never accepted. The `;` rule
-     itself is pinned by test_match_statement_requires_semicolon below. *)
+     that was not a block's final expression needed its `;`. Since
+     2026-11-26 `match` self-terminates too (owner decision on #644); this
+     case keeps the explicit `;`, which stays legal, and the `;`-less form
+     is pinned by test_match_statement_self_terminates below. *)
   let source = {|module EmptyArm;
                 enum Opt { SomeV(Int), NoneV }
                 pub fn f(o: Opt) -> Int {
@@ -1113,32 +1112,90 @@ let test_empty_match_arm_block_parses () =
   | Lexer.Lexer_error (msg, _) ->
       Alcotest.failf "empty match-arm block should lex: %s" msg
 
-(* The statement-termination rule the #644 repro tripped over, pinned so it
-   stops being folklore. `if`/`while`/`for` end with a `}` and terminate
-   themselves; a `match` in non-final statement position is an expression
-   statement and needs an explicit `;`. If the language decides instead that
-   a `}`-terminated `match` should self-terminate (that is #644's open
-   question — see docs/ON-RAMP.adoc, "Statements and `;`"), then this test is
-   the one to delete, and the positive form belongs next to the #644 case
-   above. *)
-let test_match_statement_requires_semicolon () =
-  let source = {|module NoSemi;
+(* A `}`-terminated `match` self-terminates as a statement, like `if`
+   (#644, owner decision 2026-11-26; docs/ON-RAMP.adoc, "Statements and
+   `;`"). Since the owner ruling of 2026-12-01 a statement `if`/`match`
+   always ends at its `}`, as in Rust; a trailing one is the block's value. *)
+let test_match_statement_self_terminates () =
+  let parse_ok what source =
+    match Parse_driver.parse_string ~file:"<match-stmt>" source with
+    | p -> p
+    | exception Parse_driver.Parse_error (msg, _) ->
+        Alcotest.failf "%s should parse: %s" what msg
+  in
+  let header = {|module M;
                 enum Opt { SomeV(Int), NoneV }
-                pub fn f(o: Opt) -> Int {
+                |} in
+  ignore (parse_ok "the #644 repro" (header ^ {|pub fn f(o: Opt) -> Int {
                   match o {
                     SomeV(v) => { return v; }
                     NoneV => {}
                   }
                   return 0;
-                }|} in
-  match Parse_driver.parse_string ~file:"<match-no-semi>" source with
-  | exception Parse_driver.Parse_error _ -> ()
-  | exception Lexer.Lexer_error _ -> ()
-  | _ ->
-      Alcotest.fail
-        "a mid-block `match` with no trailing `;` parsed; if the grammar was \
-         deliberately extended to make `match` self-terminating, delete this \
-         test and record the decision on #644"
+                }|}));
+  ignore (parse_ok "a match followed by let and an assignment" (header ^ {|pub fn f(o: Opt) -> Int {
+                  let mut n = 0;
+                  match o { SomeV(v) => { n = v; } NoneV => {} }
+                  n = n + 1;
+                  let k = n;
+                  return k;
+                }|}));
+  ignore (parse_ok "a trailing `;` is still accepted" (header ^ {|pub fn f(o: Opt) -> Int {
+                  match o { SomeV(v) => { return v; } NoneV => {} };
+                  return 0;
+                }|}));
+  (* Owner ruling 2026-12-01 (supersedes the #644 continuation rule): a
+     statement `match`/`if` ends at its own `}`, as in Rust, so
+     `match o { .. } - 1;` is two statements: the match, then `-1;`. *)
+  let p = parse_ok "a match followed by `-1;`" (header ^ {|pub fn f(o: Opt) -> Int {
+                  match o { SomeV(v) => v, NoneV => 0 } - 1;
+                  return 0;
+                }|}) in
+  let body_of p =
+    List.find_map
+      (function Ast.TopFn { fd_body = Ast.FnBlock b; _ } -> Some b | _ -> None)
+      p.Ast.prog_decls
+  in
+  let rec strip = function Ast.ExprSpan (e, _) -> strip e | e -> e in
+  (match body_of p with
+   | Some { blk_stmts = Ast.StmtExpr m :: Ast.StmtExpr n :: _; _ } ->
+       (match strip m, strip n with
+        | Ast.ExprMatch _, Ast.ExprUnary (Ast.OpNeg, _) -> ()
+        | _ -> Alcotest.fail "expected a match statement, then a `-1` statement")
+   | _ -> Alcotest.fail "expected two expression statements");
+  (* `if c { .. }` then `(a, b)` on the next line: a statement and a tuple
+     value, never a call on the if's Unit. *)
+  let p = parse_ok "an if followed by a tuple" (header ^ {|pub fn f(t: Int) -> (Int, Int) {
+                  let mut u = t;
+                  if u > 0 { u = 1; }
+                  (u, 2)
+                }|}) in
+  (match body_of p with
+   | Some { blk_stmts = [ _; Ast.StmtExpr i ]; blk_expr = Some t } ->
+       (match strip i, strip t with
+        | Ast.ExprIf _, Ast.ExprTuple _ -> ()
+        | _ -> Alcotest.fail "expected an if statement and a tuple value")
+   | _ -> Alcotest.fail "expected let, if statement, tuple value");
+  (* A trailing `if`/`match` without `;` is still the block's value. *)
+  let tail what src =
+    match body_of (parse_ok what (header ^ src)) with
+    | Some { blk_expr = Some e; _ } ->
+        (match strip e with
+         | Ast.ExprIf _ | Ast.ExprMatch _ -> ()
+         | _ -> Alcotest.failf "%s: the value should be the if/match" what)
+    | _ -> Alcotest.failf "%s: the block should have a value" what
+  in
+  tail "a trailing if is the value" {|pub fn f(c: Bool) -> Int {
+                  let x = 1;
+                  if c { x } else { 2 }
+                }|};
+  tail "a trailing match is the value" {|pub fn f(o: Opt) -> Int {
+                  let x = 1;
+                  match o { SomeV(v) => v, NoneV => x }
+                }|};
+  tail "a lone match is the value" {|pub fn f(o: Opt) -> Int {
+                  match o { SomeV(v) => v, NoneV => 0 }
+                }|}
 
 let error_tests = [
   Alcotest.test_case "bad syntax" `Quick test_error_parse_bad_syntax;
@@ -1148,8 +1205,8 @@ let error_tests = [
     test_total_is_valid_binding_name;
   Alcotest.test_case "empty match arm block parses (#644)" `Quick
     test_empty_match_arm_block_parses;
-  Alcotest.test_case "mid-block `match` needs its `;` (#644 repro)" `Quick
-    test_match_statement_requires_semicolon;
+  Alcotest.test_case "statement if/match end at their `}` (Rust rule)" `Quick
+    test_match_statement_self_terminates;
 ]
 
 (* ============================================================================
@@ -2032,8 +2089,10 @@ let require_symbol symbols refs line col =
 (** hover — definition span resolves to its own name. *)
 let test_hover_def_span () =
   let (symbols, refs) = pipeline_for_hover (fixture "arithmetic.affine") in
-  (* `fn add(…)` — name span starts at line 5, col 1. *)
-  let sym = require_symbol symbols refs 5 1 in
+  (* `fn add(…)` — the name `add` starts at line 5, col 4. (This used to
+     read col 1, which only matched because every token span was shifted one
+     token early; fixed in #771.) *)
+  let sym = require_symbol symbols refs 5 4 in
   Alcotest.(check string) "hovered name is 'add'" "add" sym.Symbol.sym_name;
   Alcotest.(check string) "kind is function"
     "function" (Json_output.symbol_kind_to_string sym.sym_kind)
@@ -2041,8 +2100,9 @@ let test_hover_def_span () =
 (** hover — use-site reference resolves to the defining symbol. *)
 let test_hover_use_site () =
   let (symbols, refs) = pipeline_for_hover (fixture "full_pipeline.affine") in
-  (* `Circle` is used at line 33, col 14 (verified above). *)
-  let sym = require_symbol symbols refs 33 14 in
+  (* `Circle` is used at line 33, col 16: `  let circle = Circle(5);`.
+     (Previously col 14 — the `=` — under the one-token-early spans, #771.) *)
+  let sym = require_symbol symbols refs 33 16 in
   Alcotest.(check string) "use-site resolves to 'Circle'" "Circle" sym.Symbol.sym_name
 
 (** hover — off-document position returns None without crashing. *)
@@ -2054,7 +2114,7 @@ let test_hover_not_found () =
 (** goto-def — JSON output is well-formed (has "found" and "file"). *)
 let test_goto_def_json () =
   let (symbols, refs) = pipeline_for_hover (fixture "arithmetic.affine") in
-  let sym_opt = Json_output.find_symbol_at symbols refs 5 3 in
+  let sym_opt = Json_output.find_symbol_at symbols refs 5 4 in
   let json = match sym_opt with
     | Some sym -> Json_output.goto_def_to_json sym
     | None     -> Json_output.not_found_json
@@ -4417,6 +4477,452 @@ let string_contains s sub =
   let rec go i = i + m <= n && (String.sub s i m = sub || go (i + 1)) in
   go 0
 
+
+(* ---- #560 (codegen wall 1): `slice` on String, `show` on Int / Bool ----
+
+   Both builtins are polymorphic, so core WASM cannot lower them untyped.
+   The typechecker records each call (poly_builtin_sites) and
+   Typecheck.elaborate_string_concat rewrites it to a monomorphic op. The
+   interpreter cases pin the oracle; tests/codegen/string_slice.affine is the
+   wasm-side parity fixture for the same values. *)
+
+let test_slice560_interp_plain () =
+  Alcotest.(check int) "slice(\"hello world\",1,4) == \"ell\"" 1
+    (eval_int_fn "fn f() -> Int { if slice(\"hello world\", 1, 4) == \"ell\" { 1 } else { 0 } }")
+
+let test_slice560_interp_negative () =
+  Alcotest.(check int) "slice(s,-5,99) == \"world\"" 1
+    (eval_int_fn "fn f() -> Int { if slice(\"hello world\", -5, 99) == \"world\" { 1 } else { 0 } }")
+
+let test_slice560_interp_empty () =
+  Alcotest.(check int) "slice(s,7,2) is empty" 0
+    (eval_int_fn "fn f() -> Int { string_length(slice(\"hello world\", 7, 2)) }")
+
+let test_slice560_interp_both_negative () =
+  Alcotest.(check int) "slice(s,-99,-6) == \"hello\"" 1
+    (eval_int_fn "fn f() -> Int { if slice(\"hello world\", -99, -6) == \"hello\" { 1 } else { 0 } }")
+
+(* frontend -> elaborate -> core-WASM codegen, from source text *)
+let wasm_of_source src =
+  let prog = Parse_driver.parse_string ~file:"<560>" src in
+  match resolve_program prog with
+  | Error e -> Error e
+  | Ok (resolve_ctx, _) ->
+    match typecheck_program resolve_ctx.symbols prog with
+    | Error e -> Error e
+    | Ok _ -> wasm_codegen (Typecheck.elaborate_string_concat prog)
+
+let test_slice560_wasm_lowers () =
+  match wasm_of_source
+          "fn f(s: String) -> Int { string_length(slice(s, 1, 3)) + \
+           string_length(show(7)) + string_length(show(true)) }" with
+  | Ok _ -> ()
+  | Error msg -> Alcotest.failf "slice/show should lower to wasm: %s" msg
+
+let test_show560_float_named_error () =
+  match wasm_of_source "fn f() -> Int { string_length(show(1.5)) }" with
+  | Ok _ -> Alcotest.fail "show on Float must not compile silently to wasm"
+  | Error msg when string_contains msg "show on Float" -> ()
+  | Error msg -> Alcotest.failf "expected the named show-on-Float error, got: %s" msg
+
+let test_show560_user_defined_wins () =
+  match wasm_of_source
+          "fn show(x: Float) -> String { \"n\" }\n\
+           fn f() -> Int { string_length(show(1.5)) }" with
+  | Ok _ -> ()
+  | Error msg -> Alcotest.failf "a user-defined `show` must still be called: %s" msg
+
+let slice560_tests = [
+  Alcotest.test_case "interp: plain slice" `Quick test_slice560_interp_plain;
+  Alcotest.test_case "interp: negative lo, hi clamped" `Quick test_slice560_interp_negative;
+  Alcotest.test_case "interp: hi < lo -> empty" `Quick test_slice560_interp_empty;
+  Alcotest.test_case "interp: both negative" `Quick test_slice560_interp_both_negative;
+  Alcotest.test_case "wasm: slice/show lower after elaboration" `Quick test_slice560_wasm_lowers;
+  Alcotest.test_case "wasm: show on Float is a named error" `Quick test_show560_float_named_error;
+  Alcotest.test_case "wasm: user-defined show is not rewritten" `Quick test_show560_user_defined_wins;
+]
+(* #561 — effect wall on core WASM: module-level mutable state. The
+   qualified host-call half (`use Console; Console.log(..)`) needs the
+   stdlib loader and is pinned by tests/codegen/module_state.{affine,mjs}. *)
+let test_modmut561_write_is_global_set () =
+  match wasm_of_source
+          "const mut counter: Int = 0;\n\
+           fn bump() -> Int { counter = counter + 1; counter += 2; counter }" with
+  | Error msg -> Alcotest.failf "a write to `const mut` should lower: %s" msg
+  | Ok m ->
+    let open Wasm in
+    Alcotest.(check bool) "a mutable global is declared" true
+      (List.exists (fun g -> g.g_mutable && g.g_type = I32) m.globals);
+    let sets = List.concat_map (fun f ->
+        List.filter (function GlobalSet _ -> true | _ -> false) f.f_body)
+        m.funcs in
+    Alcotest.(check int) "both writes are global.set" 2 (List.length sets)
+
+let test_modmut561_float_const_is_f64 () =
+  match wasm_of_source "const scale: Float = 1.5;\nfn f() -> Int { 1 }" with
+  | Error msg -> Alcotest.failf "a Float const should compile: %s" msg
+  | Ok m ->
+    let open Wasm in
+    Alcotest.(check bool) "the Float const is an f64 global" true
+      (List.exists (fun g -> g.g_type = F64 && not g.g_mutable) m.globals)
+
+let test_modmut561_immutable_write_rejected () =
+  match wasm_of_source
+          "const limit: Int = 3;\nfn f() -> Int { limit = 4; limit }" with
+  | Ok _ -> Alcotest.fail "a write to an immutable const must not compile"
+  | Error _ -> ()
+
+let test_modmut561_fn_valued_const_call_rejected () =
+  (* Consts are registered under a negative global sentinel; calling one
+     emitted `call` with that negative index, an invalid module. *)
+  match wasm_of_source
+          "const handler: fn(Int) -> Int = fn(x: Int) -> Int { x + 1 };\n\
+           pub fn main() -> Int { handler(41) }" with
+  | Ok _ -> Alcotest.fail "a call to a function-valued const must not compile"
+  | Error msg ->
+    Alcotest.(check bool) "names the const" true
+      (string_contains msg "handler")
+
+let test_modmut561_mut_record_reordered_assign_rejected () =
+  (* A record global's field offsets are fixed at its declaration; a
+     replacement literal in another field order stored `right` at offset 0
+     while every read loaded it at 4 (main() returned 7, not 9). *)
+  match wasm_of_source
+          "const mut config: {left: Int, right: Int} = #{ left: 1, right: 2 };\n\
+           pub fn main() -> Int {\n\
+           \  config = #{ right: 9, left: 7 };\n\
+           \  config.right\n\
+           }" with
+  | Ok _ -> Alcotest.fail "a reordered record replacement must not compile"
+  | Error msg ->
+    Alcotest.(check bool) "names the global" true
+      (string_contains msg "config")
+
+let test_modmut561_mut_record_if_branch_reordered_rejected () =
+  (* The check covers every value the RHS can produce, not just a direct
+     literal: a reordered literal in an `if` branch is rejected too. *)
+  match wasm_of_source
+          "const mut config: {left: Int, right: Int} = #{ left: 1, right: 2 };\n\
+           pub fn choose(flag: Bool) -> Int {\n\
+           \  config = if flag { #{ left: 7, right: 9 } } else { #{ right: 8, left: 6 } };\n\
+           \  config.right\n\
+           }" with
+  | Ok _ -> Alcotest.fail "a reordered literal in an if branch must not compile"
+  | Error msg ->
+    Alcotest.(check bool) "names the global" true
+      (string_contains msg "config")
+
+let test_modmut561_mut_record_block_local_shadow_rejected () =
+  (* A block-local `let config` shadows the global; the tail `config` is
+     that local (a reordered literal), not the global, so `read()` in
+     another function would load `right` at the wrong offset. *)
+  match wasm_of_source
+          "const mut config: {left: Int, right: Int} = #{ left: 1, right: 2 };\n\
+           pub fn update() -> Int {\n\
+           \  config = { let config = #{ right: 9, left: 7 }; config };\n\
+           \  0\n\
+           }\n\
+           pub fn read() -> Int { config.right }" with
+  | Ok _ -> Alcotest.fail "a block-local shadowing replacement must not compile"
+  | Error msg ->
+    Alcotest.(check bool) "names the global" true
+      (string_contains msg "config")
+
+let test_modmut561_mut_record_reassigned_local_rejected () =
+  (* A local's tracked layout is its first literal's; reassigning it in
+     another order left that layout stale, so `config = replacement` was
+     accepted and `read()` loaded `right` at the wrong offset. *)
+  match wasm_of_source
+          "const mut config: {left: Int, right: Int} = #{ left: 1, right: 2 };\n\
+           pub fn update() -> Int {\n\
+           \  let mut replacement = #{ left: 1, right: 2 };\n\
+           \  replacement = #{ right: 9, left: 7 };\n\
+           \  config = replacement;\n\
+           \  0\n\
+           }\n\
+           pub fn read() -> Int { config.right }" with
+  | Ok _ -> Alcotest.fail "a variable replacement must not compile"
+  | Error msg ->
+    Alcotest.(check bool) "names the global" true
+      (string_contains msg "config")
+
+let test_modmut561_mut_record_same_order_assign_ok () =
+  match wasm_of_source
+          "const mut config: {left: Int, right: Int} = #{ left: 1, right: 2 };\n\
+           pub fn main() -> Int {\n\
+           \  config = #{ left: 7, right: 9 };\n\
+           \  config.right\n\
+           }" with
+  | Error msg -> Alcotest.failf "a same-order replacement should compile: %s" msg
+  | Ok _ -> ()
+
+let test_modmut561_named_record_const_reordered_rejected () =
+  (* A record literal is stored in its source field order, but a read
+     through a `Config` parameter uses the type's declared order: passing
+     this const to `read` returned 1, not 2. *)
+  match wasm_of_source
+          "type Config = { left: Int, right: Int };\n\
+           const config: Config = #{ right: 2, left: 1 };\n\
+           fn read(c: Config) -> Int { c.right }\n\
+           pub fn main() -> Int { read(config) }" with
+  | Ok _ -> Alcotest.fail "a reordered literal for a named record const must not compile"
+  | Error msg ->
+    Alcotest.(check bool) "names the const" true (string_contains msg "config");
+    Alcotest.(check bool) "names the type" true (string_contains msg "Config")
+
+let test_modmut561_named_record_const_before_type_rejected () =
+  (* The check must not depend on the type being declared first. *)
+  match wasm_of_source
+          "const config: Config = #{ right: 2, left: 1 };\n\
+           type Config = { left: Int, right: Int };\n\
+           fn read(c: Config) -> Int { c.right }\n\
+           pub fn main() -> Int { read(config) }" with
+  | Ok _ -> Alcotest.fail "a reordered literal must not compile when the type comes later"
+  | Error msg ->
+    Alcotest.(check bool) "names the const" true (string_contains msg "config")
+
+let test_modmut561_named_record_const_declared_order_ok () =
+  match wasm_of_source
+          "type Config = { left: Int, right: Int };\n\
+           const config: Config = #{ left: 1, right: 2 };\n\
+           fn read(c: Config) -> Int { c.right }\n\
+           pub fn main() -> Int { read(config) }" with
+  | Error msg -> Alcotest.failf "a declared-order named record const should compile: %s" msg
+  | Ok _ -> ()
+
+let test_modmut561_const_init_return_rejected () =
+  (* A deferred initialiser is a void helper ending in `global.set`; an
+     unscoped `return` exited before the store, so `main()` returned 0. *)
+  match wasm_of_source
+          "const value: Int = { return 7; };\n\
+           pub fn main() -> Int { value }" with
+  | Ok _ -> Alcotest.fail "a `return` in a const initialiser must not compile"
+  | Error msg ->
+    Alcotest.(check bool) "names the const" true (string_contains msg "value")
+
+let test_modmut561_const_lambda_return_ok () =
+  (* A lambda's own `return` stays inside the lambda and is allowed. *)
+  match wasm_of_source
+          "const f: fn(Int) -> Int = |x| { return x + 1; };\n\
+           pub fn main() -> Int { 0 }" with
+  | Error msg -> Alcotest.failf "a lambda's return in a const should compile: %s" msg
+  | Ok _ -> ()
+
+let test_modmut561_imported_float_arith_const_rejected () =
+  (* The imported initialiser skips the defining module's Float
+     elaboration, so `1.0 + 0.5` lowered to i32.add over f64 constants. *)
+  match compile_fixture_to_wasm (fixture "float_sum_caller.affine") with
+  | Ok _ -> Alcotest.fail "an imported arithmetic Float const must not compile"
+  | Error msg ->
+    Alcotest.(check bool) "names the const" true
+      (string_contains msg "blended")
+
+let test_modmut561_deferred_init_runs_from_exports () =
+  (* A non-constant initialiser is not a valid wasm global init; it is
+     zero-initialised and set by an init runner that every exported
+     function calls first. Not the wasm start function: that runs before
+     a host has bound memory. *)
+  match wasm_of_source
+          "fn seed() -> Int { 7 }\nconst mut acc: Int = seed() + 3;\n\
+           pub fn f() -> Int { acc }" with
+  | Error msg -> Alcotest.failf "a call-initialised const should compile: %s" msg
+  | Ok m ->
+    let open Wasm in
+    Alcotest.(check bool) "no wasm start function" true (m.start = None);
+    let n_imports = List.length (List.filter (fun i ->
+        match i.i_desc with ImportFunc _ -> true | _ -> false) m.imports) in
+    let exported = List.filter_map (fun e ->
+        match e.e_desc with
+        | ExportFunc i when i >= n_imports ->
+          Some (List.nth m.funcs (i - n_imports))
+        | _ -> None) m.exports in
+    Alcotest.(check bool) "there are exported functions" true (exported <> []);
+    Alcotest.(check bool) "every export calls the init runner first" true
+      (List.for_all (fun f ->
+           match f.f_body with Call _ :: _ -> true | _ -> false) exported);
+    (* Guard: 2 = done (return), 1 = a run that did not finish (trap),
+       else mark running, run the initialisers, mark done. *)
+    Alcotest.(check bool) "the runner is guarded (done / failed / running)" true
+      (List.exists (fun f ->
+           match f.f_body with
+           | GlobalGet g :: I32Const 2l :: I32Eq :: BrIf 0
+             :: GlobalGet g1 :: If (BtEmpty, [Unreachable], [])
+             :: I32Const 1l :: GlobalSet g2 :: rest ->
+             g = g1 && g = g2
+             && (match List.rev rest with
+                 | GlobalSet g3 :: I32Const 2l :: _ -> g = g3
+                 | _ -> false)
+           | _ -> false) m.funcs);
+    (* The export is a thunk; `f` itself (called from inside the module)
+       does not call the runner, so an initialiser calling a pub fn does
+       not re-enter it. *)
+    Alcotest.(check bool) "each export thunk calls a function that skips the runner" true
+      (List.for_all (fun thunk ->
+           match thunk.f_body, List.rev thunk.f_body with
+           | Call runner :: _, Call target :: _ when target >= n_imports ->
+             (match (List.nth m.funcs (target - n_imports)).f_body with
+              | Call r :: _ -> r <> runner
+              | _ -> true)
+           | _ -> false) exported)
+
+let test_modmut561_record_const_field_offset () =
+  (* A record const is a pointer global; `c.right` must load at offset 4. *)
+  match wasm_of_source
+          "const config: { left: Int, right: Int } = #{ left: 1, right: 2 };\n\
+           pub fn f() -> Int { config.right }" with
+  | Error msg -> Alcotest.failf "a record const should compile: %s" msg
+  | Ok m ->
+    let open Wasm in
+    Alcotest.(check bool) "the field load is at offset 4" true
+      (List.exists (fun f -> List.mem (I32Load (2, 4)) f.f_body) m.funcs)
+
+let test_modmut561_imported_float_fn_result () =
+  (* `let r = FloatRates.sample()` must declare r f64: the imported
+     function's result type is registered under its alias. *)
+  match compile_fixture_to_wasm (fixture "float_fn_caller.affine") with
+  | Error e -> Alcotest.failf "a qualified Float call should compile: %s" e
+  | Ok m ->
+    let open Wasm in
+    Alcotest.(check bool) "the let binding the call is f64" true
+      (List.exists (fun f ->
+           List.exists (fun l -> l.l_type = F64) f.f_locals) m.funcs)
+
+let test_modmut561_float_global_compound_is_f64 () =
+  match wasm_of_source
+          "const mut ratio: Float = 1.0;\n\
+           fn f() -> Int { ratio += 0.5; ratio *= 2.0; 0 }" with
+  | Error msg -> Alcotest.failf "Float compound assignment should lower: %s" msg
+  | Ok m ->
+    let open Wasm in
+    let body = List.concat_map (fun f -> f.f_body) m.funcs in
+    Alcotest.(check bool) "f64.add and f64.mul, not the i32 ops" true
+      (List.mem F64Add body && List.mem F64Mul body
+       && not (List.mem I32Add body) && not (List.mem I32Mul body))
+
+let test_modmut561_float_global_read_into_let () =
+  (* `let x = scale` must declare x as f64, or local.set fails validation. *)
+  match wasm_of_source
+          "const scale: Float = 1.5;\nfn f() -> Float { let x = scale; x }" with
+  | Error msg -> Alcotest.failf "a Float const read should compile: %s" msg
+  | Ok m ->
+    let open Wasm in
+    Alcotest.(check bool) "the let-bound local is f64" true
+      (List.exists (fun f ->
+           List.exists (fun l -> l.l_type = F64) f.f_locals) m.funcs)
+
+let test_modmut561_float_global_same_name_let () =
+  (* `let scale = scale` must infer the f64 global before the new local
+     shadows it. *)
+  match wasm_of_source
+          "const scale: Float = 1.5;\nfn f() -> Float { let scale = scale; scale }" with
+  | Error msg -> Alcotest.failf "a same-name Float let should compile: %s" msg
+  | Ok m ->
+    let open Wasm in
+    Alcotest.(check bool) "the shadowing local is f64" true
+      (List.exists (fun f ->
+           List.exists (fun l -> l.l_type = F64) f.f_locals) m.funcs)
+
+let test_modmut561_imported_float_const () =
+  match compile_fixture_to_wasm (fixture "float_const_caller.affine") with
+  | Error e -> Alcotest.failf "an imported Float const should compile: %s" e
+  | Ok m ->
+    let open Wasm in
+    Alcotest.(check bool) "the imported const is an immutable f64 global" true
+      (List.exists (fun g ->
+           g.g_type = F64 && not g.g_mutable
+           && List.exists (function F64Const v -> v = 1.5 | _ -> false) g.g_init)
+         m.globals);
+    Alcotest.(check bool) "the let reading it is f64" true
+      (List.exists (fun f ->
+           List.exists (fun l -> l.l_type = F64) f.f_locals) m.funcs)
+
+(* #822: the #746 Crypto externs have no core-WASM host; a use is a
+   named compile error, not a LinkError at load. An unused import is dropped. *)
+let wasm822 (src : string) : (unit, string) result =
+  let prog = Parse_driver.parse_string ~file:"<t822>" src in
+  let sd = List.find Sys.file_exists [ "stdlib"; "../../../stdlib"; "../../../../stdlib" ] in
+  let loader = Module_loader.create {
+    Module_loader.stdlib_path = sd; search_paths = []; current_dir = sd } in
+  match Codegen.generate_module ~loader prog with
+  | Ok _ -> Ok ()
+  | Error e -> Error (Codegen.show_codegen_error e)
+
+let test_822_wasm_crypto_use_rejected () =
+  match wasm822 "use Crypto::{ sha256 };\n\
+                 pub fn main() -> Int { let d = sha256([1, 2]); len(d) }" with
+  | Ok () -> Alcotest.fail "Crypto.sha256 must not compile on core WASM"
+  | Error msg ->
+    Alcotest.(check bool) "names the function" true
+      (string_contains msg "Crypto.sha256")
+
+let test_822_wasm_crypto_unused_import_ok () =
+  match wasm822 "use Crypto::{ sha256 };\npub fn main() -> Int { 1 }" with
+  | Error msg -> Alcotest.failf "an unused Crypto import should compile: %s" msg
+  | Ok () -> ()
+
+(* #815: `use Mod;` imports only names that bind to Mod, not parameters. *)
+let imports815 (src : string) : string list =
+  let prog = Resolve.lower_qualified_value_paths
+      (Parse_driver.parse_string ~file:"<t815>" src) in
+  let stdlib_dir = List.find Sys.file_exists [
+    "stdlib"; "../../../stdlib"; "../../../../stdlib" ] in
+  let loader = Module_loader.create {
+    Module_loader.stdlib_path = stdlib_dir; search_paths = [];
+    current_dir = stdlib_dir } in
+  match Codegen.generate_module ~loader prog with
+  | Error e -> Alcotest.failf "codegen failed: %s" (Codegen.show_codegen_error e)
+  | Ok m -> List.map (fun (i : Wasm.import) -> i.i_module ^ "." ^ i.i_name) m.imports
+
+let test_815_param_is_not_import () =
+  Alcotest.(check bool) "no Console.log import" false
+    (List.mem "Console.log"
+       (imports815 "use Console;\npub fn main(log: Int) -> Int { log }"))
+
+let test_815_qualified_call_imports () =
+  Alcotest.(check bool) "Console.log imported" true
+    (List.mem "Console.log"
+       (imports815 "use Console;\npub fn main(n: Int) -> Int { Console.log(\"x\"); n }"))
+
+let test_815_captured_qualified_call_rejected () =
+  match Resolve.lower_qualified_value_paths
+          (Parse_driver.parse_string ~file:"<t815>"
+             "use Console;\npub fn main(log: Int) -> Int { Console.log(\"x\"); log }") with
+  | _ -> Alcotest.fail "expected a shadowing error"
+  | exception Parse_driver.Parse_error (msg, _) ->
+    Alcotest.(check bool) "names the shadowing local" true
+      (String.length msg > 0
+       && (try ignore (Str.search_forward (Str.regexp_string "shadowed by a local `log`") msg 0); true
+           with Not_found -> false))
+
+let modmut561_tests = [
+  Alcotest.test_case "#822: a Crypto extern use on core WASM is rejected by name" `Quick test_822_wasm_crypto_use_rejected;
+  Alcotest.test_case "#822: an unused Crypto import still compiles" `Quick test_822_wasm_crypto_unused_import_ok;
+  Alcotest.test_case "#815: a parameter named like an import is not imported" `Quick test_815_param_is_not_import;
+  Alcotest.test_case "#815: a qualified Mod.f call keeps its import" `Quick test_815_qualified_call_imports;
+  Alcotest.test_case "#815: a local that captures Mod.f is refused" `Quick test_815_captured_qualified_call_rejected;
+  Alcotest.test_case "wasm: same-name let of a Float const is f64" `Quick test_modmut561_float_global_same_name_let;
+  Alcotest.test_case "wasm: imported Float const is an f64 global" `Quick test_modmut561_imported_float_const;
+  Alcotest.test_case "wasm: record const field loads at its offset" `Quick test_modmut561_record_const_field_offset;
+  Alcotest.test_case "wasm: imported Float fn result binds an f64 local" `Quick test_modmut561_imported_float_fn_result;
+  Alcotest.test_case "wasm: non-constant const init runs from exports" `Quick test_modmut561_deferred_init_runs_from_exports;
+  Alcotest.test_case "wasm: Float global compound assign is f64" `Quick test_modmut561_float_global_compound_is_f64;
+  Alcotest.test_case "wasm: Float const read into a let is f64" `Quick test_modmut561_float_global_read_into_let;
+  Alcotest.test_case "wasm: const mut write is global.set" `Quick test_modmut561_write_is_global_set;
+  Alcotest.test_case "wasm: Float const is an f64 global" `Quick test_modmut561_float_const_is_f64;
+  Alcotest.test_case "wasm: write to an immutable const is rejected" `Quick test_modmut561_immutable_write_rejected;
+  Alcotest.test_case "wasm: calling a function-valued const is rejected" `Quick test_modmut561_fn_valued_const_call_rejected;
+  Alcotest.test_case "wasm: reordered record global replacement is rejected" `Quick test_modmut561_mut_record_reordered_assign_rejected;
+  Alcotest.test_case "wasm: reordered record in an if branch is rejected" `Quick test_modmut561_mut_record_if_branch_reordered_rejected;
+  Alcotest.test_case "wasm: block-local shadowing record replacement is rejected" `Quick test_modmut561_mut_record_block_local_shadow_rejected;
+  Alcotest.test_case "wasm: reassigned-local record replacement is rejected" `Quick test_modmut561_mut_record_reassigned_local_rejected;
+  Alcotest.test_case "wasm: same-order record global replacement compiles" `Quick test_modmut561_mut_record_same_order_assign_ok;
+  Alcotest.test_case "wasm: reordered named-record const literal is rejected" `Quick test_modmut561_named_record_const_reordered_rejected;
+  Alcotest.test_case "wasm: reordered const before its record type is rejected" `Quick test_modmut561_named_record_const_before_type_rejected;
+  Alcotest.test_case "wasm: declared-order named-record const compiles" `Quick test_modmut561_named_record_const_declared_order_ok;
+  Alcotest.test_case "wasm: return in a const initialiser is rejected" `Quick test_modmut561_const_init_return_rejected;
+  Alcotest.test_case "wasm: lambda return in a const compiles" `Quick test_modmut561_const_lambda_return_ok;
+  Alcotest.test_case "wasm: imported arithmetic Float const is rejected" `Quick test_modmut561_imported_float_arith_const_rejected;
+]
 let test_stringwall_concat_guard_rejects_string () =
   let prog = Parse_driver.parse_string ~file:"<stringwall>"
     "fn f() -> Int { string_char_code_at(\"ab\" ++ \"cd\", 0) }" in
@@ -5884,6 +6390,8 @@ let tests =
     ("E2E String-wall slice 1 (indexing)", stringwall_index_tests);
     ("E2E String-wall slice 2 (string_from_char_code)", stringwall_alloc_tests);
     ("E2E String-wall slice 3 (string_sub)", stringwall_sub_tests);
+    ("E2E String-wall #560 (slice, show)", slice560_tests);
+    ("E2E effect wall #561 (module state)", modmut561_tests);
     ("E2E String-wall slice 4 (case-fold)", stringwall_case_tests);
     ("E2E String-wall slice 5 (trim)", stringwall_trim_tests);
     ("E2E String-wall slice 6 (string_find)", stringwall_find_tests);

@@ -35,6 +35,18 @@ let trait_ref_of_type_expr (t : type_expr) : trait_ref =
 (* Fold a non-empty comma-separated braced effect row `{E1, E2, ...}`
    into the binary EffUnion AST.  Right-associated; union is
    order-insensitive downstream so association is immaterial. *)
+
+(* A block from its statements, each paired with "block-like and ended
+   without a semicolon" (see [stmt]). With no trailing expression, a last
+   block-like statement is the block's value: the Rust rule, which keeps
+   `{ ..; if c { a } else { b } }` and `{ match x { .. } }` valued now that a
+   statement `if`/`match` ends at its closing brace. *)
+let block_of_stmts (stmts : (stmt * bool) list) (final : expr option) : block =
+  match final, List.rev stmts with
+  | None, (StmtExpr e, true) :: rest ->
+    { blk_stmts = List.rev_map fst rest; blk_expr = Some e }
+  | _ -> { blk_stmts = List.map fst stmts; blk_expr = final }
+
 let rec effect_union_of_list = function
   | []        -> assert false  (* separated_nonempty_list guarantees >= 1 *)
   | [e]       -> e
@@ -933,6 +945,42 @@ expr_postfix:
                                           et_catch = None; et_finally = None } }
   | e = expr_primary { e }
 
+/* Statements. Defined before [expr_primary] on purpose (owner ruling
+   2026-12-01, superseding the #644 continuation rule). A statement-position
+   `if` or `match` and the expression `if`/`match` reduce on the same
+   lookahead tokens (the six that can continue an expression, and the
+   closing brace of the block), a reduce/reduce conflict that Menhir resolves
+   in favour of the production that appears first. Placing the statement
+   first makes a statement `if`/`match` end at its own closing brace, as in
+   Rust: `if c { .. }` followed by `(a, b)` is two statements, never a call.
+
+   Each production also says whether it is block-like and ended without a
+   semicolon (the [bool]). [block_of_stmts] makes a trailing one the block's
+   value, so a block ending in `if c { a } else { b }` or `match x { .. }`
+   keeps that value, as Rust's trailing expression statement does. */
+stmt:
+  | LET mut_ = MUT? pat = pattern ty = type_annotation? EQ value = expr SEMICOLON
+    { (StmtLet { sl_mut = Option.is_some mut_; sl_quantity = None;
+                 sl_pat = pat; sl_ty = ty; sl_value = value }, false) }
+  | qty_attr = quantity_attr LET mut_ = MUT? pat = pattern ty = type_annotation? EQ value = expr SEMICOLON
+    { (StmtLet { sl_mut = Option.is_some mut_; sl_quantity = Some qty_attr;
+                 sl_pat = pat; sl_ty = ty; sl_value = value }, false) }
+  | LET mut_ = MUT? pat = pattern qty = quantity_b_sugar ty = type_annotation? EQ value = expr SEMICOLON
+    { (StmtLet { sl_mut = Option.is_some mut_; sl_quantity = Some qty;
+                 sl_pat = pat; sl_ty = ty; sl_value = value }, false) }
+  | e = expr SEMICOLON { (StmtExpr e, false) }
+  | IF cond = expr then_blk = block else_part = else_part?
+    { (StmtExpr (ExprIf { ei_cond = cond; ei_then = ExprBlock then_blk; ei_else = else_part }), true) }
+  | MATCH scrutinee = expr LBRACE arms = list(match_arm) RBRACE
+    { (StmtExpr (ExprMatch { em_scrutinee = scrutinee; em_arms = arms }), true) }
+  | lhs = expr_postfix EQ rhs = expr SEMICOLON { (StmtAssign (lhs, AssignEq, rhs), false) }
+  | lhs = expr_postfix PLUSEQ rhs = expr SEMICOLON { (StmtAssign (lhs, AssignAdd, rhs), false) }
+  | lhs = expr_postfix MINUSEQ rhs = expr SEMICOLON { (StmtAssign (lhs, AssignSub, rhs), false) }
+  | lhs = expr_postfix STAREQ rhs = expr SEMICOLON { (StmtAssign (lhs, AssignMul, rhs), false) }
+  | lhs = expr_postfix SLASHEQ rhs = expr SEMICOLON { (StmtAssign (lhs, AssignDiv, rhs), false) }
+  | WHILE cond = expr body = block { (StmtWhile (cond, body), false) }
+  | FOR pat = pattern IN iter = expr body = block { (StmtFor (pat, iter, body), false) }
+
 expr_primary:
   /* Literals */
   | n = INT { ExprLit (LitInt (n, mk_span $startpos $endpos)) }
@@ -1267,38 +1315,17 @@ block:
   | LBRACE RBRACE
     { { blk_stmts = []; blk_expr = None } }
   | LBRACE stmts = nonempty_list(stmt) RBRACE
-    { { blk_stmts = stmts; blk_expr = None } }
+    { block_of_stmts stmts None }
   | LBRACE stmts = nonempty_list(stmt) final = block_terminator RBRACE
-    { { blk_stmts = stmts; blk_expr = Some final } }
+    { block_of_stmts stmts (Some final) }
   | LBRACE stmts = stmt_list_nonempty_trailing_expr RBRACE
-    { { blk_stmts = fst stmts; blk_expr = Some (snd stmts) } }
+    { block_of_stmts (fst stmts) (Some (snd stmts)) }
   | LBRACE e = expr RBRACE
     { { blk_stmts = []; blk_expr = Some e } }
 
 stmt_list_nonempty_trailing_expr:
   | s = stmt rest = stmt_list_nonempty_trailing_expr { (s :: fst rest, snd rest) }
   | s = stmt e = expr { ([s], e) }
-
-stmt:
-  | LET mut_ = MUT? pat = pattern ty = type_annotation? EQ value = expr SEMICOLON
-    { StmtLet { sl_mut = Option.is_some mut_; sl_quantity = None;
-                sl_pat = pat; sl_ty = ty; sl_value = value } }
-  | qty_attr = quantity_attr LET mut_ = MUT? pat = pattern ty = type_annotation? EQ value = expr SEMICOLON
-    { StmtLet { sl_mut = Option.is_some mut_; sl_quantity = Some qty_attr;
-                sl_pat = pat; sl_ty = ty; sl_value = value } }
-  | LET mut_ = MUT? pat = pattern qty = quantity_b_sugar ty = type_annotation? EQ value = expr SEMICOLON
-    { StmtLet { sl_mut = Option.is_some mut_; sl_quantity = Some qty;
-                sl_pat = pat; sl_ty = ty; sl_value = value } }
-  | e = expr SEMICOLON { StmtExpr e }
-  | IF cond = expr then_blk = block else_part = else_part?
-    { StmtExpr (ExprIf { ei_cond = cond; ei_then = ExprBlock then_blk; ei_else = else_part }) }
-  | lhs = expr_postfix EQ rhs = expr SEMICOLON { StmtAssign (lhs, AssignEq, rhs) }
-  | lhs = expr_postfix PLUSEQ rhs = expr SEMICOLON { StmtAssign (lhs, AssignAdd, rhs) }
-  | lhs = expr_postfix MINUSEQ rhs = expr SEMICOLON { StmtAssign (lhs, AssignSub, rhs) }
-  | lhs = expr_postfix STAREQ rhs = expr SEMICOLON { StmtAssign (lhs, AssignMul, rhs) }
-  | lhs = expr_postfix SLASHEQ rhs = expr SEMICOLON { StmtAssign (lhs, AssignDiv, rhs) }
-  | WHILE cond = expr body = block { StmtWhile (cond, body) }
-  | FOR pat = pattern IN iter = expr body = block { StmtFor (pat, iter, body) }
 
 /* ========== Patterns ========== */
 

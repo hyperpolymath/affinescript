@@ -1,9 +1,12 @@
 (test
  (name test_main)
- (libraries affinescript borrow_polonius alcotest str unix)
+ (libraries affinescript borrow_polonius alcotest str unix yojson)
  (deps
   (source_tree golden)
   (source_tree e2e)
   (source_tree ../examples)
   (source_tree ../stdlib)
-  (file ../lib/codegen_deno.ml)))
+  (file ../lib/codegen.ml)
+  (file ../lib/codegen_deno.ml)
+  ; test_unicode_octets drives the real CLI on every backend
+  ../bin/main.exe))
