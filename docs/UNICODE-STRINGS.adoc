@@ -129,7 +129,7 @@ Which backend runs which part:
 
 | the three primitives | yes | yes | yes | yes
 | `utf8_width`, `code_point_count`, `code_point_slice` | yes | yes | no (the backend has no `len`) | no (stdlib modules do not link)
-| `code_points_within_octets` | no (self-recursion, see Findings) | yes | no | no
+| `code_points_within_octets` | yes (since #833) | yes | no | no
 |===
 
 === Ill-formed input fails loudly
@@ -234,22 +234,25 @@ memory access`; the interpreter prints all 60. This is silent memory
 corruption before the trap. Proposed fix: start the heap after the last data
 segment (`align(next_string_offset, 8)`). `test/test_unicode_octets.ml` keeps
 its success path allocation-free so that it tests the primitives, not this.
-. *`affinescript eval` cannot run a self-recursive top-level function.* In
+. *`affinescript eval` cannot run a self-recursive top-level function. Fixed by #843 (#833).* In
 `lib/interp.ml`, `TopFn` builds the closure with `cl_env = env` *before*
 binding the function's own name, so
 `fn g(x: Int) -> Int { if x <= 0 { 0 } else { g(x - 1) + 2 } }` fails with
 `Unbound variable: g`. Bun ESM gives `6` for `g(3)`.
-. *`affinescript eval` rejects mutable locals.* `let mut k = 0; while k < 3 {
+. *`affinescript eval` rejects mutable locals. Fixed by #843 (#833).* `let mut k = 0; while k < 3 {
 k = k + 1; }` fails with `Type mismatch: Expected mutable reference`, in
 `main` or in any function.
-. *`string::char_at` fails under `affinescript eval`* with `Unbound variable:
-Some`, even with `use prelude::{Option, Some, None}` in the caller. The root
-cause is not established.
+. *`string::char_at` fails under `affinescript eval`. Fixed by #843 (#833).* It failed with
+`Unbound variable: Some`, even with `use prelude::{Option, Some, None}` in the
+caller. Root cause: the flattener does not carry the prelude's `Option` /
+`Result`, because the compiled backends' preamble defines `Some` / `None` /
+`Ok` / `Err`, and the interpreter had no preamble. It now binds the four.
 . *The plain-JS backend lowers no string builtins* (`len`, `int_to_string`,
 `string_sub`, …): each is a `ReferenceError` at run time, not a compile-time
 refusal. It now lowers the three primitives above.
-. *The interpreter's `println` shows a `String` as an escaped OCaml literal*
-(`"\195\169"`, with quotes), while the other backends print the text.
+. *The interpreter's `println` shows a `String` as an escaped OCaml literal.
+Fixed by #843 (#833).* It printed `"\195\169"`, with quotes, while the other
+backends print the text; it now prints the text.
 . *Core wasm ignored a user function that shadows an intrinsic. Fixed by #841
 (#836).* With `fn string_sub(s: String, a: Int, b: Int) -> Int { 7 }`, a call
 `string_sub("x", 0, 1)` printed `7` on the interpreter and Bun ESM, but a heap

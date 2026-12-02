@@ -1851,6 +1851,35 @@ let rec lowers_to_statements = function
   | ExprMatch _ | ExprIf _ | ExprBlock _ -> true
   | _ -> false
 
+(** Arity of each builtin, read from its type in the type checker's
+    builtin table ([Typecheck.register_builtins]): one source of truth, so
+    no arity list is kept here by hand. A builtin used as a value is wrapped
+    in an arrow of this many parameters (owner ruling 2026-12-01:
+    first-class intrinsics on Bun). *)
+let builtin_arity : (string, int) Hashtbl.t Lazy.t = lazy (
+  let tctx = Typecheck.create_context (Symbol.create ()) in
+  Typecheck.register_builtins tctx;
+  let arities = Hashtbl.create 128 in
+  let rec arrows = function
+    | Types.TArrow (_, _, r, _) -> 1 + arrows r
+    | _ -> 0
+  in
+  Hashtbl.iter (fun name (sc : Types.scheme) ->
+      Hashtbl.replace arities name (arrows sc.sc_body))
+    tctx.Typecheck.name_types;
+  arities)
+
+(* A builtin lowering wrapped as a JS arrow of [arity] parameters, or
+   [None] when its lowering awaits: an async wrapper would also need every
+   call through the value awaited, which the value's callers do not do. *)
+let wrap_builtin_value (lower : string list -> string) (arity : int) : string option =
+  let ps = List.init arity (Printf.sprintf "__a%d") in
+  let body = lower ps in
+  if (try ignore (Str.search_forward (Str.regexp "\\bawait\\b") body 0); true
+      with Not_found -> false)
+  then None
+  else Some (Printf.sprintf "((%s) => %s)" (String.concat ", " ps) body)
+
 (** Render an expression as JavaScript using the names and host in [ctx].
     Lambdas are synchronous arrows; known qualified constructors refer to
     their emitted bindings. Nested statements can update integer tracking.
@@ -1867,14 +1896,27 @@ let rec gen_expr ctx (expr : expr) : string =
          && not (Hashtbl.mem ctx.locals id.name) ->
       (* #818: an extern used as a value has no JS binding of its own name;
          wrap its builtin lowering in an arrow of the declared arity. *)
-      let ps = List.init (Hashtbl.find ctx.externs id.name) (Printf.sprintf "__a%d") in
-      let body = (Hashtbl.find (builtins_for ctx) id.name) ps in
-      (* snip: an await-based lowering keeps the bare name (as before #818);
-         an async wrapper also needs awaited calls through the value. *)
-      if (try ignore (Str.search_forward (Str.regexp "\\bawait\\b") body 0); true
-          with Not_found -> false)
-      then resolve_var ctx id.name
-      else Printf.sprintf "((%s) => %s)" (String.concat ", " ps) body
+      (* An await-based lowering keeps the bare name (as before #818): an
+         async wrapper also needs awaited calls through the value. *)
+      (match wrap_builtin_value (Hashtbl.find (builtins_for ctx) id.name)
+               (Hashtbl.find ctx.externs id.name) with
+       | Some js -> js
+       | None -> resolve_var ctx id.name)
+  | ExprVar id
+    when Hashtbl.mem (builtins_for ctx) id.name
+         && not (Hashtbl.mem ctx.local_fns id.name)
+         && not (Hashtbl.mem ctx.locals id.name) ->
+      (* A non-extern intrinsic (`len`, `string_sub`, `char_to_string`, ...)
+         used as a value. It has no JS binding of its own name, so it used
+         to be emitted bare and failed with a ReferenceError when called.
+         Wrap its lowering like an extern's (#818), at the arity its type
+         gives. *)
+      (match Hashtbl.find_opt (Lazy.force builtin_arity) id.name with
+       | Some k when k > 0 ->
+         (match wrap_builtin_value (Hashtbl.find (builtins_for ctx) id.name) k with
+          | Some js -> js
+          | None -> resolve_var ctx id.name)
+       | _ -> resolve_var ctx id.name)
   | ExprVar name -> resolve_var ctx name.name
   | ExprApp (func, args) ->
       (match func with

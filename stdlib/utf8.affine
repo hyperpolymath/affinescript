@@ -32,10 +32,8 @@
 // Backends: the three primitives are lowered on the interpreter, Bun-ESM,
 // plain JS and core wasm. The functions below are AffineScript, so they run
 // wherever a backend can link a stdlib module and supports `len`/`slice` on
-// arrays: utf8_width, code_point_count and code_point_slice run on the
-// interpreter and Bun-ESM today. code_points_within_octets runs on Bun-ESM
-// only: its helper is self-recursive, and the interpreter cannot yet run a
-// self-recursive top-level fn (docs/UNICODE-STRINGS.adoc, "Findings").
+// arrays: the interpreter and Bun-ESM today. (code_points_within_octets has a
+// self-recursive helper, which the interpreter could not run before #833.)
 
 // ============================================================================
 // Per-code-point octet width
