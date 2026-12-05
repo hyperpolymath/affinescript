@@ -96,6 +96,14 @@ type context = {
       `mut`). The global is declared zero-initialised and mutable, and a
       start function runs each init in declaration order at instantiation.
       Most recent first. *)
+  mut_outs : (string * (int * int) list) list;
+  (** #848: a function with `mut` parameters (a mutable borrow of the
+      caller's place) -> [(parameter position, global index)]. The callee
+      stores each such parameter's final value in its global at every exit,
+      and a direct caller copies it back into the place it passed. *)
+  mut_param_imports : string list;
+  (** #848: imported functions with a `mut` parameter. Their write-back
+      global lives in the other module, so a call cannot copy it back. *)
 }
 
 (** Code generation error *)
@@ -337,6 +345,8 @@ let create_context () : context = {
   ownership_annots = [];
   wasi_func_indices = [];
   global_inits = [];
+  mut_outs = [];
+  mut_param_imports = [];
 }
 
 (** Extract ownership kind from a parameter declaration.
@@ -1153,7 +1163,19 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
 
   | ExprUnary (op, operand) ->
     begin match op with
-      | OpRef | OpMutRef ->
+      | OpMutRef ->
+        (* #848: `&mut e` was lowered like `&e`, as a fresh heap cell holding
+           a copy of the value, so a write through the reference
+           (`*r = v`) never reached the original place and the program
+           silently kept the old value. There is no write-through lowering
+           yet, and ADR-028 recommends withdrawing reference expressions for
+           v1, so refuse it by name, as #555 does for handlers. *)
+        Error (UnsupportedFeature
+          "`&mut` reference expressions are not supported on the core-WASM \
+           backend: a write through the reference would not reach the \
+           borrowed place (#848). Use a `mut` parameter instead \
+           (`fn f(mut x: T)`), or run with `--interp` / `-i`.")
+      | OpRef ->
         (* Take reference: &expr / &mut expr — same pointer representation;
            exclusivity is a static borrow property (CORE-01 pt2 / #177). *)
         (* Allocate heap memory, store the value, return pointer *)
@@ -1267,6 +1289,16 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
          not yet supported by the core-wasm backend: the closure ABI uses uniform \
          4-byte env/parameter cells (issue-draft 05, task #8 closures). Use the \
          interpreter (-i) or the Julia backend (-julia).")
+      else Ok ()
+    in
+    (* #848: a closure is called indirectly, so a write to a `mut`
+       parameter could not be copied back to the caller's place. *)
+    let* () =
+      if List.exists (fun (p : param) -> p.p_ownership = Some Mut) lam.elam_params
+      then Error (UnsupportedFeature
+        "a closure with a `mut` parameter is not supported on the core-WASM \
+         backend: it is called indirectly, so its write to the argument \
+         would not reach the caller (#848). Use a named `fn`.")
       else Ok ()
     in
 
@@ -2426,10 +2458,64 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
               (Printf.sprintf "calling the top-level constant `%s` is not \
                                supported on the core-WASM backend; declare it \
                                as a `fn` instead (#561)" id.name))
+          | Some _ when List.mem id.name ctx_after_args.mut_param_imports ->
+            Error (UnsupportedFeature
+              (Printf.sprintf
+                 "`%s` is imported from another module and has a `mut` \
+                  parameter; on the core-WASM backend its write to the \
+                  caller's argument cannot be copied back across the module \
+                  boundary (#848). Define it in this module, or run with \
+                  `--interp` / `-i`." id.name))
           | Some func_idx ->
             (* Direct function call *)
             let call_instr = Call func_idx in
-            Ok (ctx_after_args, all_arg_code @ [call_instr])
+            (* #848: copy each `mut` argument's final value back from the
+               callee's write-back global into the place the caller passed.
+               [global.get]/[local.set] are stack-neutral, so the call's
+               result stays on top. *)
+            let* writeback =
+              match List.assoc_opt id.name ctx_after_args.mut_outs with
+              | None -> Ok []
+              | Some outs ->
+                List.fold_left (fun acc (pos, gidx) ->
+                  let* code = acc in
+                  match List.nth_opt args pos with
+                  | Some (ExprVar v) ->
+                    begin match lookup_local ctx_after_args v.name with
+                    | Ok lidx -> Ok (code @ [GlobalGet gidx; LocalSet lidx])
+                    | Error _ ->
+                      begin match List.assoc_opt v.name ctx_after_args.func_indices with
+                      | Some k when k < 0
+                                    && (List.nth ctx_after_args.globals (-(k + 1))).g_mutable
+                                    && not (List.exists (fun (g, _, _, m) ->
+                                              g = -(k + 1) && not m)
+                                              ctx_after_args.global_inits) ->
+                        Ok (code @ [GlobalGet gidx; GlobalSet (-(k + 1))])
+                      | _ ->
+                        Error (UnsupportedFeature
+                          (Printf.sprintf
+                             "argument %d of `%s` is a `mut` parameter, but \
+                              `%s` is not a mutable variable this function \
+                              can write back to (#848)" (pos + 1) id.name v.name))
+                      end
+                    end
+                  | Some (ExprField _ | ExprIndex _ | ExprTupleIndex _
+                         | ExprUnary (OpDeref, _)) ->
+                    Error (UnsupportedFeature
+                      (Printf.sprintf
+                         "argument %d of `%s` is a `mut` parameter; on the \
+                          core-WASM backend only a variable can be passed \
+                          there, not a field, element or dereference: the \
+                          callee's write would not reach it (#848). Bind it to \
+                          a `let mut` first and assign it back."
+                         (pos + 1) id.name))
+                  | _ ->
+                    (* A temporary (literal, call, arithmetic): nothing in the
+                       caller can observe the write. *)
+                    Ok code
+                ) (Ok []) outs
+            in
+            Ok (ctx_after_args, all_arg_code @ [call_instr] @ writeback)
           | None ->
             (* Check if it's a local variable (could be a closure) *)
             begin match lookup_local ctx_after_args id.name with
@@ -4067,6 +4153,27 @@ let gen_function (ctx : context) (fd : fn_decl) : (context * func) result =
     | None -> gen_expr_laid ctx_with_params ctx_with_params.ret_layout body_expr
   in
 
+  (* #848: a `mut` parameter is a mutable borrow of the caller's place. The
+     body works on the parameter's local; at every exit (each `return` and
+     the fall-through end) store its final value in the parameter's
+     write-back global, which a direct caller copies back after the call.
+     [local.get]/[global.set] are stack-neutral, so the result being
+     returned is untouched. *)
+  let body_code =
+    match List.assoc_opt fd.fd_name.name ctx.mut_outs with
+    | None | Some [] -> body_code
+    | Some outs ->
+      let wb = List.concat_map (fun (pos, gidx) -> [LocalGet pos; GlobalSet gidx]) outs in
+      let rec add_wb = function
+        | Return -> wb @ [Return]
+        | Block (bt, b) -> [Block (bt, List.concat_map add_wb b)]
+        | Loop (bt, b) -> [Loop (bt, List.concat_map add_wb b)]
+        | If (bt, t, e) -> [If (bt, List.concat_map add_wb t, List.concat_map add_wb e)]
+        | i -> [i]
+      in
+      List.concat_map add_wb body_code @ wb
+  in
+
   (* Compute additional locals (beyond parameters) *)
   let local_count = ctx_final.next_local - param_count in
   (* Float wall: declare each non-param local with its tracked value type
@@ -4455,6 +4562,9 @@ let gen_imports ?(used : (string, unit) Hashtbl.t option)
                 an imported `extern fn` stays an intrinsic's declaration. *)
              user_fns = (if fd.fd_body <> FnExtern
                          then local_name :: ctx.user_fns else ctx.user_fns);
+             mut_param_imports =
+               (if List.exists (fun (p : param) -> p.p_ownership = Some Mut) fd.fd_params
+                then local_name :: ctx.mut_param_imports else ctx.mut_param_imports);
              (* The alias carries the result type, so `let r = M.f()` declares
                 r f64 when f returns Float. *)
              fn_ret_types = (local_name,
@@ -4762,9 +4872,27 @@ let generate_module ?loader (prog : program) : wasm_module result =
           (td_name.name, List.mapi (fun i rf -> (rf.rf_name.name, i * 4)) rfs)
           :: c.struct_layouts }
     | TopFn fd ->
-      { c with fn_param_structs =
+      let c = { c with fn_param_structs =
           (fd.fd_name.name, List.map (fun p -> struct_name_of_ty p.p_ty) fd.fd_params)
-          :: c.fn_param_structs }
+          :: c.fn_param_structs } in
+      (* #848: one write-back global per `mut` parameter of a defined
+         function, registered up front so a call that precedes the callee's
+         declaration still copies the value back. *)
+      if fd.fd_body = FnExtern then c
+      else
+        let (c, outs) = List.fold_left (fun (c, outs) (pos, (p : param)) ->
+          if p.p_ownership <> Some Mut then (c, outs)
+          else
+            let vt = match type_to_wasm p.p_ty with Ok t -> t | Error _ -> I32 in
+            let init = match vt with
+              | F64 -> [F64Const 0.0] | F32 -> [F32Const 0.0]
+              | I64 -> [I64Const 0L] | _ -> [I32Const 0l] in
+            let gidx = List.length c.globals in
+            ({ c with globals = c.globals @ [{ g_type = vt; g_mutable = true; g_init = init }] },
+             outs @ [(pos, gidx)])
+        ) (c, []) (List.mapi (fun i p -> (i, p)) fd.fd_params) in
+        if outs = [] then c
+        else { c with mut_outs = (fd.fd_name.name, outs) :: c.mut_outs }
     | _ -> c) ctx_with_imports prog.prog_decls in
 
   (* Host imports must occupy the low function indices before any defined

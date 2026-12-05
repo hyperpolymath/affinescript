@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: MPL-2.0
+// #848: on core-WASM a write to a `mut` parameter reaches the caller's
+// variable, on every return path. test_mut_param_writeback.mjs checks
+// each export.
+
+fn set_to(mut m: Int, v: Int) -> Int {
+  m = v;
+  return 0;
+}
+
+// A write before an explicit `return`.
+pub fn early() -> Int {
+  let mut x = 5;
+  let _z = set_to(x, 100);
+  x
+}
+
+fn bump(mut m: Int) -> Int {
+  m = m + 1;
+  m
+}
+
+pub fn twice() -> Int {
+  let mut x = 5;
+  let y = bump(x);
+  let _w = bump(x);
+  x * 100 + y
+}
+
+// The write must come back on the early `return` as well as at the end.
+fn clamp(mut m: Int) -> Int {
+  if m > 10 {
+    m = 10;
+    return 1;
+  }
+  m = m * 2;
+  0
+}
+
+pub fn clamp_high() -> Int {
+  let mut x = 50;
+  let r = clamp(x);
+  x * 10 + r
+}
+
+pub fn clamp_low() -> Int {
+  let mut x = 3;
+  let r = clamp(x);
+  x * 10 + r
+}
+
+fn halve(mut f: Float) -> Int {
+  f = f / 2.0;
+  0
+}
+
+pub fn float_param() -> Float {
+  let mut g = 9.0;
+  let _z = halve(g);
+  g
+}
+
+// Two `mut` params, each written back to its own argument.
+fn swap(mut a: Int, mut b: Int) -> Int {
+  let t = a;
+  a = b;
+  b = t;
+  0
+}
+
+pub fn swapped() -> Int {
+  let mut p = 1;
+  let mut q = 2;
+  let _z = swap(p, q);
+  p * 10 + q
+}
+
+// An rvalue argument has nowhere to write back to; it must still run.
+pub fn rvalue_arg() -> Int {
+  bump(41)
+}

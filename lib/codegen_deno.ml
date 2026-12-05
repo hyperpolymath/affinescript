@@ -95,6 +95,16 @@ type codegen_ctx = {
      integer operand, so divisions over them truncate (#478). Reset per
      function alongside {!int_vars}. *)
   int_array_vars : (string, unit) Hashtbl.t;
+  (* The current function and its `mut`-mode parameters (#848). A JS
+     parameter is a copy, so a callee that reassigns one loses the write the
+     caller is owed. {!gen_stmt} records such callees in [mut_reassigners];
+     {!gen_expr} records every called name in [called]. A callee that is in
+     both fails {!generate} loudly. Defining such a function stays legal
+     (stdlib/option.affine's [take] is one); only calling it is fenced. *)
+  cur_fn : string;
+  mut_params : string list;
+  mut_reassigners : (string, string) Hashtbl.t;
+  called : (string, unit) Hashtbl.t;
   (* Value names bound locally at the current emission point: parameters,
      `let`, `for`, lambda and match-arm binders. A local shadows a host
      intrinsic of the same name, so `fn f(get: ...) { get(x) }` calls the
@@ -150,6 +160,10 @@ let create_ctx host symbols = {
   ctors = Hashtbl.create 32;
   int_vars = Hashtbl.create 16;
   int_array_vars = Hashtbl.create 16;
+  cur_fn = "";
+  mut_params = [];
+  mut_reassigners = Hashtbl.create 8;
+  called = Hashtbl.create 64;
   locals = Hashtbl.create 16;
   int_callables = Hashtbl.create 8;
   block_decls = Hashtbl.create 8;
@@ -1763,6 +1777,11 @@ let enter_fn_scope ctx (params : param list) : codegen_ctx =
       if type_returns_int p.p_ty then Hashtbl.replace int_callables p.p_name.name ())
     params;
   { ctx with int_vars = tbl; int_array_vars = arr_tbl; locals; int_callables;
+             mut_params =
+               List.filter_map
+                 (fun (p : param) ->
+                   if p.p_ownership = Some Mut then Some p.p_name.name else None)
+                 params;
              block_decls = Hashtbl.create 8; renames = Hashtbl.create 8 }
 
 (* Run [f] with [names] bound as locals, then restore the previous bindings,
@@ -1919,6 +1938,9 @@ let rec gen_expr ctx (expr : expr) : string =
        | _ -> resolve_var ctx id.name)
   | ExprVar name -> resolve_var ctx name.name
   | ExprApp (func, args) ->
+      (match unspan func with
+       | ExprVar id -> Hashtbl.replace ctx.called id.name ()
+       | _ -> ());
       (match func with
        | ExprVar id when Hashtbl.mem ctx.assoc id.name && args <> [] ->
            (* Receiver-first associated call -> method call. *)
@@ -1993,6 +2015,12 @@ let rec gen_expr ctx (expr : expr) : string =
        | OpNot    -> "(!" ^ gen_expr ctx e ^ ")"
        | OpBitNot -> "(~" ^ gen_expr ctx e ^ ")"
        | OpRef    -> "({ get: () => " ^ gen_expr ctx e ^ ", set: (_) => {} })"
+       | OpMutRef ->
+           failwith
+             "`&mut` reference expressions are not supported on the Bun-ESM \
+              backend: a write through the reference would not reach the borrowed \
+              place (#848). Use a `mut` parameter on WebAssembly, or run with \
+              `--interp` / `-i`."
        | OpDeref  -> "(" ^ gen_expr ctx e ^ ".get())")
   | ExprIf { ei_cond; ei_then; ei_else } ->
       let else_str = match ei_else with
@@ -2589,6 +2617,12 @@ and gen_stmt ctx (stmt : stmt) : string =
       js
   | StmtExpr e -> gen_stmt_expr ctx e
   | StmtAssign (lhs, op, rhs) ->
+      (match unspan lhs with
+       | ExprVar id
+         when List.mem id.name ctx.mut_params
+              && not (Hashtbl.mem ctx.mut_reassigners ctx.cur_fn) ->
+           Hashtbl.replace ctx.mut_reassigners ctx.cur_fn id.name
+       | _ -> ());
       (* #478: `x /= y` over integers must truncate, like `x = x / y`. *)
       let div_int =
         op = AssignDiv && expr_is_int ctx lhs && expr_is_int ctx rhs in
@@ -2697,7 +2731,8 @@ let gen_function ctx (fd : fn_decl) : unit =
     else async_kw ^ "function" in
   emit_line ctx
     (Printf.sprintf "%s %s(%s) {" kw name (String.concat ", " params));
-  let body_ctx = enter_fn_scope (increase_indent ctx) fd.fd_params in
+  let body_ctx =
+    { (enter_fn_scope (increase_indent ctx) fd.fd_params) with cur_fn = fd.fd_name.name } in
   let body_ctx =
     if is_async then { body_ctx with in_async = true } else body_ctx in
   gen_body body_ctx fd.fd_body;
@@ -2766,7 +2801,9 @@ let gen_method ctx ~(recv_name : string) ~(js_name : string)
   emit_line ctx_m
     (Printf.sprintf "async %s(%s) {" (mangle js_name)
        (String.concat ", " params));
-  gen_body (enter_fn_scope (increase_indent ctx_m) fd.fd_params) fd.fd_body;
+  gen_body
+    { (enter_fn_scope (increase_indent ctx_m) fd.fd_params) with cur_fn = fd.fd_name.name }
+    fd.fd_body;
   emit_line ctx_m "}";
   emit ctx_m ""
 
@@ -2777,7 +2814,8 @@ let gen_constructor ctx (fd : fn_decl) : unit =
     List.map (fun (p : param) -> mangle p.p_name.name) fd.fd_params in
   emit_line ctx
     (Printf.sprintf "constructor(%s) {" (String.concat ", " params));
-  let body_ctx = enter_fn_scope (increase_indent ctx) fd.fd_params in
+  let body_ctx =
+    { (enter_fn_scope (increase_indent ctx) fd.fd_params) with cur_fn = fd.fd_name.name } in
   let rec assign_record e =
     match e with
     | ExprSpan (inner, _) -> assign_record inner
@@ -3163,6 +3201,19 @@ let generate (host : host_profile) (program : program) (symbols : Symbol.t) : st
     | TopFn fd -> fd.fd_name.name = "main" | _ -> false)
     program.prog_decls in
   if has_main then emit_line ctx "await main();";
+  (* #848: a call to a function that reassigns a `mut` parameter would
+     silently lose the write on return; refuse the program by name. *)
+  Hashtbl.iter
+    (fun fn param ->
+      if Hashtbl.mem ctx.called fn then
+        failwith
+          (Printf.sprintf
+             "`%s` assigns to its `mut` parameter `%s`, and the program calls it; \
+              the Bun-ESM backend cannot write that back to the caller (a JS \
+              parameter is a copy), so the write would be lost (#848). Compile \
+              to WebAssembly (`.wasm`), or run with `--interp` / `-i`."
+             fn param))
+    ctx.mut_reassigners;
   let all = Buffer.contents ctx.output in
   let header = String.sub all 0 runtime_at in
   let body = String.sub all runtime_at (String.length all - runtime_at) in
