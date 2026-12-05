@@ -137,6 +137,13 @@ pure-extern semantics (Closes #332) (#338)
 
 ==== Fixed
 
+* WASM: a write to a `mut` parameter now reaches the caller. Each `mut`
+parameter is copied out to a write-back global on every return path, and the
+caller stores it into the argument variable; before, the caller kept its old
+value. Arguments that cannot be written back (a field, element or
+dereference), `&mut` expressions, and `mut` parameters on imported functions
+or closures fail with a named error. Bun-ESM fails loudly on `&mut` and on a
+call to a function that reassigns a `mut` parameter (Closes #848)
 * Lexer: token spans start at the token, not at the token before it. The
 start was read before whitespace and comments were skipped, so every parse
 error, hover and goto-definition position was one token early (a parse

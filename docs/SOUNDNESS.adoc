@@ -4,8 +4,8 @@
 // Freshness stamp — a real main-ancestor commit (survives squash-merge); advance
 // it (and --reseal) in any change that touches a soundness path. See "Keeping
 // this honest" and tools/check-soundness-ledger.sh (property 4).
-:ground-truth-sha: 220d6f1
-:ground-truth-date: 2026-12-01
+:ground-truth-sha: 28d949f
+:ground-truth-date: 2026-12-05
 :stamp-verified-by: tools/check-soundness-ledger.sh
 :toc: macro
 :toclevels: 2
@@ -291,6 +291,22 @@ write, so a user `int_to_string` / `string_slice` does not capture them.
 core wasm; every wasm case fails on `4248912`. Also: an `extern fn` in scope
 keeps the lowering; the lowerings still run; `show`/`slice` are not captured;
 a local and an imported definition win)
+
+| #848
+| A write to a `mut` parameter reaches the caller, or the program is refused by
+name; it is never silently lost. Core wasm lowered the parameter as a copy, so
+`fn set(mut m: Int) { m = 100 }` left the caller's `x` at 5 (interp: 100).
+Core wasm now writes through: each `mut` parameter has a write-back global that
+the callee stores on every return path and the direct caller copies into the
+argument variable. A field, element or dereference argument, an imported or
+closure `mut` parameter, and any `&mut` expression fail loud
+(`UnsupportedFeature`). Bun-ESM cannot write a JS parameter back, so a program
+that calls a function reassigning a `mut` parameter, or uses `&mut`, fails loud;
+only defining one, as `stdlib/option.affine`'s `take` does, still compiles.
+Other text backends are not yet covered (ADR-028's every-backend gate).
+| `fixed` (core wasm); `loud-fail` (Bun-ESM)
+| `test/test_mut_param_848.ml`; `tests/codegen/mut_param_writeback.affine`
+(+ `test_mut_param_writeback.mjs`: `early()` is 5 on `28d949f`, 100 now)
 
 | #830
 | Core-wasm heap allocations can no longer overwrite string literals. The
