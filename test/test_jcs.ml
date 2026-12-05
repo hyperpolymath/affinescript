@@ -11,7 +11,7 @@
     the BMP, number spelling at both ES6 switch points, and control-character
     escaping. See docs/reference/JSON-AND-YAML.adoc. *)
 
-let open Yojson.Basic
+open Affinescript
 
 (* U+20AC, U+00E9, U+1F600, U+E000, U+FFFD *)
 let euro = "\226\130\172"
@@ -35,21 +35,21 @@ let canonical_inputs : (string * Yojson.Basic.t * string) list = [
       ; ("string", `String (euro ^ "$\015\nA'B\"\\\\\"/"))
       ]
   , "{\"literals\":[null,true,false],\"numbers\":[333333333.3333333,1e+30,4.5,0.002,1e-27],\"string\":\"\226\130\172$\\u000f\\nA'B\\\"\\\\\\\\\\\"/\"}" )
-  ( "keys sort by UTF-16 code units, not by insertion order"
+  ; ( "keys sort by UTF-16 code units, not by insertion order"
   , `Assoc [ ("b", `Int 1); ("a", `Int 2); ("A", `Int 3); ("aa", `Int 4); ("", `Int 5) ]
   , "{\"\":5,\"A\":3,\"a\":2,\"aa\":4,\"b\":1}" )
-  ( "nested objects and non-ASCII keys pass through verbatim"
+  ; ( "nested objects and non-ASCII keys pass through verbatim"
   , `Assoc
       [ ("z", `List [ `Int 1; `Int 2; `Assoc [ ("y", `Null) ] ])
       ; (eacute, `Int 1)
       ; ("e", `Int 2)
       ]
   , "{\"e\":2,\"z\":[1,2,{\"y\":null}],\"\195\169\":1}" )
-  ( "an astral key precedes U+E000 (the case UTF-8 byte order gets wrong)"
+  ; ( "an astral key precedes U+E000 (the case UTF-8 byte order gets wrong)"
   , `Assoc
       [ ("astral", `Int 1); (emoji, `Int 2); (replacement, `Int 3); (pua, `Int 4) ]
   , "{\"astral\":1,\"\240\159\152\128\":2,\"\238\128\128\":4,\"\239\191\189\":3}" )
-  ( "ES6 number placement: 1e21 vs 1e20, 1e-7 vs 1e-6, subnormals, -0"
+  ; ( "ES6 number placement: 1e21 vs 1e20, 1e-7 vs 1e-6, subnormals, -0"
   , `List
       [ `Int 0
       ; `Float (-0.)
@@ -64,7 +64,7 @@ let canonical_inputs : (string * Yojson.Basic.t * string) list = [
       ; `Float 0.1
       ]
   , "[0,0,1e+21,100000000000000000000,1e-7,0.000001,5e-324,1.7976931348623157e+308,123456789012345680000,-2.5,0.1]" )
-  ( "nested reshaping keeps canonical order at every level"
+  ; ( "nested reshaping keeps canonical order at every level"
   , `Assoc
       [ ( "nested",
           `Assoc
@@ -95,9 +95,11 @@ let test_rejected (name, input) () =
   | Error _ -> ()
 
 let tests =
-  [ ( "canonical serialisation",
-      List.map (fun v -> Alcotest.test_case (let n, _, _ = v in n) `Quick (test_canonical v))
-        canonical_inputs )
-  ; ( "I-JSON rejections",
-      List.map (fun v -> Alcotest.test_case (let n, _ = v in n) `Quick (test_rejected v)) rejected )
-  ]
+  List.map
+    (fun ((name, _, _) as v) ->
+      Alcotest.test_case ("canonical: " ^ name) `Quick (test_canonical v))
+    canonical_inputs
+  @ List.map
+      (fun ((name, _) as v) ->
+        Alcotest.test_case ("rejected: " ^ name) `Quick (test_rejected v))
+      rejected
