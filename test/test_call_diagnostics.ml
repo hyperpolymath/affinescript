@@ -40,29 +40,42 @@ let line_of (e : Typecheck.type_error) =
   | Typecheck.Located (_, s) -> s.Span.start_pos.line
   | _ -> Alcotest.failf "error has no location: %s" (Typecheck.format_type_error e)
 
+(* Since #863 a statement `if`/`match` ends at its closing brace, so the #644
+   shape (`if c { .. }` then `(u, 2)` on the next line, or the same line)
+   type-checks. A statement whose head is a parenthesised `if`/`match` that
+   is then called still reaches [StatementContinued]. *)
 let continued_if_is_named_and_located () =
   let e = expect_error
-      "pub fn f(t: Int) -> (Int, Int) {\n\
-      \  let mut u = t;\n\
-      \  if u > 0 { u = 1; }\n\
-      \  (u, 2)\n\
+      "pub fn f(c: Bool) -> Int {\n\
+      \  (if c { () } else { () })(3);\n\
+      \  0\n\
        }\n" in
-  Alcotest.(check int) "line of the if" 3 (line_of e);
+  Alcotest.(check int) "line of the if" 2 (line_of e);
   match e with
   | Typecheck.Located (Typecheck.StatementContinued { kind = "if"; _ }, _) -> ()
   | _ -> Alcotest.failf "expected StatementContinued if, got %s" (Typecheck.format_type_error e)
 
 let continued_match_is_named_and_located () =
   let e = expect_error
-      "pub fn f(t: Int) -> (Int, Int) {\n\
-      \  let mut u = t;\n\
-      \  match u { 0 => { u = 1; }, _ => {} }\n\
-      \  (u, 2)\n\
+      "pub fn f(n: Int) -> Int {\n\
+      \  (match n { 0 => (), _ => () })(3);\n\
+      \  0\n\
        }\n" in
-  Alcotest.(check int) "line of the match" 3 (line_of e);
+  Alcotest.(check int) "line of the match" 2 (line_of e);
   match e with
   | Typecheck.Located (Typecheck.StatementContinued { kind = "match"; _ }, _) -> ()
   | _ -> Alcotest.failf "expected StatementContinued match, got %s" (Typecheck.format_type_error e)
+
+(* #863: the old #644 shapes are no longer calls. *)
+let statement_if_then_tuple_typechecks () =
+  List.iter (fun src ->
+      match typecheck src with
+      | Ok () -> ()
+      | Error e -> Alcotest.failf "#863: a statement if/match ends at its brace: %s"
+                     (Typecheck.format_type_error e))
+    [ "pub fn f(t: Int) -> (Int, Int) {\n  let mut u = t;\n  if u > 0 { u = 1; }\n  (u, 2)\n}\n";
+      "pub fn f(t: Int) -> (Int, Int) {\n  let mut u = t;\n  if u > 0 { u = 1; } (u, 2)\n}\n";
+      "pub fn f(t: Int) -> (Int, Int) {\n  let mut u = t;\n  match u { 0 => { u = 1; }, _ => {} }\n  (u, 2)\n}\n" ]
 
 (* A value-position `if` that is not Unit was not a continued statement:
    plain E0104, located, with no `;` advice (CodeRabbit review on #862). *)
@@ -127,6 +140,7 @@ let char_to_string_rejects_a_string () =
 
 let tests = [
   Alcotest.test_case "continued if: named and located" `Quick continued_if_is_named_and_located;
+  Alcotest.test_case "#863: statement if/match then tuple type-checks" `Quick statement_if_then_tuple_typechecks;
   Alcotest.test_case "continued match: named and located" `Quick continued_match_is_named_and_located;
   Alcotest.test_case "the ; remedy type-checks" `Quick the_documented_remedy_typechecks;
   Alcotest.test_case "value-position if keeps NotAFunction" `Quick value_position_if_keeps_not_a_function;

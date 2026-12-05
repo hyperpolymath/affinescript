@@ -390,7 +390,7 @@ let cli_eval_forward_and_mutual () =
   check "eval: forward reference" "eval" "fwd.affine" [ "3" ];
   check "eval: mutual recursion" "eval" "mutual.affine" [ "even" ];
   check "eval --json: mutual recursion" "eval --json" "mutual.affine"
-    [ "even"; {|{"version":1,"diagnostics":[],"success":true}|} ]
+    [ "even"; {|{"diagnostics":[],"success":true,"version":1}|} ]
 
 let tests = [
   Alcotest.test_case "self-recursion" `Quick self_recursion;
