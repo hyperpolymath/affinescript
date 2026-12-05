@@ -50,7 +50,7 @@ jobs:
         # OCaml 4.14 (bisect_ppx needs < 5.0): runner OCaml when 4.14.x, else pinned 4.14.2.
         run: ./tools/ci/setup-ocaml.sh
       - name: Set up Node.js
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: "20"
       - name: Set up Bun
@@ -279,7 +279,7 @@ jobs:
       - name: Install dependencies
         run: opam install . --deps-only --with-test --with-doc --yes
       - name: Set up Node.js
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: "20"
       - name: Install tree-sitter CLI (for res-to-affine walker tests)
@@ -345,7 +345,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7.0.1
       - name: Set up Node.js
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: "20"
       - name: Install test runner dependencies
@@ -390,7 +390,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7.0.1
       - name: Set up Node.js
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: "20"
       - name: Install tree-sitter CLI
