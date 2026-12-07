@@ -125,9 +125,15 @@ let tests = [
   Alcotest.test_case "control: a tuple of Copy types is Copy" `Quick (fun () ->
     expect_passed "tuple"
       "module P;\nfn main() -> Int { let p = (1, true); let q = p; p.0 + q.0 }\n");
-  Alcotest.test_case "control: a shared reference is Copy" `Quick (fun () ->
-    expect_passed "ref"
-      "module P;\nfn main() -> Int { let a = 5; let r = &a; let r2 = r; *r + *r2 }\n");
+  (* `&` and `*` are withdrawn in v1 (ADR-028 option E, #553, #886), so the
+     front door refuses this program. It pins lib/borrow.ml's Copy set for
+     the post-v1 checker, so it runs on the internal post-v1 route, like the
+     other borrow-checker regression suites. *)
+  Alcotest.test_case "control: a shared reference is Copy (post-v1 route)" `Quick
+    (fun () ->
+      V1_surface.with_post_v1_references (fun () ->
+        expect_passed "ref"
+          "module P;\nfn main() -> Int { let a = 5; let r = &a; let r2 = r; *r + *r2 }\n"));
   Alcotest.test_case "control: self-assignment x = x is accepted" `Quick (fun () ->
     expect_passed "self assign"
       "module P;\nfn main() -> Int { let mut x = (1, \"a\"); x = x; x.0 }\n");
