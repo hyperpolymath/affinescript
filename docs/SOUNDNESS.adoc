@@ -466,12 +466,16 @@ function's signature. `check_program` binds each function to a monomorphic
 placeholder for forward and mutual references; a forward call unified only
 with it, and the real scheme replaced it unchecked, so `f(1)` against a later
 `fn f(x: String)` passed `check` (a wrong arity crashed the compiler). The
-placeholder is now unified with a fresh instance of the scheme. Residual: a
-forward call to a generic function is still monomorphic, so two forward
-calls at different types are rejected (over-rejection, as before).
+placeholder is now bound only for functions without a return annotation;
+a function with one is pre-registered with its declared scheme, so forward
+calls to it are checked and instantiate generically. An unannotated
+function's placeholder is unified with a fresh instance of its inferred
+scheme once its body is checked. Residual: a forward call to a function
+*without* a return annotation still sees a monomorphic placeholder, so two
+such calls at different types are rejected (over-rejection, as before).
 | `fixed`
-| `test/test_fwd_call_893.ml` (8 cases; the 3 hole cases are accepted on
-`0813905`)
+| `test/test_fwd_call_893.ml` (13 cases; the 4 hole cases are accepted, or
+crash the compiler, on `0813905`)
 |===
 
 == Still open — read before claiming "sound"

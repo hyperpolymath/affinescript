@@ -62,4 +62,28 @@ let tests = [
   Alcotest.test_case "control: a forward call to a generic function" `Quick (fun () ->
     expect_passed "generic"
       "module P;\nfn main() -> Int { id(1) }\nfn id<T>(x: T) -> T { x }\n");
+  Alcotest.test_case "forward call to a function without a return annotation is checked"
+    `Quick (fun () ->
+      expect_type_error "unannotated"
+        "module P;\nfn main() -> Int { let s = f(1); 0 }\nfn f(x: String) = x;\n");
+  Alcotest.test_case "control: two forward calls to a generic function at two types"
+    `Quick (fun () ->
+      expect_passed "generic twice"
+        "module P;\nfn main() -> Int { let a = id(1); let b = id(true); a }\n\
+         fn id<T>(x: T) -> T { x }\n");
+  Alcotest.test_case "control: a generic calling a later generic stays polymorphic"
+    `Quick (fun () ->
+      expect_passed "wrap"
+        "module P;\nfn wrap<T>(x: T) -> T { id(x) }\nfn id<T>(x: T) -> T { x }\n\
+         fn main() -> Int { let a = wrap(1); let b = wrap(true); a }\n");
+  Alcotest.test_case "control: forward calls to @linear and @erased parameters" `Quick
+    (fun () ->
+      expect_passed "linear"
+        "module P;\nfn main() -> Int { f(1) + g(2) }\n\
+         fn f(@linear x: Int) -> Int { x }\nfn g(@erased x: Int) -> Int { 0 }\n");
+  Alcotest.test_case "control: an impl method sharing a later function's name" `Quick
+    (fun () ->
+      expect_passed "impl"
+        "module P;\nfn main() -> Int { f(1) }\n\
+         impl Int { fn f(x: String) -> String { x } }\nfn f(x: Int) -> Int { x }\n");
 ]
