@@ -92,6 +92,9 @@ let rec expr_summary (expr : expr) : string =
 (** Type checking error *)
 type type_error =
   | UnboundVariable of string
+  | NotCopy of ty
+      (** A1: a `where T: Copy` parameter was instantiated with a type that
+          is not Copy (it would be duplicated). *)
   | TypeMismatch of { expected : ty; got : ty }
   | OccursCheck of string * ty
   | NotImplemented of string
@@ -173,6 +176,12 @@ let rec show_type_error = function
        (docs/ON-RAMP.adoc, \"Statements and `;`\"). Put `;` after its \
        closing `}`."
       (ty_to_string ty) kind
+  | NotCopy ty ->
+    Printf.sprintf
+      "Type %s is not Copy, but a `where T: Copy` parameter requires it (the \
+       value would be duplicated). Copy: scalars, records and enums of Copy \
+       fields, `extern type X: copy`."
+      (ty_to_string ty)
   | UnboundVariable v -> "Unbound variable: " ^ v ^ prelude_hint v
   | TypeMismatch { expected; got } ->
     Printf.sprintf "Type mismatch: expected %s, got %s"
@@ -274,19 +283,80 @@ let note_let_var_rhs (rhs : expr) (ty : ty) : unit =
   | ExprVar id -> Hashtbl.replace let_var_rhs_types id.span ty
   | _ -> ()
 
-(** Is a value of this (fully inferred) type duplicated by a plain copy
-    without breaking ownership? Scalars, shared references ([ref T]),
-    functions, and tuples of Copy types are Copy. Everything else —
-    records, variants, arrays, strings, extern/user types, owned and
-    exclusive ([mut T]) references, rigid type parameters, and still-unbound
-    inference variables — is not, so a [let] of it is a move. *)
-let rec is_copy_ty (t : ty) : bool =
+(** {1 Copy (owner ruling A1, 7 Dec 2026)}
+
+    A value of a Copy type may be duplicated by a plain copy; anything else
+    moves. Copy is:
+    - the scalars [Int], [Float], [Bool], [Char], [Unit], [Never] (no new
+      base types: [String] moves);
+    - shared references [ref T] and functions;
+    - tuples, closed records and enums whose components are all Copy
+      (structural; a recursive type is not Copy: least fixpoint);
+    - an [extern type X: copy] (an ASSUMED trusted-base contract: the host
+      handle is a freely shareable reference, e.g. a DOM node);
+    - inside a generic function, a type parameter bounded [where T: Copy].
+    A call that instantiates a [where T: Copy] parameter records an
+    obligation, checked by [check_program] once all types are known. *)
+
+(** [extern type X: copy] names. *)
+let copy_extern_types : (string, unit) Hashtbl.t = Hashtbl.create 16
+
+(** Each enum's parameter tyvars and the types of all its constructors'
+    fields, for structural Copy. *)
+let copy_enum_defs : (string, Types.tyvar list * ty list) Hashtbl.t =
+  Hashtbl.create 32
+
+(** Type-parameter tyvars bounded [where T: Copy]. Tyvar ids are global, so
+    the same id identifies the parameter inside the body and in the
+    generalised scheme. *)
+let copy_bounded_tyvars : (Types.tyvar, unit) Hashtbl.t = Hashtbl.create 16
+
+(** Instantiations of [where T: Copy] parameters still to check, with the
+    span of the variable occurrence that instantiated them. *)
+let copy_obligations : (ty * Span.t) list ref = ref []
+
+(** Span of the variable occurrence currently being instantiated. *)
+let last_var_span : Span.t ref = ref Span.dummy
+
+let rec is_copy_ty_in (seen : string list) (sub : (Types.tyvar * bool) list)
+    (t : ty) : bool =
   match repr t with
   | TCon ("Int" | "Float" | "Bool" | "Char" | "Unit" | "Never") -> true
-  | TTuple ts -> List.for_all is_copy_ty ts
-  | TRef _ -> true
-  | TArrow _ -> true
+  | TTuple ts -> List.for_all (is_copy_ty_in seen sub) ts
+  | TRef _ | TArrow _ -> true
+  | TRecord row -> row_is_copy seen sub row
+  | TVar r ->
+    (match !r with
+     | Unbound (v, _) ->
+       (match List.assoc_opt v sub with
+        | Some b -> b
+        | None -> Hashtbl.mem copy_bounded_tyvars v)
+     | Link t' -> is_copy_ty_in seen sub t')
+  | TCon name -> Hashtbl.mem copy_extern_types name || enum_is_copy seen name []
+  | TApp (TCon name, args) ->
+    Hashtbl.mem copy_extern_types name
+    || enum_is_copy seen name (List.map (is_copy_ty_in seen sub) args)
   | _ -> false
+
+and row_is_copy seen sub (row : row) : bool =
+  match repr_row row with
+  | REmpty -> true
+  | RExtend (_, t, rest) -> is_copy_ty_in seen sub t && row_is_copy seen sub rest
+  | RVar _ -> false
+
+and enum_is_copy seen (name : string) (arg_copies : bool list) : bool =
+  if List.mem name seen then false
+  else
+    match Hashtbl.find_opt copy_enum_defs name with
+    | Some (params, fields) when List.length params = List.length arg_copies ->
+      let sub' = List.combine params arg_copies in
+      List.for_all (is_copy_ty_in (name :: seen) sub') fields
+    | _ -> false
+
+(** Is a value of this (fully inferred) type duplicated by a plain copy
+    without breaking ownership? See the Copy section above; everything that
+    is not Copy moves, so a [let] of it is a move. *)
+let is_copy_ty (t : ty) : bool = is_copy_ty_in [] [] t
 
 (** [Some copy] when the type checker typed [let _ = <var at span>];
     [None] when it did not (the borrow checker was run without the type
@@ -486,6 +556,12 @@ let instantiate (level : int) (sc : scheme) : ty =
   List.iter (fun (tv, _kind) ->
     let fresh = fresh_tyvar level in
     Hashtbl.replace subst tv fresh
+  ) sc.sc_tyvars;
+  (* A1: a [where T: Copy] parameter instantiated here must be Copy;
+     checked once all types are known ([check_program]). *)
+  List.iter (fun (tv, _kind) ->
+    if Hashtbl.mem copy_bounded_tyvars tv then
+      copy_obligations := (Hashtbl.find subst tv, !last_var_span) :: !copy_obligations
   ) sc.sc_tyvars;
   (* Apply substitution to the body *)
   let rec apply_subst ty =
@@ -1050,7 +1126,8 @@ let rec synth (ctx : context) (expr : expr) : ty result =
     Ok (type_of_literal lit)
 
   (* Variables — instantiate their scheme *)
-  | ExprVar { name; _ } ->
+  | ExprVar { name; span } ->
+    last_var_span := span;
     lookup_var ctx name
 
   (* Let bindings: let pat = e1 in e2 *)
@@ -2400,6 +2477,16 @@ let check_fn_decl (ctx : context) (fd : fn_decl) : unit result =
   enter_level ctx;
   List.iter (fun n ->
     Hashtbl.replace ctx.type_env n (fresh_tyvar ctx.level)) tp_names;
+  (* A1: `where T: Copy` marks the parameter's tyvar as Copy-bounded. Other
+     bounds are not enforced by the type checker. *)
+  List.iter (fun (c : constraint_) ->
+    match c with
+    | ConstraintTrait (id, bounds) ->
+      if List.exists (fun (b : trait_bound) -> b.tb_name.name = "Copy") bounds then
+        (match Option.map repr (Hashtbl.find_opt ctx.type_env id.name) with
+         | Some (TVar { contents = Unbound (v, _) }) when List.mem id.name tp_names ->
+           Hashtbl.replace copy_bounded_tyvars v ()
+         | _ -> ())) fd.fd_where;
   let restore_tp () =
     List.iter (fun (n, old) -> match old with
       | Some t -> Hashtbl.replace ctx.type_env n t
@@ -2520,7 +2607,13 @@ let check_fn_decl (ctx : context) (fd : fn_decl) : unit result =
     match Hashtbl.find_opt forward_placeholders fd.fd_name.name with
     | Some ph ->
       Hashtbl.remove forward_placeholders fd.fd_name.name;
-      unify_or_err ph (instantiate ctx.level sc)
+      (match repr ph with
+       | TVar { contents = Unbound _ } -> Ok ()  (* no forward call constrained it *)
+       | _ ->
+         (* a `where T: Copy` obligation from a forward call is reported at
+            the callee's name *)
+         last_var_span := fd.fd_name.span;
+         unify_or_err ph (instantiate ctx.level sc))
     | None -> Ok ()
   in
   bind_scheme ctx fd.fd_name.name sc;
@@ -2596,6 +2689,14 @@ let register_type_decl (ctx : context) (td : type_decl) : unit result =
         ) vd.vd_fields result_ty in
         (vd.vd_name.name, ctor_ty)
       ) variants in
+      (* A1: record the fields for structural Copy, in terms of the
+         parameter tyvars. *)
+      Hashtbl.replace copy_enum_defs td.td_name.name
+        (List.filter_map (fun t ->
+           match repr t with TVar { contents = Unbound (v, _) } -> Some v | _ -> None)
+           param_tvs,
+         List.concat_map (fun (vd : variant_decl) ->
+           List.map (lower_type_expr ctx) vd.vd_fields) variants);
       exit_level ctx;
       (* Don't let this decl's param names leak into sibling type decls. *)
       List.iter (fun n -> Hashtbl.remove ctx.type_env n) param_names;
@@ -2608,7 +2709,9 @@ let register_type_decl (ctx : context) (td : type_decl) : unit result =
         bind_scheme ctx name sc
       ) ctors;
       Ok (TCon td.td_name.name)
-    | TyExtern ->
+    | TyExtern is_copy ->
+      (* A1: `extern type X: copy` (ASSUMED trusted-base contract). *)
+      if is_copy then Hashtbl.replace copy_extern_types td.td_name.name ();
       (* Opaque host-supplied type. Register a TCon so user code can name it
          in signatures; the body is intentionally absent. A parametric one
          (`extern type Cell<T>`) records its arity for [infer_kind], like a
@@ -2862,6 +2965,7 @@ let check_program ?(import_types : (string, scheme) Hashtbl.t option)
     : (context, type_error) Result.t =
   try
   statement_calls := [];
+  copy_obligations := [];
   Hashtbl.reset forward_placeholders;
   Hashtbl.reset let_var_rhs_types;
   let ctx = create_context symbols in
@@ -2940,6 +3044,16 @@ let check_program ?(import_types : (string, scheme) Hashtbl.t option)
     let* () = acc in
     check_decl ctx decl
   ) (Ok ()) prog.prog_decls in
+  (* A1: every `where T: Copy` instantiation must be Copy, now that all
+     types are known. *)
+  let result =
+    match result with
+    | Error _ -> result
+    | Ok () ->
+      (match List.find_opt (fun (t, _) -> not (is_copy_ty t)) (List.rev !copy_obligations) with
+       | Some (t, span) -> Error (Located (NotCopy t, span))
+       | None -> Ok ())
+  in
   match result with
   | Ok () ->
     (* Quantity checking pass: verify QTT quantity annotations.

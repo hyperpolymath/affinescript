@@ -130,7 +130,8 @@ pub fn range(start: Int, end: Int) -> [Int] {
   result
 }
 
-pub fn repeat<T>(value: T, n: Int) -> [T] {
+/// `value` is placed in the result `n` times, so it must be Copy.
+pub fn repeat<T>(value: T, n: Int) -> [T] where T: Copy {
   let mut result = [];
   let mut i = 0;
   while i < n {

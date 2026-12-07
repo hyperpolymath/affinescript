@@ -285,7 +285,7 @@ let check_top (d : top_level) : unit =
              v.vd_fields;
            Option.iter (check_type ~where:"an enum variant's return type"
                           ~fallback:v.vd_name.span) v.vd_ret_ty) vs
-     | TyExtern -> ())
+     | TyExtern _ -> ())
   | TopEffect ed ->
     List.iter (fun op ->
         List.iter (check_param ~fallback:op.eod_name.span) op.eod_params;

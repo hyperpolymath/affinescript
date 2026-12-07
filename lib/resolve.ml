@@ -486,7 +486,7 @@ let rec resolve_decl (ctx : context) (decl : top_level) : unit result =
              Symbol.SKConstructor vd.vd_name.span td.td_vis in
          ()
        ) variants
-     | TyAlias _ | TyStruct _ | TyExtern -> ());
+     | TyAlias _ | TyStruct _ | TyExtern _ -> ());
     Ok ()
 
   | TopEffect ed ->
@@ -551,7 +551,7 @@ let pre_register_decl (ctx : context) (decl : top_level) : unit =
          ignore (Symbol.define ctx.symbols vd.vd_name.name
                    Symbol.SKConstructor vd.vd_name.span td.td_vis)
        ) variants
-     | TyAlias _ | TyStruct _ | TyExtern -> ())
+     | TyAlias _ | TyStruct _ | TyExtern _ -> ())
   | TopEffect ed ->
     ignore (Symbol.define ctx.symbols ed.ed_name.name
               Symbol.SKEffect ed.ed_name.span ed.ed_vis);
@@ -751,7 +751,7 @@ and resolve_imports_with_loader
       | TopType td when td.td_vis = Public || td.td_vis = PubCrate ->
         let variants = match td.td_body with
           | TyEnum vs -> List.map (fun v -> v.vd_name.name) vs
-          | TyAlias _ | TyStruct _ | TyExtern -> []
+          | TyAlias _ | TyStruct _ | TyExtern _ -> []
         in
         td.td_name.name :: variants
       | TopEffect ed when ed.ed_vis = Public || ed.ed_vis = PubCrate ->
