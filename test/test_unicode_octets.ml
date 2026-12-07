@@ -464,6 +464,31 @@ let generic_len_refused_on_wasm () =
     Alcotest.(check bool) ("[wasm] refusal names #831: " ^ e) true
       (Test_int_div_js.contains ~needle:"#831" e)
 
+(* The userscript target (`--target userscript`, a classic script run here
+   under `node`) lowers only `len` of this family; since #831 it counts
+   scalars too (it emitted `.length`, UTF-16 units). *)
+let userscript_len () =
+  if not (host_available Js) then skip Js "userscript len"
+  else begin
+    let src = Filename.concat workdir "us_len.affine"
+    and out = Filename.concat workdir "us_len.user.js" in
+    write src (check_fn ^ {|
+pub fn main() -> () {
+  check("us_len_mixed", len("aé漢🦜") == 4);
+  check("us_len_4byte", len("🦜") == 1);
+  check("us_len_array", len([1, 2, 3]) == 3);
+}
+|});
+    let q = Filename.quote in
+    let (c, _, e) = run (Printf.sprintf "%s compile %s -o %s --target userscript"
+                           (q compiler) (q src) (q out)) in
+    if c <> 0 then Alcotest.failf "userscript compile failed:\n%s" e;
+    let (code, o, err) = run ("node " ^ q out) in
+    Alcotest.(check (list string)) ("[userscript] len (stderr: " ^ String.trim err ^ ")")
+      [ "us_len_mixed"; "us_len_4byte"; "us_len_array" ] (lines o);
+    Alcotest.(check int) "[userscript] exit code" 0 code
+  end
+
 (* ---- assertions -------------------------------------------------------- *)
 
 let expect_all_ok b ~name src labels () =
@@ -516,6 +541,7 @@ let tests =
                   generic_len_program [ "generic_len" ]) [ Interp; Bun_esm ]
   @ [ Alcotest.test_case "generic len is refused on wasm (#831)" `Quick
         generic_len_refused_on_wasm ]
+  @ [ Alcotest.test_case "userscript len counts scalars (#831)" `Quick userscript_len ]
   @ List.map (fun b -> per b "explicit byte API and byte stdlib (#831)"
                   bytes_program bytes_labels) [ Interp; Bun_esm ]
   @ List.concat_map (fun (name, bs, src) ->

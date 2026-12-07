@@ -341,8 +341,8 @@ character into an ill-formed String. A `Char` is now a scalar value; `string_get
 out of range, a non-scalar given to `string_from_char_code` / `int_to_char`, and
 any ill-formed String fail loudly on every backend; `string_sub` cannot cut a
 character. On core wasm, `len` on an argument the checker did not resolve to a
-String or array is refused by name. Not covered: the userscript and wasm-GC
-backends, and a `\xHH` literal above 0x7F, which the JS backends re-encode as a
+String or array is refused by name. The userscript target's `len` counts scalars too. Not covered: the wasm-GC
+backend, and a `\xHH` literal above 0x7F, which the JS backends re-encode as a
 scalar at compile time (both in `docs/UNICODE-STRINGS.adoc`, Findings).
 | `fixed` (interp, Bun-ESM, plain JS, core wasm)
 | `test/test_unicode_octets.ml` (each backend against Unicode values. Run

@@ -336,6 +336,21 @@ const __as_msg = (e) => (e && e.message ? String(e.message) : String(e));
 // `show` (a typechecker builtin, like `len`) prints strings as-is and
 // everything else the way the other JS backends do.
 const __as_show = (v) => (typeof v === "string" ? v : JSON.stringify(v));
+// `len` (#831 / ADR-0029): a String's length is its number of Unicode scalar
+// values, as on every other backend; a lone surrogate is not one and throws.
+const __as_len = (x) => {
+  if (typeof x !== "string") return x.length;
+  let n = 0;
+  for (let i = 0; i < x.length; i++, n++) {
+    const c = x.charCodeAt(i);
+    if (c >= 0xD800 && c <= 0xDBFF && i + 1 < x.length) {
+      const d = x.charCodeAt(i + 1);
+      if (d >= 0xDC00 && d <= 0xDFFF) { i++; continue; }
+    }
+    if (c >= 0xD800 && c <= 0xDFFF) throw new Error("len: lone surrogate at UTF-16 index " + i);
+  }
+  return n;
+};
 const __as_readFound   = (v) => ({ found: true, value: v == null ? "" : String(v), error: "" });
 const __as_readMissing = () => ({ found: false, value: "", error: "" });
 const __as_readError   = (e) => ({ found: false, value: "", error: __as_msg(e) });
@@ -883,11 +898,11 @@ let rec gen_expr ctx (expr : expr) : string =
      | ExprVar id when id.name = "len" && List.length arg_strs = 1 ->
        (* `len` is a typechecker builtin rather than a declared extern
           (lib/typecheck.ml binds it as a scheme), so it reaches this backend
-          with no declaration of its own to lower. `.length` is right for both
-          strings and arrays, which is what the other JS backends do. A program
-          that declares its own `len` shadows this, as it does everywhere
-          else. *)
-       "(" ^ List.hd arg_strs ^ ").length"
+          with no declaration of its own to lower. Since #831 (ADR-0029) a
+          String's length counts Unicode scalar values on every backend, so
+          it goes through `__as_len` (arrays keep `.length`). A program that
+          declares its own `len` shadows this, as it does everywhere else. *)
+       "__as_len(" ^ List.hd arg_strs ^ ")"
      | ExprVar id when id.name = "show" && List.length arg_strs = 1 ->
        (* `show` is the other typechecker builtin with no extern declaration
           to lower through. The JS backends spell it `__as_show`, which the

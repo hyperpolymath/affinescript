@@ -437,10 +437,11 @@ No tracked `.affine` file uses such an escape. Proposed fix: the lexer refuses
 `\x80`..`\xFF` in a string literal (a String is a sequence of scalar values;
 octets belong in `[Int]` via `utf8_decode`), or adds a `\u{…}` escape.
 . *Backends outside the four.* The userscript backend
-(`lib/codegen_userscript.ml`) still lowers `len` to `.length` (UTF-16 units)
-and the wasm-GC backend (`lib/codegen_gc.ml`) does not go through the #831
-lowering. Neither is in the cross-backend test; both need the same treatment
-before they claim String support.
+(`lib/codegen_userscript.ml`) lowers only `len` of the index family; since #831
+it counts scalars (`__as_len`, tested under `node` in
+`test/test_unicode_octets.ml`). The wasm-GC backend (`lib/codegen_gc.ml`) does
+not go through the #831 lowering and is not in the cross-backend test; it needs
+the same treatment before it claims String support.
 . *Plain JS lacks `panic`*, so `stdlib/utf8.affine`'s `utf8_decode` (and so
 `encoding::from_base64`, `SafeHex::decode_string`) is refused there at compile
 time (loud, #832).
