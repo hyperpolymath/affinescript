@@ -47,7 +47,7 @@ MANIFEST="tools/soundness-anchors.sha256"
 XFAIL_EXE="test/xfail/test_xfail_pins.exe"
 POINTER_DOCS=(README.adoc docs/CAPABILITY-MATRIX.adoc docs/PROOF-NEEDS.adoc docs/NAVIGATION.adoc .claude/CLAUDE.md)
 # lib soundness paths cited by the table; a change here must advance the stamp.
-SOUNDNESS_LIB_PATHS=(lib/borrow.ml lib/codegen.ml lib/codegen_deno.ml lib/interp.ml lib/typecheck.ml lib/trait.ml)
+SOUNDNESS_LIB_PATHS=(lib/borrow.ml lib/codegen.ml lib/codegen_deno.ml lib/interp.ml lib/typecheck.ml lib/trait.ml lib/v1_surface.ml lib/parse_driver.ml)
 
 die()  { printf 'FATAL: %s\n' "$*" >&2; exit 1; }
 note() { printf '%s\n' "$*" >&2; }

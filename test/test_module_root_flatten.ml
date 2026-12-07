@@ -142,8 +142,8 @@ let binop_cases () =
   ok "array ++ array"
     (VArray [| VInt 1; VInt 2 |])
     (Interp.eval_binop Ast.OpConcat (VArray [| VInt 1 |]) (VArray [| VInt 2 |]));
-  ok "char == char" (VBool true) (Interp.eval_binop Ast.OpEq (VChar 'a') (VChar 'a'));
-  ok "char != char" (VBool true) (Interp.eval_binop Ast.OpNe (VChar 'a') (VChar 'b'));
+  ok "char == char" (VBool true) (Interp.eval_binop Ast.OpEq (VChar (Uchar.of_char 'a')) (VChar (Uchar.of_char 'a')));
+  ok "char != char" (VBool true) (Interp.eval_binop Ast.OpNe (VChar (Uchar.of_char 'a')) (VChar (Uchar.of_char 'b')));
   ok "tuple == tuple" (VBool false)
     (Interp.eval_binop Ast.OpEq (VTuple [ VInt 1; VInt 2 ]) (VTuple [ VInt 1; VInt 3 ]));
   ok "variant == variant" (VBool true)

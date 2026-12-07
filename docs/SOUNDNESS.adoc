@@ -4,8 +4,8 @@
 // Freshness stamp — a real main-ancestor commit (survives squash-merge); advance
 // it (and --reseal) in any change that touches a soundness path. See "Keeping
 // this honest" and tools/check-soundness-ledger.sh (property 4).
-:ground-truth-sha: 28d949f
-:ground-truth-date: 2026-12-05
+:ground-truth-sha: 1348e56
+:ground-truth-date: 2026-12-07
 :stamp-verified-by: tools/check-soundness-ledger.sh
 :toc: macro
 :toclevels: 2
@@ -102,6 +102,12 @@ message — the day the hole is fixed.
 | A known gap with no fix yet, tracked by an issue. Stated here so it cannot be
 mistaken for a guarantee. Pinned the same way as `residual (pinned)`.
 
+| `assumed`
+| A contract the compiler relies on but cannot check, so it is part of the
+trusted base (see _Trusted base_ below). A pin test asserts the checker still
+accepts the shape the contract covers, so the day a check lands the pin fails
+and the row is revisited. An `assumed` row is not a guarantee.
+
 | `partial`
 | Implemented and load-bearing for common cases; the named residual is the gap.
 |===
@@ -171,6 +177,34 @@ predicate.
 | `removed`
 | `test/e2e/fixtures/assume_rejected.affine` + `test_parse_assume_rejected`
 
+| #847 / #857 (references, option E)
+| References are withdrawn in v1: ADR-028 option E, the owner's decision on
+#553 (2026-12-07). The lexical checker accepted 19 known unsound programs:
+#847's 15 (a borrow copied into a tuple or array, a reference binder
+reassigned in a loop / `if` / `match`, a closure capturing a reference, an
+aggregate-wrapped returned borrow, and `&*r` / `&mut *r` recording no loan),
+`U-G1` (an exclusive reference copied, not moved; ADR-028 §2.4) and #857's
+`D-01` / `D-06` / `D-19`. Every one needs a reference expression or a
+reference-returning function. `&e`, `&mut e`, `*e`, and `ref T` / `mut T`
+anywhere but a parameter's own mode (return types, `let` annotations, fields,
+payloads, tuples, type arguments, a reference under a mode) are refused at the
+parse front door (`lib/v1_surface.ml`, run by `Parse_driver` on every program
+and expression). So `check`, `eval`, `compile` to every backend, the REPL, the
+LSP, the module loader and every face refuse them, naming v1 and #553.
+`own` / `ref` / `mut` parameter modes and move checking are kept, and a
+parameter is read by its name: `*p` on a `ref` parameter was not an identity
+(core wasm loaded memory at the value, returning 0 for 42) and is withdrawn
+with the rest. This removes the surface. It does not show the checker sound on
+what is left (moves and call-site exclusivity); ADR-028 asks for a probing
+round over parameter modes for that.
+| `removed`
+| `test/test_v1_surface.ml` (each of the 19 is refused through `Parse_driver`
+and through the CLI on `check`, `eval` and `compile` to core wasm, Wasm-GC,
+Bun-ESM and JS, with no output file; each still parses on the internal post-v1
+route, so the refusal is the gate's; the K-8 use-after-move control is still a
+borrow error; a borrow-free control runs on interp, Bun-ESM, JS and core wasm;
+switching the gate off fails 65 of its tests); `tests/v1-withdrawn/*.affine`
+
 | #559 (concrete)
 | Overlapping trait impls whose self types unify are rejected as a coherence
 violation, before the check pass, so an ambiguous instance base is reported up
@@ -192,10 +226,32 @@ was previously, wrongly, marked "not yet detected".
 | The Polonius extractor (ADR-022) is implemented through M3 but is
 TEST-ONLY / unwired — it gates no production verdict. The lexical `lib/borrow.ml`
 is the production checker; the extractor is diffed against it over the fixture
-corpus with a shrinking allowlist (7 known divergences).
+corpus with a shrinking allowlist (7 known divergences). Under
+ADR-028 option E (v1) no user path reaches a reference: the checker's
+reference paths and the extractor run only on the internal post-v1 test route
+(`V1_surface.with_post_v1_references`). #553 is re-scoped to restoring
+references after v1, second-class first (option D), then first-class (ADR-022).
 | `partial`
 | `test/test_borrow_polonius.ml` (parallel-run diff gate + `known_divergences`,
 count pinned at 7)
+
+| #884 p03 (extern `ref`)
+| An extern's `ref` parameter is read-only *by contract* (owner ruling,
+2026-12-07). An extern that writes its argument must take `own` (or `mut`,
+after v1). The compiler cannot check this, because an extern has no body:
+`extern fn region_write(ref r: Region, v: Int)` called from a `ref` callee is
+accepted (probe p03 of the CNO experiment, draft #884,
+`formal/agda/CNO-SHARED-READ-EXPERIMENT.adoc`), and a host that writes `r`
+breaks the guarantee a `ref` caller relies on. This is the writer in CE-5,
+the program that breaks the guest-region `KindSound` clause
+(metadatastician/standards#1778). Listed in the trusted base. No extern in
+`stdlib/` or `examples/` declares a `ref` or `mut` parameter today.
+| `assumed`
+| `test/test_extern_ref_contract.ml`: `test_extern_ref_contract_assumed`
+(pin: p03 passes the whole frontend; fails the day a check lands) and
+`test_extern_ref_inventory` (every extern `ref`/`mut` parameter in `stdlib/`
+and `examples/` must be on a reviewed list, empty today, so a new one cannot
+be added without review)
 
 | #555-stub / #624
 | The Lean and Why3 experimental backends now FAIL LOUD on an early `return`
@@ -279,8 +335,10 @@ function compiled before its closure signature existed emit invalid wasm.
 like a compiler intrinsic, as on the interpreter and Bun-ESM. The intrinsic
 arms of `gen_expr`'s call dispatch matched the callee by spelling, so
 `fn string_sub(s: String, a: Int, b: Int) -> Int { 7 }` was never called: the
-intrinsic ran and the program printed a heap pointer (1024). All 26 arms
-(28 names) now dispatch on `intrinsic_callee`, which is empty for a name the
+intrinsic ran and the program printed a heap pointer (1024). Every
+name-matched arm (the test reads the list out of `lib/codegen.ml`, so an arm
+added without a case fails it; #831 added `string_get`, `int_to_char` and
+`char_to_string`) now dispatches on `intrinsic_callee`, which is empty for a name the
 program binds: a `fn` with a body or a `const` (here or imported), or a
 local. A name that is only declared (`extern fn`) keeps its lowering, so the
 WASI lowerings are unchanged. The calls that elaboration makes for `show` on
@@ -304,6 +362,8 @@ closure `mut` parameter, and any `&mut` expression fail loud
 that calls a function reassigning a `mut` parameter, or uses `&mut`, fails loud;
 only defining one, as `stdlib/option.affine`'s `take` does, still compiles.
 Other text backends are not yet covered (ADR-028's every-backend gate).
+Since ADR-028 option E (v1), `&mut` and `*e` are refused at parse on every
+path; the backend fences stay as defence in depth.
 | `fixed` (core wasm); `loud-fail` (Bun-ESM)
 | `test/test_mut_param_848.ml`; `tests/codegen/mut_param_writeback.affine`
 (+ `test_mut_param_writeback.mjs`: `early()` is 5 on `28d949f`, 100 now)
@@ -328,6 +388,27 @@ write into the literal region. Layout invariant:
 `test_wasm_heap_exhaustion_traps`); `lib/codegen.ml`
 `memory_layout_of_datas` / `check_memory_layout`
 
+| #831
+| A String index means the same thing on every backend: it counts Unicode
+scalar values (owner ruling relayed 2026-12-07; ADR-0029). `len`,
+`string_length`, `string_get`, `string_sub`, `slice`, `string_char_code_at` and
+`string_find` used to count UTF-8 octets on the interpreter and core wasm and
+UTF-16 units on Bun-ESM, so a well-typed program printed different values per
+backend with no error (`len("🦜")` was 4 or 2), and `string_sub` could cut a
+character into an ill-formed String. A `Char` is now a scalar value; `string_get`
+out of range, a non-scalar given to `string_from_char_code` / `int_to_char`, and
+any ill-formed String fail loudly on every backend; `string_sub` cannot cut a
+character. On core wasm, `len` on an argument the checker did not resolve to a
+String or array is refused by name. The userscript target's `len` counts scalars too. Not covered: the wasm-GC
+backend, and a `\xHH` literal above 0x7F, which the JS backends re-encode as a
+scalar at compile time (both in `docs/UNICODE-STRINGS.adoc`, Findings).
+| `fixed` (interp, Bun-ESM, plain JS, core wasm)
+| `test/test_unicode_octets.ml` (each backend against Unicode values. Run
+against the `4c9ab4a` compiler, the code-point index suite fails on all four
+backends, as do the ill-formed `len` / `string_get` / `string_char_code_at` /
+`string_find` cases on interp and wasm and `string_get` out of range on Bun-ESM,
+plain JS and wasm)
+
 | #833
 | The tree-walking interpreter — the oracle the compiled backends are compared
 against — runs the programs the checker accepts and agrees with Bun-ESM on
@@ -347,6 +428,37 @@ mutual references that `check` and `compile` accept; it now calls
 | `test/test_interp_eval.ml` (18 cases: each program passes the full frontend,
 then its interpreter output is compared with the expected lines and with the
 Bun-ESM output of the same program; all 18 fail on `4248912`).
+
+| #880
+| A `let` or assignment whose right-hand side is a variable of a non-Copy type
+moves that variable (ISO-1). It used to record nothing, so
+`let b = a; region_free(a); region_free(b)` (a double free of an owned
+handle) passed `check`. Copy types are the scalars, `ref T`, functions and
+tuples of Copy types, read from the type checker's inferred type; records,
+variants, arrays, `String`, extern and user types, `own T`, `mut T` and type
+parameters move. A `for` loop's pattern variables are re-bound each
+iteration, so moving one is no longer reported in the second pass. Not
+covered (duplication through other routes, still accepted): a by-value
+argument to a non-`own` parameter, aggregate construction (`(a, 0)`), and a
+field or index right-hand side. CE-1 (two constructor calls) is an API
+issue, not a checker hole: there is no region API in this repo.
+| `partial`
+| `test/test_let_move_880.ml` (15 cases; the 5 ISO-1 programs are accepted
+on `4c9ab4a`)
+
+| #888
+| A function may not move out of its `ref` parameter, or out of a field or
+element of it: the caller still owns the value. `fn steal(ref p: Point) -> Int
+= consume(p)` let the caller consume `p` a second time (p14, and p15 through
+`let`). The move is now `CannotMoveOutOfBorrow`. A `mut` parameter is copied
+in and out (#848), so it may be moved out of only if it is re-assigned before
+every return, as `stdlib/option.affine`'s `take` does. Not covered: extern
+`ref` parameters (an open owner decision); a `ref` parameter passed by value
+to a function that consumes it (#880's by-value residual); a move through a
+pattern match.
+| `partial`
+| `test/test_ref_param_move_888.ml` (12 cases; the 6 hole cases are accepted
+on `4c9ab4a`)
 |===
 
 == Still open — read before claiming "sound"
@@ -362,10 +474,24 @@ row in the table above, restated for the hurried reader — not a separate list:
 Why3 reject an early `return` instead of silently dropping it — so it is no longer
 a "still open" residual. Treat all non-reference backends as experimental anyway,
 see `docs/CAPABILITY-MATRIX.adoc`.)
+* *References* (#847 / #857, `removed` by ADR-028 option E) — the 19 known
+programs cannot be written in v1. That is a removal, not a soundness result for
+what is left: moves and call-site exclusivity through parameter modes have not
+yet had the probing round ADR-028 asks for.
+* *Extern `ref` parameters* (#884 p03, `assumed`) — read-only by contract, not
+checked; see _Trusted base_.
+
+* *Owned-value duplication outside `let`* (#880, `partial`) — a by-value
+argument to a non-`own` parameter, aggregate construction, and a field or index
+right-hand side still copy a non-Copy value without a move. Closing them needs
+a decision on which types are Copy (notably `String`).
+* *Move out of a borrowed parameter* (#888, `partial`) — an extern `ref`
+parameter, a `ref` parameter passed by value to a consumer, and a move through
+a pattern match are not covered.
 
 If you are deciding whether AffineScript is "sound enough" for a use, the
-interpreter non-tail resume row above is the one remaining residual, and the
-metatheory caveat below applies to it.
+interpreter non-tail resume row and the #880 and #888 residuals above
+are the remaining residuals in this table, and the metatheory caveat below applies to them.
 
 === Pinned-residual discipline
 
@@ -383,6 +509,23 @@ it". The gate cannot tell those apart. So: *when an `*_xfail` pin reports `XPASS
 the correct first move is to open this ledger, not to silence the test.* This is
 the one place the anti-drift machinery hands off to a human, and it is named here
 so the hand-off is deliberate.
+
+== Trusted base (assumed, not checked)
+
+What the guarantees above rest on without the compiler checking it. Each entry
+is `assumed`: stated so it cannot be mistaken for a checked property, and
+pinned where a test can pin it. This list is repo-wide; component-local trusted
+bases (for example the UTF-8 primitives in
+link:UNICODE-STRINGS.adoc[UNICODE-STRINGS.adoc]) are listed with their
+component.
+
+[horizontal]
+Extern `ref` parameters (ASSUMED):: An `extern fn` never writes through a
+parameter it declares `ref`. A host function that writes takes `own` (or
+`mut`, after v1). The compiler cannot see the host's body, so a `ref` caller's
+"my value is unchanged" holds only if every host honours this. Pinned by
+`test/test_extern_ref_contract.ml` (the ledger row "#884 p03"). Applies to
+every host of every target: wasm imports, Bun-ESM and JS globals.
 
 == Closed holes are not proofs
 

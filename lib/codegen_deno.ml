@@ -632,10 +632,7 @@ const __as_concat = (a, b) => Array.isArray(a) ? a.concat(b) : (a + b);
 // Honest host/runtime primitives underpinning the AffineScript-level
 // stdlib/string.affine (its is_empty/starts_with/ends_with/split/join/
 // replace/... are real AffineScript on top of these).
-const __as_strSub = (s, start, n) => String(s).slice(start, start + n);
-const __as_strGet = (s, i) => String(s)[i];
-const __as_strFind = (s, n) => String(s).indexOf(n);
-// Unicode / UTF-8 octet primitives (docs/UNICODE-STRINGS.adoc). A JS string
+|} ^ Js_codegen.scalar_index_runtime ^ {|// Unicode / UTF-8 octet primitives (docs/UNICODE-STRINGS.adoc). A JS string
 // is UTF-16; these view it as its Unicode scalar values and count the octets
 // of its UTF-8 encoding, so they agree with the interpreter and wasm (which
 // store UTF-8). A lone surrogate is not a scalar value and has no UTF-8
@@ -652,7 +649,7 @@ const __as_codePoints = (s, who) => {
       }
     }
     if (c >= 0xD800 && c <= 0xDFFF) {
-      throw new Error(`${who ?? "code_points"}: lone surrogate at UTF-16 index ${i} (the string is not a sequence of Unicode scalar values; was it cut mid-character by string_sub?)`);
+      throw new Error(`${who ?? "code_points"}: lone surrogate at UTF-16 index ${i} (the string is not a sequence of Unicode scalar values)`);
     }
     out.push(c);
   }
@@ -675,10 +672,6 @@ const __as_stringFromCodePoints = (cps) => {
   }
   return s;
 };
-const __as_charToInt = (c) => String(c).codePointAt(0);
-const __as_intToChar = (n) => String.fromCodePoint(n);
-const __as_strCharCodeAt = (s, i) => (i >= 0 && i < s.length ? s.charCodeAt(i) : -1);
-const __as_strFromCharCode = (n) => String.fromCharCode(n & 0xff);
 const __as_parseInt = (s) => {
   const n = parseInt(String(s), 10);
   return Number.isNaN(n) ? None : Some(n);
@@ -1300,16 +1293,17 @@ let () =
       ("log2", "Math.log2") ];
   b "atan2"     (fun a -> Printf.sprintf "Math.atan2(%s, %s)" (arg 0 a) (arg 1 a));
   b "pow_float" (fun a -> Printf.sprintf "Math.pow(%s, %s)" (arg 0 a) (arg 1 a));
-  b "len"            (fun a -> Printf.sprintf "((%s).length)" (arg 0 a));
-  b "slice"          (fun a -> Printf.sprintf "((%s).slice(%s, %s))"
+  (* #831 / ADR-0029: String indices count Unicode scalar values (the
+     `__as_scalarView` helpers); arrays keep `.length` / `.slice`. *)
+  b "len"            (fun a -> Printf.sprintf "__as_len(%s)" (arg 0 a));
+  b "slice"          (fun a -> Printf.sprintf "__as_slice(%s, %s, %s)"
                                  (arg 0 a) (arg 1 a) (arg 2 a));
-  b "string_length"  (fun a -> Printf.sprintf "((%s).length)" (arg 0 a));
+  b "string_length"  (fun a -> Printf.sprintf "__as_strLen(%s)" (arg 0 a));
   b "string_get"     (fun a -> Printf.sprintf "__as_strGet(%s, %s)" (arg 0 a) (arg 1 a));
   b "string_sub"     (fun a -> Printf.sprintf "__as_strSub(%s, %s, %s)" (arg 0 a) (arg 1 a) (arg 2 a));
   b "string_find"    (fun a -> Printf.sprintf "__as_strFind(%s, %s)" (arg 0 a) (arg 1 a));
-  (* Unicode / UTF-8 octet primitives (docs/UNICODE-STRINGS.adoc): unlike
-     `len`/`string_get`/`string_sub` above (UTF-16 code units on this
-     backend), these mean the same on every backend. *)
+  (* Unicode / UTF-8 octet primitives (docs/UNICODE-STRINGS.adoc): the
+     explicit octet view (`utf8_byte_length`) and the scalar sequence. *)
   b "utf8_byte_length" (fun a -> Printf.sprintf "__as_utf8ByteLength(%s)" (arg 0 a));
   b "code_points"      (fun a -> Printf.sprintf "__as_codePoints(%s)" (arg 0 a));
   b "string_from_code_points"

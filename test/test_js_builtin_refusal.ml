@@ -37,21 +37,23 @@ let accepted src : string =
   | Ok js -> js
   | Error msg -> Alcotest.failf "expected the JS backend to compile, got: %s" msg
 
-(* 1. The program from the issue. *)
+(* 1. The program from the issue. Since #831 the backend provides `len`
+   (and the rest of the String-index family), so only `int_to_string` is
+   refused, and the refusal does not name `len`. *)
 let issue_example () =
-  refused ~names:[ "int_to_string"; "len" ]
-    "fn main() -> () { println(int_to_string(len(\"abc\"))); }\n"
+  let src = "fn main() -> () { println(int_to_string(len(\"abc\"))); }\n" in
+  refused ~names:[ "int_to_string" ] src;
+  match compile_js src with
+  | Error msg ->
+    Alcotest.(check bool) ("refusal does not name `len`: " ^ msg) false
+      (contains ~needle:"`len`" msg)
+  | Ok _ -> ()
 
-(* 2. Each string builtin named in #831/#832 is refused by its own name, and
-   the refusal names nothing the program did not use. *)
+(* 2. Each string builtin named in #832 that the backend still lacks is
+   refused by its own name, and the refusal names nothing the program did
+   not use. (The String-index family is provided since #831: see 2b.) *)
 let string_builtins =
-  [ ("len", "fn f(s: String) -> Int { len(s) }");
-    ("string_length", "fn f(s: String) -> Int { string_length(s) }");
-    ("string_get", "fn f(s: String) -> Char { string_get(s, 0) }");
-    ("string_sub", "fn f(s: String) -> String { string_sub(s, 0, 1) }");
-    ("string_find", "fn f(s: String) -> Int { string_find(s, \"a\") }");
-    ("string_char_code_at", "fn f(s: String) -> Int { string_char_code_at(s, 0) }");
-    ("char_to_int", "fn f(c: Char) -> Int { char_to_int(c) }");
+  [ ("to_lowercase", "fn f(s: String) -> String { to_lowercase(s) }");
     ("int_to_string", "fn f(n: Int) -> String { int_to_string(n) }");
     ("float_to_string", "fn f(x: Float) -> String { float_to_string(x) }");
     ("to_uppercase", "fn f(s: String) -> String { to_uppercase(s) }");
@@ -70,6 +72,23 @@ let each_string_builtin () =
            string_builtins
        | Ok _ -> ()))
     string_builtins
+
+(* 2b. #831 / ADR-0029: the String-index family is provided (counting
+   Unicode scalar values; behaviour is checked against Unicode on every
+   backend by test/test_unicode_octets.ml), so none of it is refused. *)
+let index_builtins_provided () =
+  List.iter (fun src -> ignore (accepted (src ^ "\n")))
+    [ "fn f(s: String) -> Int { len(s) }";
+      "fn f(s: String) -> Int { string_length(s) }";
+      "fn f(s: String) -> Char { string_get(s, 0) }";
+      "fn f(s: String) -> String { string_sub(s, 0, 1) }";
+      "fn f(s: String) -> Int { string_find(s, \"a\") }";
+      "fn f(s: String) -> Int { string_char_code_at(s, 0) }";
+      "fn f(n: Int) -> String { string_from_char_code(n) }";
+      "fn f(s: String) -> String { slice(s, 0, 1) }";
+      "fn f(c: Char) -> Int { char_to_int(c) }";
+      "fn f(n: Int) -> Char { int_to_char(n) }";
+      "fn f(c: Char) -> String { char_to_string(c) }" ]
 
 (* 3. Closed world: every name the resolver seeds as a builtin is either
    bound by the emitted runtime or refused.  A builtin added to the resolver
@@ -138,23 +157,23 @@ let program_bindings_shadow () =
 
 (* 6. A binder hides the builtin only in its own scope. *)
 let shadow_is_scoped () =
-  refused ~names:[ "len" ]
-    "fn g(len: Int) -> Int { len }\n\
-     fn f(s: String) -> Int { len(s) }\n";
-  refused ~names:[ "len" ]
-    "fn f(s: String) -> Int { let n = len(s); let len = 3; n + len }\n"
+  refused ~names:[ "trim" ]
+    "fn g(trim: Int) -> Int { trim }\n\
+     fn f(s: String) -> String { trim(s) }\n";
+  refused ~names:[ "trim" ]
+    "fn f(s: String) -> Int { let n = trim(s); let trim = 3; trim }\n"
 
 (* 7. The reference is found wherever it sits: lambda body, match arm,
    constant initialiser, loop body. *)
 let nested_references () =
   refused ~names:[ "int_to_string" ]
     "fn f() -> String { let g = fn(n: Int) => int_to_string(n); g(1) }\n";
-  refused ~names:[ "len" ]
+  refused ~names:[ "trim" ]
     "enum Box { Full(String), Empty }\n\
-     fn f(o: Box) -> Int { match o { Full(s) => len(s), Empty => 0 } }\n";
-  refused ~names:[ "len" ] "const N: Int = len(\"abc\");\n";
-  refused ~names:[ "len" ]
-    "fn f(s: String) -> Int { let mut i = 0; while i < len(s) { i = i + 1; } i }\n"
+     fn f(o: Box) -> String { match o { Full(s) => trim(s), Empty => \"\" } }\n";
+  refused ~names:[ "trim" ] "const N: String = trim(\"abc\");\n";
+  refused ~names:[ "trim" ]
+    "fn f(s: String) -> Int { let mut i = 0; while trim(s) == \"\" { i = i + 1; } i }\n"
 
 (* 8. A program with no builtin reference is untouched. *)
 let no_builtins_unaffected () =
@@ -164,6 +183,7 @@ let no_builtins_unaffected () =
 let tests = [
   Alcotest.test_case "issue #832 example is refused by name" `Quick issue_example;
   Alcotest.test_case "each string builtin is refused by its own name" `Quick each_string_builtin;
+  Alcotest.test_case "the #831 String-index builtins are provided" `Quick index_builtins_provided;
   Alcotest.test_case "every resolver builtin is bound or refused" `Quick every_resolver_builtin_bound_or_refused;
   Alcotest.test_case "prelude builtins still compile" `Quick provided_builtins_compile;
   Alcotest.test_case "a program binding shadows the builtin" `Quick program_bindings_shadow;

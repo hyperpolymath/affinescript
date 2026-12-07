@@ -118,6 +118,14 @@ type state = {
       a borrow of them is sound. CORE-01 pt2 / #177 (return-escape). *)
   mutable callee_owned_params : Symbol.symbol_id list;
 
+  (** The caller's loan behind each [ref]/[mut] parameter of the current
+      function, keyed by the parameter's sym-id. The callee only borrows
+      these values, so moving out of one (passing it to an [own] parameter,
+      or a [let] of a non-Copy value) is [CannotMoveOutOfBorrow]: otherwise
+      `fn steal(ref p: Point) -> Int = consume(p)` lets the caller consume
+      [p] a second time. #888. *)
+  mutable param_loans : (Symbol.symbol_id * borrow) list;
+
   (** Sym-ids of bindings declared @linear (`QOne`) in the current
       function — surfaced as explicit `@linear` annotations on lets/params
       and as inferred `QOne` from a [Cmd _] type annotation.  Maintained
@@ -428,6 +436,7 @@ let create () : state =
     ref_bindings = [];
     block_local_syms = [];
     callee_owned_params = [];
+    param_loans = [];
     linear_bindings = [];
     result_borrows = [];
     next_origin = 1;   (* 0 is reserved as default_origin (the M1 global origin) *)
@@ -588,12 +597,33 @@ let find_conflicting_borrow (state : state) (new_borrow : borrow) : borrow optio
 
 (** Record a move *)
 let record_move (state : state) (place : place) (span : Span.t) : unit result =
+  (* #888: a [ref] parameter is the caller's; the callee may never move out
+     of it (nor out of a field or element of it). A [mut] parameter may be
+     moved out of, as `take` does (`let r = opt; opt = None; r`), but must
+     be re-assigned before every return: see [check_mut_params_restored]. *)
+  match Option.bind (root_var place) (fun s -> List.assoc_opt s state.param_loans) with
+  | Some loan when loan.b_kind = Shared -> Error (CannotMoveOutOfBorrow (place, loan))
+  | _ ->
   (* Check for active borrows *)
   match List.find_opt (fun b -> places_overlap place b.b_place) state.borrows with
   | Some borrow -> Error (MoveWhileBorrowed (place, borrow))
   | None ->
     state.moved <- { m_place = place; m_span = span } :: state.moved;
     Ok ()
+
+(** #888: at a return (or the end of the body) no [mut] parameter may still be
+    moved out of — the caller gets it back. A move is cleared by a whole-place
+    assignment, so `let r = opt; opt = None; r` passes. *)
+let check_mut_params_restored (state : state) : unit result =
+  match
+    List.find_map (fun mr ->
+      match Option.bind (root_var mr.m_place)
+              (fun s -> List.assoc_opt s state.param_loans) with
+      | Some loan -> Some (mr.m_place, loan)
+      | None -> None) state.moved
+  with
+  | Some (place, loan) -> Error (CannotMoveOutOfBorrow (place, loan))
+  | None -> Ok ()
 
 (** Check if a place is mutable *)
 let is_mutable (state : state) (place : place) : bool =
@@ -1604,8 +1634,9 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
            binding (local or by-value/own param) escapes the frame. The
            let-graph is live here, so `return r` (r = &local/&byval-param)
            is caught — the pt1 tail-only check missed it. *)
-        check_return_escape state symbols e
-      | None -> Ok ()
+        let* () = check_return_escape state symbols e in
+        check_mut_params_restored state
+      | None -> check_mut_params_restored state
     end
 
   | ExprHandle eh ->
@@ -1838,6 +1869,36 @@ and check_stmt (ctx : context) (state : state) (symbols : Symbol.t) (stmt : stmt
     | _ -> ()
     end;
     let* () = check_expr ctx state symbols sl.sl_value in
+    (* ISO-1: `let b = a` of a non-Copy value is a MOVE of `a`. It used to
+       record nothing, so both binders stayed usable and
+       `let b = a; free(a); free(b)` (a double free of an owned handle) was
+       accepted. Copy-ness comes from the type checker's inferred type for
+       the right-hand variable ([Typecheck.let_var_rhs_is_copy]); a let
+       annotation is the fallback when the type checker did not run. Only a
+       bare local variable moves here: a field/index right-hand side is a
+       partial move this lexical checker cannot express without rejecting
+       the sibling fields, and is left as it was (see docs/SOUNDNESS.adoc).
+       `mut T` is not Copy, so if exclusive references exist this is also
+       ADR-028's R4 (`let r2 = r` moves `r`). #880. *)
+    let* () =
+      let rec peel = function ExprSpan (e, _) -> peel e | e -> e in
+      match peel sl.sl_value with
+      | ExprVar id ->
+        let copy =
+          match Typecheck.let_var_rhs_is_copy id.span with
+          | Some c -> c
+          | None ->
+            (match sl.sl_ty with
+             | Some _ -> is_copy_type sl.sl_ty
+             | None -> true (* untyped and unannotated: keep old behaviour *))
+        in
+        if copy then Ok ()
+        else
+          (match expr_to_place symbols sl.sl_value with
+           | Some (PlaceVar _ as place) -> record_move state place id.span
+           | _ -> Ok ())
+      | _ -> Ok ()
+    in
     (* Borrow-graph: bind the let symbol to the borrow if RHS is a ref;
        and record the symbol as block-local for outlives validation. *)
     record_ref_binding state symbols sl.sl_pat sl.sl_value;
@@ -1948,6 +2009,19 @@ and check_stmt (ctx : context) (state : state) (symbols : Symbol.t) (stmt : stmt
             | _ -> None
           in
           let* () = check_expr ctx state symbols rhs in
+          (* ISO-1: `b = a` of a non-Copy `a` moves `a`, exactly as
+             `let b = a` does (see [StmtLet]). A self-assignment `x = x`
+             is revived by the whole-place write just below. *)
+          let* () =
+            let rec peel = function ExprSpan (e, _) -> peel e | e -> e in
+            match peel rhs with
+            | ExprVar id
+              when Typecheck.let_var_rhs_is_copy id.span = Some false ->
+              (match expr_to_place symbols rhs with
+               | Some (PlaceVar _ as p) -> record_move state p id.span
+               | _ -> Ok ())
+            | _ -> Ok ()
+          in
           if is_whole_place_write then
             state.moved <-
               List.filter (fun mr -> not (places_overlap mr.m_place place))
@@ -2026,11 +2100,36 @@ and check_stmt (ctx : context) (state : state) (symbols : Symbol.t) (stmt : stmt
     state.block_local_syms <- snap_block_locals;
     state.mutable_bindings <- snap_mutable;
     r
-  | StmtFor (_pat, iter, body) ->
+  | StmtFor (pat, iter, body) ->
     (* CORE-01 pt3 Slice C' / #177 — same 2-iteration pass as
        [StmtWhile]; see comment there for rationale. *)
     let* () = check_expr ctx state symbols iter in
     let* () = check_block ctx state symbols body in
+    (* The loop pattern is bound afresh on every iteration, so a move of a
+       pattern variable in iteration 1 does not make it moved in iteration 2
+       (`for e in es { consume(e) }`, or `let (k, v) = e` since ISO-1 made a
+       non-Copy `let` a move). Forget those moves before the second pass.
+       Moves of anything bound outside the loop are kept, so moving an outer
+       value inside the loop is still rejected. *)
+    let rec pat_names acc = function
+      | PatVar id -> id.name :: acc
+      | PatAs (id, p) -> pat_names (id.name :: acc) p
+      | PatCon (_, ps) | PatTuple ps -> List.fold_left pat_names acc ps
+      | PatRecord (fs, _) ->
+        List.fold_left (fun acc (id, po) ->
+          match po with Some p -> pat_names acc p | None -> id.name :: acc) acc fs
+      | PatOr (p, _) -> pat_names acc p
+      | PatWildcard _ | PatLit _ -> acc
+    in
+    let loop_syms =
+      List.filter_map (fun n ->
+        Option.map (fun s -> s.Symbol.sym_id) (lookup_symbol_by_name symbols n))
+        (pat_names [] pat)
+    in
+    state.moved <- List.filter (fun mr ->
+      match root_var mr.m_place with
+      | Some s -> not (List.mem s loop_syms)
+      | None -> true) state.moved;
     let snap_borrows = state.borrows in
     let snap_moved = state.moved in
     let snap_ref_bindings = state.ref_bindings in
@@ -2073,7 +2172,12 @@ let check_function ?(extra_mut_bindings = []) (ctx : context) (symbols : Symbol.
         | None | Some Own ->
           state.callee_owned_params <-
             sym.sym_id :: state.callee_owned_params
-        | Some Ref | Some Mut -> ());
+        | Some Ref | Some Mut ->
+          let b_kind = if own = Some Mut then Exclusive else Shared in
+          let loan = { b_place = PlaceVar (p.p_name.name, sym.sym_id);
+                       b_kind; b_span = p.p_name.span;
+                       b_id = fresh_id state; b_origin = fresh_origin state } in
+          state.param_loans <- (sym.sym_id, loan) :: state.param_loans);
        (* Slice D / #177: track @linear-annotated params for the
           capture-rejection check on subsequent ExprLambda's. *)
        if p.p_quantity = Some QOne then
@@ -2087,12 +2191,16 @@ let check_function ?(extra_mut_bindings = []) (ctx : context) (symbols : Symbol.
     (* Implicit-tail return of a *direct* `&param` (no `let`, no `return`):
        the pt1 block-tail check only knew block-locals, not by-value params.
        `return`-statement escapes are caught inline in ExprReturn. *)
-    (match blk.blk_expr with
-     | Some tail -> check_return_escape state symbols tail
-     | None -> Ok ())
+    let* () =
+      match blk.blk_expr with
+      | Some tail -> check_return_escape state symbols tail
+      | None -> Ok ()
+    in
+    check_mut_params_restored state
   | FnExpr e ->
     let* () = check_expr ctx state symbols e in
-    check_return_escape state symbols e
+    let* () = check_return_escape state symbols e in
+    check_mut_params_restored state
   | FnExtern -> Ok ()  (* No body to borrow-check *)
 
 (** Check a program *)

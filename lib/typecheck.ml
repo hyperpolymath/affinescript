@@ -259,6 +259,41 @@ let statement_calls : expr list ref = ref []
 
 let rec strip_spans = function ExprSpan (e, _) -> strip_spans e | e -> e
 
+(** ISO-1: the type of every [let x = y] whose right-hand side is a bare
+    variable, keyed by that variable occurrence's span. The borrow checker
+    has no types of its own; it reads this table to decide whether the
+    [let] copies [y] (a Copy type) or moves it (anything else). Without it,
+    [let b = a] of an owned non-Copy handle left both [a] and [b] usable,
+    so [free(a); free(b)] was accepted. Stored as the inference type
+    itself, so [repr] at borrow time sees the final substitution. Reset
+    by [check_program]. *)
+let let_var_rhs_types : (Span.t, ty) Hashtbl.t = Hashtbl.create 64
+
+let note_let_var_rhs (rhs : expr) (ty : ty) : unit =
+  match strip_spans rhs with
+  | ExprVar id -> Hashtbl.replace let_var_rhs_types id.span ty
+  | _ -> ()
+
+(** Is a value of this (fully inferred) type duplicated by a plain copy
+    without breaking ownership? Scalars, shared references ([ref T]),
+    functions, and tuples of Copy types are Copy. Everything else —
+    records, variants, arrays, strings, extern/user types, owned and
+    exclusive ([mut T]) references, rigid type parameters, and still-unbound
+    inference variables — is not, so a [let] of it is a move. *)
+let rec is_copy_ty (t : ty) : bool =
+  match repr t with
+  | TCon ("Int" | "Float" | "Bool" | "Char" | "Unit" | "Never") -> true
+  | TTuple ts -> List.for_all is_copy_ty ts
+  | TRef _ -> true
+  | TArrow _ -> true
+  | _ -> false
+
+(** [Some copy] when the type checker typed [let _ = <var at span>];
+    [None] when it did not (the borrow checker was run without the type
+    checker, e.g. a unit test that calls [Borrow.check_program] directly). *)
+let let_var_rhs_is_copy (span : Span.t) : bool option =
+  Option.map is_copy_ty (Hashtbl.find_opt let_var_rhs_types span)
+
 let note_statement_call (e : expr) : unit =
   match strip_spans e with
   | ExprApp (f, _) as app ->
@@ -939,6 +974,13 @@ let poly_builtin_sites : (expr * ty) list ref = ref []
 
 let reset_poly_builtin_sites () : unit = poly_builtin_sites := []
 
+(** The schemes [register_builtins] binds for `slice` / `show` / `len`. A
+    call is recorded in {!poly_builtin_sites} only when its callee still
+    resolves to the builtin's own scheme (physical identity), so a local or
+    user binding of the same name (#841: user definitions win) is never
+    rewritten into a `__builtin:` lowering. *)
+let builtin_poly_schemes : (string * scheme) list ref = ref []
+
 (** Float heap wall — heterogeneous tuples. A tuple with at least one scalar
     `Float` field is laid out with uniform 8-byte cells (see {!Ast.ExprCellTuple}).
     These two physical-identity *maps* carry the per-cell kinds (a set is not
@@ -1147,7 +1189,11 @@ let rec synth (ctx : context) (expr : expr) : ty result =
     (* #560: remember the instantiated type at `slice`/`show` calls; the
        argument type is read off it after [apply_args] has unified it. *)
     (match fn_expr, args with
-     | ExprVar { name = ("slice" | "show"); _ }, _ :: _ ->
+     | ExprVar { name = ("slice" | "show" | "len") as n; _ }, _ :: _
+       when (match Hashtbl.find_opt ctx.name_types n,
+                   List.assoc_opt n !builtin_poly_schemes with
+             | Some a, Some b -> a == b
+             | _ -> false) ->
        poly_builtin_sites := (app_node, fn_ty) :: !poly_builtin_sites
      | _ -> ());
     begin match args with
@@ -1735,6 +1781,7 @@ and check_stmt (ctx : context) (stmt : stmt) : unit result =
         synth ctx sl_value
     end in
     exit_level ctx;
+    note_let_var_rhs sl_value val_ty;
     let* bindings = check_pattern ctx sl_pat val_ty in
     (* Bind each name to *its own* type. For a plain [let x = e] the sole
        binding's type is [val_ty], so this generalizes exactly as before;
@@ -1749,7 +1796,10 @@ and check_stmt (ctx : context) (stmt : stmt) : unit result =
     Ok ()
   | StmtAssign (lhs, _op, rhs) ->
     let* lhs_ty = synth ctx lhs in
-    check ctx rhs lhs_ty
+    let* () = check ctx rhs lhs_ty in
+    (* ISO-1: `b = a` copies or moves `a` exactly as `let b = a` does. *)
+    note_let_var_rhs rhs lhs_ty;
+    Ok ()
   | StmtWhile (cond, body) ->
     let* () = check ctx cond ty_bool in
     let prev = ctx.in_loop in
@@ -1880,6 +1930,18 @@ let elab_poly_builtin (id : ident) (fty : ty) (args : expr list) : expr =
   (* #836: `__builtin:` names cannot be written in source, so a program's
      own `string_slice` / `int_to_string` never captures these calls. *)
   | "slice", Some (TCon "String"), _ -> call "__builtin:string_slice"
+  (* #831 / ADR-0029: `len` on a String counts Unicode scalar values, which
+     core wasm cannot read off the length word (that is the octet count, and
+     arrays share the arm), so the String case gets its own lowering. *)
+  | "len", Some (TCon "String"), _ -> call "__builtin:string_len"
+  | "len", Some (TApp (TCon "Array", _)), _ -> ExprApp (ExprVar id, args)
+  (* Any other argument type (a type parameter, an unresolved variable): core
+     wasm cannot tell a String's scalar count from an array's length word, so
+     the call is renamed for a loud, named refusal instead of silently
+     reading octets. *)
+  | "len", Some t, _ ->
+    let tname = match t with TCon c -> c | TApp (TCon c, _) -> c | _ -> "this type" in
+    call ("__len_unresolved:" ^ tname)
   | "show", Some (TCon "Int"), _ -> call "__builtin:int_to_string"
   | "show", Some (TCon "Bool"), [b] ->
     ExprIf { ei_cond = b;
@@ -2049,13 +2111,12 @@ let elaborate_string_concat (program : program) : program =
     || !cell_record_sites <> [] || !cell_field_sites <> []
     || !poly_builtin_sites <> []
   in
-  (* #560: a program that defines its own `slice`/`show` keeps calling it. *)
+  (* #560: a program that defines its own `slice`/`show`/`len` keeps calling it. *)
+  let poly n = n = "slice" || n = "show" || n = "len" in
   poly_builtin_shadowed :=
     List.filter_map (function
-      | TopFn fd when fd.fd_name.name = "slice" || fd.fd_name.name = "show" ->
-        Some fd.fd_name.name
-      | TopExternFn { ef_name; _ }
-        when ef_name.name = "slice" || ef_name.name = "show" -> Some ef_name.name
+      | TopFn fd when poly fd.fd_name.name -> Some fd.fd_name.name
+      | TopExternFn { ef_name; _ } when poly ef_name.name -> Some ef_name.name
       | _ -> None) program.prog_decls;
   let result =
     if any_sites
@@ -2255,6 +2316,10 @@ let register_builtins (ctx : context) : unit =
     (TArrow (ty_int, QOmega, ty_string, EPure));
   bind_scheme ctx "show"
     (poly1 (fun a -> TArrow (a, QOmega, ty_string, EPure)));
+  builtin_poly_schemes :=
+    List.filter_map (fun n ->
+        Option.map (fun sc -> (n, sc)) (Hashtbl.find_opt ctx.name_types n))
+      [ "slice"; "show"; "len" ];
   (* Reconcile with the resolver builtin-seed list (resolve.ml seed_builtins):
      file-I/O / env / time / float-math builtins were seeded for resolution
      but never typed here, so stdlib files using them failed typecheck with
@@ -2782,6 +2847,7 @@ let check_program ?(import_types : (string, scheme) Hashtbl.t option)
     : (context, type_error) Result.t =
   try
   statement_calls := [];
+  Hashtbl.reset let_var_rhs_types;
   let ctx = create_context symbols in
   register_builtins ctx;
   (* ADR-014 / #228: record `use Mod;` qualifiers so qualified type/effect

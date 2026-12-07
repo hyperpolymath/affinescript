@@ -7,7 +7,7 @@
 // edits). The owner adds the standard docs header when signing, as on the
 // parked drafts in issues-drafts/.
 
-Status:: *Proposed* — draft decision record for the owner. Nothing here is decided, and no compiler code changes with it.
+Status:: *Accepted: option E* — owner decision recorded on https://github.com/hyperpolymath/affinescript/issues/553#issuecomment-7486231311[#553] (2026-12-07): withdraw `&` and `&mut` for v1. Implemented by `lib/v1_surface.ml` (refused at the parse front door on every path; tests `test/test_v1_surface.ml`; ledger row in link:../SOUNDNESS.adoc[`docs/SOUNDNESS.adoc`]). #848 (the `mut`-parameter write) stays a separate fix. Option D, with the #857 fixes, can be reconsidered after v1. The text below is the record as proposed (2026-12-01).
 Date:: 2026-12-01
 Issue:: https://github.com/hyperpolymath/affinescript/issues/553[#553] (ADR-022 implementation M1–M4); v1 ledger https://github.com/hyperpolymath/affinescript/issues/563[#563], T1 item 7
 Supersedes:: nothing. Amends the *options* open under link:0022-polonius-origin-variables.adoc[ADR-022]; ADR-022's design stands.

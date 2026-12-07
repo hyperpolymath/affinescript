@@ -212,9 +212,19 @@ let drive (type a) ~file
       in
       raise (Parse_error (msg, span))
 
+(** Apply the v1 reference-surface gate (ADR-028 option E, #553) to a
+    freshly parsed tree. A refusal is a [Parse_error], so every caller that
+    already reports parse errors reports this one the same way. *)
+let gate_v1 (result : (unit, string * Span.t) result) : unit =
+  match result with
+  | Ok () -> ()
+  | Error (msg, span) -> raise (Parse_error (msg, span))
+
 (** Parse a program from a string *)
 let parse_string ~file content =
-  drive ~file Parser.Incremental.program (Lexer.from_string ~file content)
+  let prog = drive ~file Parser.Incremental.program (Lexer.from_string ~file content) in
+  gate_v1 (V1_surface.check_program prog);
+  prog
 
 (** Parse a program from a file *)
 let parse_file filename =
@@ -227,4 +237,6 @@ let parse_file filename =
 
 (** Parse a single expression from a string *)
 let parse_expr ~file content =
-  drive ~file Parser.Incremental.expr_only (Lexer.from_string ~file content)
+  let e = drive ~file Parser.Incremental.expr_only (Lexer.from_string ~file content) in
+  gate_v1 (V1_surface.check_expr_only e);
+  e
