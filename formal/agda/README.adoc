@@ -155,12 +155,14 @@ container image; toolchain pinned as in the table above):
 
 Not established:
 
-* *An independent record of the Agda binary's digest.* The SHA-256 above was
-  computed from the download (twice, identical) and is pinned in CI from
-  then on (trust on first use). It was not compared with a digest published
-  by the Agda project: the release page and API were not reachable from the
-  session. Anyone with access can confirm it against the release asset's
-  `digest` field on GitHub. (An earlier session's attempt to build 2.7.0.1
+* *A digest published by the Agda project.* The SHA-256 above was computed
+  from the download (twice, identical) and is pinned in CI from then on.
+  On 2026-12-07 a second, independent download by a different session (the
+  owner's hub) gave the same SHA-256. So *two independent downloads agree*.
+  It has still not been compared with a digest published by the Agda
+  project: the release page and API were not reachable from either session.
+  Anyone with access can confirm it against the release asset's `digest`
+  field on GitHub. (An earlier session's attempt to build 2.7.0.1
   from Hackage failed on `cabal-install` 3.8.1's root-key check; this
   session used the release binary instead.)
 * *The nine `BorrowProvenance` mutations* were run on 2.6.3 only, not
