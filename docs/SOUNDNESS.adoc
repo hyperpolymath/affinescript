@@ -4,8 +4,8 @@
 // Freshness stamp — a real main-ancestor commit (survives squash-merge); advance
 // it (and --reseal) in any change that touches a soundness path. See "Keeping
 // this honest" and tools/check-soundness-ledger.sh (property 4).
-:ground-truth-sha: 28d949f
-:ground-truth-date: 2026-12-05
+:ground-truth-sha: 4c9ab4a
+:ground-truth-date: 2026-12-07
 :stamp-verified-by: tools/check-soundness-ledger.sh
 :toc: macro
 :toclevels: 2
@@ -347,6 +347,23 @@ mutual references that `check` and `compile` accept; it now calls
 | `test/test_interp_eval.ml` (18 cases: each program passes the full frontend,
 then its interpreter output is compared with the expected lines and with the
 Bun-ESM output of the same program; all 18 fail on `4248912`).
+
+| #880
+| A `let` or assignment whose right-hand side is a variable of a non-Copy type
+moves that variable (ISO-1). It used to record nothing, so
+`let b = a; region_free(a); region_free(b)` (a double free of an owned
+handle) passed `check`. Copy types are the scalars, `ref T`, functions and
+tuples of Copy types, read from the type checker's inferred type; records,
+variants, arrays, `String`, extern and user types, `own T`, `mut T` and type
+parameters move. A `for` loop's pattern variables are re-bound each
+iteration, so moving one is no longer reported in the second pass. Not
+covered (duplication through other routes, still accepted): a by-value
+argument to a non-`own` parameter, aggregate construction (`(a, 0)`), and a
+field or index right-hand side. CE-1 (two constructor calls) is an API
+issue, not a checker hole: there is no region API in this repo.
+| `partial`
+| `test/test_let_move_880.ml` (15 cases; the 5 ISO-1 programs are accepted
+on `4c9ab4a`)
 |===
 
 == Still open — read before claiming "sound"
@@ -363,9 +380,14 @@ Why3 reject an early `return` instead of silently dropping it — so it is no lo
 a "still open" residual. Treat all non-reference backends as experimental anyway,
 see `docs/CAPABILITY-MATRIX.adoc`.)
 
+* *Owned-value duplication outside `let`* (#880, `partial`) — a by-value
+argument to a non-`own` parameter, aggregate construction, and a field or index
+right-hand side still copy a non-Copy value without a move. Closing them needs
+a decision on which types are Copy (notably `String`).
+
 If you are deciding whether AffineScript is "sound enough" for a use, the
-interpreter non-tail resume row above is the one remaining residual, and the
-metatheory caveat below applies to it.
+interpreter non-tail resume row and the #880 residual above are the remaining
+residuals in this table, and the metatheory caveat below applies to them.
 
 === Pinned-residual discipline
 

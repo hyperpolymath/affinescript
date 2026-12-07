@@ -259,6 +259,41 @@ let statement_calls : expr list ref = ref []
 
 let rec strip_spans = function ExprSpan (e, _) -> strip_spans e | e -> e
 
+(** ISO-1: the type of every [let x = y] whose right-hand side is a bare
+    variable, keyed by that variable occurrence's span. The borrow checker
+    has no types of its own; it reads this table to decide whether the
+    [let] copies [y] (a Copy type) or moves it (anything else). Without it,
+    [let b = a] of an owned non-Copy handle left both [a] and [b] usable,
+    so [free(a); free(b)] was accepted. Stored as the inference type
+    itself, so [repr] at borrow time sees the final substitution. Reset
+    by [check_program]. *)
+let let_var_rhs_types : (Span.t, ty) Hashtbl.t = Hashtbl.create 64
+
+let note_let_var_rhs (rhs : expr) (ty : ty) : unit =
+  match strip_spans rhs with
+  | ExprVar id -> Hashtbl.replace let_var_rhs_types id.span ty
+  | _ -> ()
+
+(** Is a value of this (fully inferred) type duplicated by a plain copy
+    without breaking ownership? Scalars, shared references ([ref T]),
+    functions, and tuples of Copy types are Copy. Everything else —
+    records, variants, arrays, strings, extern/user types, owned and
+    exclusive ([mut T]) references, rigid type parameters, and still-unbound
+    inference variables — is not, so a [let] of it is a move. *)
+let rec is_copy_ty (t : ty) : bool =
+  match repr t with
+  | TCon ("Int" | "Float" | "Bool" | "Char" | "Unit" | "Never") -> true
+  | TTuple ts -> List.for_all is_copy_ty ts
+  | TRef _ -> true
+  | TArrow _ -> true
+  | _ -> false
+
+(** [Some copy] when the type checker typed [let _ = <var at span>];
+    [None] when it did not (the borrow checker was run without the type
+    checker, e.g. a unit test that calls [Borrow.check_program] directly). *)
+let let_var_rhs_is_copy (span : Span.t) : bool option =
+  Option.map is_copy_ty (Hashtbl.find_opt let_var_rhs_types span)
+
 let note_statement_call (e : expr) : unit =
   match strip_spans e with
   | ExprApp (f, _) as app ->
@@ -1735,6 +1770,7 @@ and check_stmt (ctx : context) (stmt : stmt) : unit result =
         synth ctx sl_value
     end in
     exit_level ctx;
+    note_let_var_rhs sl_value val_ty;
     let* bindings = check_pattern ctx sl_pat val_ty in
     (* Bind each name to *its own* type. For a plain [let x = e] the sole
        binding's type is [val_ty], so this generalizes exactly as before;
@@ -1749,7 +1785,10 @@ and check_stmt (ctx : context) (stmt : stmt) : unit result =
     Ok ()
   | StmtAssign (lhs, _op, rhs) ->
     let* lhs_ty = synth ctx lhs in
-    check ctx rhs lhs_ty
+    let* () = check ctx rhs lhs_ty in
+    (* ISO-1: `b = a` copies or moves `a` exactly as `let b = a` does. *)
+    note_let_var_rhs rhs lhs_ty;
+    Ok ()
   | StmtWhile (cond, body) ->
     let* () = check ctx cond ty_bool in
     let prev = ctx.in_loop in
@@ -2782,6 +2821,7 @@ let check_program ?(import_types : (string, scheme) Hashtbl.t option)
     : (context, type_error) Result.t =
   try
   statement_calls := [];
+  Hashtbl.reset let_var_rhs_types;
   let ctx = create_context symbols in
   register_builtins ctx;
   (* ADR-014 / #228: record `use Mod;` qualifiers so qualified type/effect

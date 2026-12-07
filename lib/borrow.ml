@@ -1838,6 +1838,36 @@ and check_stmt (ctx : context) (state : state) (symbols : Symbol.t) (stmt : stmt
     | _ -> ()
     end;
     let* () = check_expr ctx state symbols sl.sl_value in
+    (* ISO-1: `let b = a` of a non-Copy value is a MOVE of `a`. It used to
+       record nothing, so both binders stayed usable and
+       `let b = a; free(a); free(b)` (a double free of an owned handle) was
+       accepted. Copy-ness comes from the type checker's inferred type for
+       the right-hand variable ([Typecheck.let_var_rhs_is_copy]); a let
+       annotation is the fallback when the type checker did not run. Only a
+       bare local variable moves here: a field/index right-hand side is a
+       partial move this lexical checker cannot express without rejecting
+       the sibling fields, and is left as it was (see docs/SOUNDNESS.adoc).
+       With `&mut e : mut T` (#881) this is also ADR-028's R4: `let r2 = r`
+       of an exclusive reference (not Copy) moves `r`. #880. *)
+    let* () =
+      let rec peel = function ExprSpan (e, _) -> peel e | e -> e in
+      match peel sl.sl_value with
+      | ExprVar id ->
+        let copy =
+          match Typecheck.let_var_rhs_is_copy id.span with
+          | Some c -> c
+          | None ->
+            (match sl.sl_ty with
+             | Some _ -> is_copy_type sl.sl_ty
+             | None -> true (* untyped and unannotated: keep old behaviour *))
+        in
+        if copy then Ok ()
+        else
+          (match expr_to_place symbols sl.sl_value with
+           | Some (PlaceVar _ as place) -> record_move state place id.span
+           | _ -> Ok ())
+      | _ -> Ok ()
+    in
     (* Borrow-graph: bind the let symbol to the borrow if RHS is a ref;
        and record the symbol as block-local for outlives validation. *)
     record_ref_binding state symbols sl.sl_pat sl.sl_value;
@@ -1948,6 +1978,19 @@ and check_stmt (ctx : context) (state : state) (symbols : Symbol.t) (stmt : stmt
             | _ -> None
           in
           let* () = check_expr ctx state symbols rhs in
+          (* ISO-1: `b = a` of a non-Copy `a` moves `a`, exactly as
+             `let b = a` does (see [StmtLet]). A self-assignment `x = x`
+             is revived by the whole-place write just below. *)
+          let* () =
+            let rec peel = function ExprSpan (e, _) -> peel e | e -> e in
+            match peel rhs with
+            | ExprVar id
+              when Typecheck.let_var_rhs_is_copy id.span = Some false ->
+              (match expr_to_place symbols rhs with
+               | Some (PlaceVar _ as p) -> record_move state p id.span
+               | _ -> Ok ())
+            | _ -> Ok ()
+          in
           if is_whole_place_write then
             state.moved <-
               List.filter (fun mr -> not (places_overlap mr.m_place place))
@@ -2026,11 +2069,36 @@ and check_stmt (ctx : context) (state : state) (symbols : Symbol.t) (stmt : stmt
     state.block_local_syms <- snap_block_locals;
     state.mutable_bindings <- snap_mutable;
     r
-  | StmtFor (_pat, iter, body) ->
+  | StmtFor (pat, iter, body) ->
     (* CORE-01 pt3 Slice C' / #177 — same 2-iteration pass as
        [StmtWhile]; see comment there for rationale. *)
     let* () = check_expr ctx state symbols iter in
     let* () = check_block ctx state symbols body in
+    (* The loop pattern is bound afresh on every iteration, so a move of a
+       pattern variable in iteration 1 does not make it moved in iteration 2
+       (`for e in es { consume(e) }`, or `let (k, v) = e` since ISO-1 made a
+       non-Copy `let` a move). Forget those moves before the second pass.
+       Moves of anything bound outside the loop are kept, so moving an outer
+       value inside the loop is still rejected. *)
+    let rec pat_names acc = function
+      | PatVar id -> id.name :: acc
+      | PatAs (id, p) -> pat_names (id.name :: acc) p
+      | PatCon (_, ps) | PatTuple ps -> List.fold_left pat_names acc ps
+      | PatRecord (fs, _) ->
+        List.fold_left (fun acc (id, po) ->
+          match po with Some p -> pat_names acc p | None -> id.name :: acc) acc fs
+      | PatOr (p, _) -> pat_names acc p
+      | PatWildcard _ | PatLit _ -> acc
+    in
+    let loop_syms =
+      List.filter_map (fun n ->
+        Option.map (fun s -> s.Symbol.sym_id) (lookup_symbol_by_name symbols n))
+        (pat_names [] pat)
+    in
+    state.moved <- List.filter (fun mr ->
+      match root_var mr.m_place with
+      | Some s -> not (List.mem s loop_syms)
+      | None -> true) state.moved;
     let snap_borrows = state.borrows in
     let snap_moved = state.moved in
     let snap_ref_bindings = state.ref_bindings in
