@@ -1847,8 +1847,8 @@ and check_stmt (ctx : context) (state : state) (symbols : Symbol.t) (stmt : stmt
        bare local variable moves here: a field/index right-hand side is a
        partial move this lexical checker cannot express without rejecting
        the sibling fields, and is left as it was (see docs/SOUNDNESS.adoc).
-       With `&mut e : mut T` (#881) this is also ADR-028's R4: `let r2 = r`
-       of an exclusive reference (not Copy) moves `r`. #880. *)
+       `mut T` is not Copy, so if exclusive references exist this is also
+       ADR-028's R4 (`let r2 = r` moves `r`). #880. *)
     let* () =
       let rec peel = function ExprSpan (e, _) -> peel e | e -> e in
       match peel sl.sl_value with
