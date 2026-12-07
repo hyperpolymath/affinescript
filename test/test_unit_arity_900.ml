@@ -44,6 +44,43 @@ let eval_result name src expected =
      | Ok v -> Alcotest.failf "%s: result is %s" name (Value.show_value v)
      | Error e -> Alcotest.failf "%s: %s" name (Value.show_eval_error e))
 
+(** A module [unitm] on the loader path, for the import cases. *)
+let with_unitm (k : string -> 'a) : 'a =
+  let dir = Filename.concat (Filename.get_temp_dir_name ())
+      (Printf.sprintf "affine900_%d" (Unix.getpid ())) in
+  (try Unix.mkdir dir 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ());
+  let oc = open_out (Filename.concat dir "unitm.affine") in
+  output_string oc
+    "module unitm;\npub fn f(u: ()) -> Int { 7 }\npub fn z() -> Int { 4 }\n";
+  close_out oc;
+  k dir
+
+let check_with_imports (src : string) : (unit, string) result =
+  with_unitm (fun dir ->
+    let prog = Parse_driver.parse_string ~file:"<900-import>" src in
+    let config =
+      { (Module_loader.default_config ()) with current_dir = dir; search_paths = [ dir ] }
+    in
+    let loader = Module_loader.create config in
+    match Resolve.resolve_program_with_loader prog loader with
+    | Error (e, _) -> Error ("resolve: " ^ Resolve.show_resolve_error e)
+    | Ok (rctx, tctx) ->
+      (match Typecheck.check_program ~import_types:tctx.Typecheck.name_types
+               rctx.symbols prog with
+       | Ok _ -> Ok ()
+       | Error e -> Error (Typecheck.format_type_error e)))
+
+let import_type_error name src =
+  match check_with_imports src with
+  | Error msg when Test_e2e.contains_str "expects 1 arguments, got 0" msg -> ()
+  | Error msg -> Alcotest.failf "%s: expected an arity error, got %s" name msg
+  | Ok () -> Alcotest.failf "%s: expected an arity error, got Ok" name
+
+let import_passed name src =
+  match check_with_imports src with
+  | Ok () -> ()
+  | Error msg -> Alcotest.failf "%s: must be accepted, got %s" name msg
+
 let explicit_unit =
   "module P;\nfn f(u: ()) -> Int { 7 }\nfn main() -> Int { f(()) }\n\
    const result: Int = main();\n"
@@ -84,4 +121,23 @@ let tests = [
                  const result: Int = main();\n" in
       expect_passed "shadow" src;
       eval_result "shadow" src 3);
+  Alcotest.test_case "a recursive f() inside f is held to the arity" `Quick (fun () ->
+    expect_type_error "recursive"
+      "module P;\nfn f(u: ()) -> Int { f() }\nfn main() -> Int { f(()) }\n");
+  Alcotest.test_case "control: a local of another arity shadowing a top-level function"
+    `Quick (fun () ->
+      let src = "module P;\nfn f(u: ()) -> Int { 0 }\n\
+                 fn main() -> Int { let f = fn(a: Int, b: Int) => a + b; f(1, 2) }\n\
+                 const result: Int = main();\n" in
+      expect_passed "shadow2" src;
+      eval_result "shadow2" src 3);
+  Alcotest.test_case "an imported unit-parameter function is held to the arity" `Quick
+    (fun () ->
+      List.iter (fun (name, src) -> import_type_error name src) [
+        ("named", "module P;\nuse unitm::{f};\nfn main() -> Int { f() }\n");
+        ("aliased", "module P;\nuse unitm::{f as g};\nfn main() -> Int { g() }\n");
+        ("glob", "module P;\nuse unitm::*;\nfn main() -> Int { f() }\n") ]);
+  Alcotest.test_case "control: imported f(()) and a zero-parameter z()" `Quick (fun () ->
+    import_passed "explicit" "module P;\nuse unitm::{f};\nfn main() -> Int { f(()) }\n";
+    import_passed "zero" "module P;\nuse unitm::{z};\nfn main() -> Int { z() }\n");
 ]

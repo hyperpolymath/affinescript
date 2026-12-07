@@ -2491,6 +2491,11 @@ let check_fn_decl ?(top = false) (ctx : context) (fd : fn_decl) : unit result =
   ) param_tys fd.fd_params ret_ty in
   (* Bind the function name (allows recursion) *)
   bind_var ctx fd.fd_name.name fn_ty;
+  (* #900: the body sees this binding, so a recursive [f()] is held to the
+     declared arity too. *)
+  (if top then match Hashtbl.find_opt ctx.name_types fd.fd_name.name with
+     | Some sc -> Hashtbl.replace top_fn_arity fd.fd_name.name (sc, List.length fd.fd_params)
+     | None -> ());
   (* Everything the body binds — parameters and block-local `let`s — is
      scoped to it. Only parameters used to be restored, so a local
      `let node = ...` overwrote the module-level `node` in [name_types],
@@ -2543,6 +2548,20 @@ let check_fn_decl ?(top = false) (ctx : context) (fd : fn_decl) : unit result =
     of its type [name], so importers can name the type with its structure
     (an imported struct's fields; imports otherwise carry only value
     schemes). The NUL byte keeps it disjoint from every identifier. *)
+(** #900: reserved [name_types] key under which a module exports the declared
+    parameter count of its top-level function [name], so an importer holds
+    [f()] to the same arity rule (see [top_fn_arity]). The count is the
+    scheme body [TCon "<n>"]; arity cannot be read off the arrows, since a
+    zero-parameter function may return a function. *)
+let arity_def_key (name : string) : string = "\000arity:" ^ name
+
+let name_of_arity_key (key : string) : string option =
+  let pfx = "\000arity:" in
+  let n = String.length pfx in
+  if String.length key > n && String.sub key 0 n = pfx
+  then Some (String.sub key n (String.length key - n))
+  else None
+
 let type_def_key (name : string) : string = "\000type:" ^ name
 
 (** Extract the non-empty type name from a [type_def_key] key, or [None]
@@ -2900,9 +2919,22 @@ let check_program ?(import_types : (string, scheme) Hashtbl.t option)
            the forward pass below, replace it. *)
         Hashtbl.replace ctx.type_env ty_name sc.sc_body
       | None ->
-        Hashtbl.replace ctx.name_types name sc;
-        record_type_arities ctx sc.sc_body) tbl
+        if name_of_arity_key name <> None then
+          Hashtbl.replace ctx.name_types name sc  (* re-exported as is *)
+        else begin
+          Hashtbl.replace ctx.name_types name sc;
+          record_type_arities ctx sc.sc_body
+        end) tbl
   ) import_types;
+  (* #900: an imported function keeps its declared arity, tied to the scheme
+     just installed under its name (an alias imports both under the alias). *)
+  Hashtbl.iter (fun key sc ->
+    match name_of_arity_key key, sc.sc_body with
+    | Some fname, TCon n ->
+      (match int_of_string_opt n, Hashtbl.find_opt ctx.name_types fname with
+       | Some n, Some fsc -> Hashtbl.replace top_fn_arity fname (fsc, n)
+       | _ -> ())
+    | _ -> ()) ctx.name_types;
   (* Forward pass: register all types, effects, traits, impls, and
      function signatures so that mutually recursive declarations resolve. *)
   let* () = List.fold_left (fun acc decl ->
@@ -2964,6 +2996,11 @@ let check_program ?(import_types : (string, scheme) Hashtbl.t option)
       (* ADR-016 / #234 S2b: build the per-call-site effect side-table
          on the fully-checked program. Built, not yet consumed. *)
       populate_call_effects ctx prog;
+      (* #900: export each top-level function's declared arity. *)
+      Hashtbl.iter (fun name (_, n) ->
+        Hashtbl.replace ctx.name_types (arity_def_key name)
+          { sc_tyvars = []; sc_effvars = []; sc_rowvars = [];
+            sc_body = TCon (string_of_int n) }) top_fn_arity;
       Ok ctx
     | Error (qerr, span) ->
       Error (QuantityError (qerr, span))
