@@ -47,7 +47,10 @@ fi
 
 # Bun first (repo policy), Node only as the historical e2e fallback.
 if command -v bun >/dev/null 2>&1; then
-  JS_RUN=(bun)
+  # --no-install: without it Bun auto-installs the *latest* playwright for the
+  # harness's bare require("playwright") (there is no node_modules above the
+  # fixture), which wants a newer Chromium than the pinned one CI installs.
+  JS_RUN=(bun --no-install)
 elif command -v node >/dev/null 2>&1; then
   JS_RUN=(node)
 else

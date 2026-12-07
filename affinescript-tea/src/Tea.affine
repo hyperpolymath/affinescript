@@ -506,16 +506,20 @@ fn patch_keyed<M>(n: Node, old: [Html<M>], fresh: [Html<M>], dispatch: M -> Unit
     j = j + 1;
   }
   let stable = lis_flags(srcs);
-  let mut anchor = n;
-  let mut has_anchor = false;
+  // The anchor is the node placed just after this one, or none yet. It is an
+  // Option, not a copy of `n`: `let anchor = n` would duplicate the parent
+  // handle, which the borrow checker treats as a move (ISO-1).
+  let mut anchor: Option<Node> = None;
   let mut k = len(fresh) - 1;
   while k >= 0 {
     let node = lives[k];
     if srcs[k] < 0 || !stable[k] {
-      if has_anchor { tea_insert_before(n, node, anchor); } else { tea_append(n, node); }
+      match anchor {
+        Some(a) => tea_insert_before(n, node, a),
+        None => tea_append(n, node)
+      }
     }
-    anchor = node;
-    has_anchor = true;
+    anchor = Some(node);
     k = k - 1;
   }
 }
