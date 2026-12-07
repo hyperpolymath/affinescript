@@ -2958,10 +2958,63 @@ let check_program ?(import_types : (string, scheme) Hashtbl.t option)
     | Ok () -> Ok ()
     | Error re -> Error (TraitCoherenceError (Trait.show_resolution_error re))
   in
-  (* Check pass: verify all declarations *)
+  (* Check pass: verify all declarations.
+     #893: a function without a return annotation has only a monomorphic
+     placeholder until its body is checked. A caller checked first would
+     constrain that placeholder and be generalised over its variables, so
+     its scheme is wrong in both directions (too monomorphic, or quantified
+     over a variable the callee later fixes). So such a callee is checked
+     before any declaration that names it, in dependency order, as HM does
+     for a let-rec group. Only a genuine cycle (mutual recursion between
+     unannotated functions) still goes through the placeholder. *)
+  let unannotated : (string, fn_decl) Hashtbl.t = Hashtbl.create 16 in
+  List.iter (function
+    | TopFn fd when Hashtbl.mem forward_placeholders fd.fd_name.name ->
+      if Hashtbl.mem unannotated fd.fd_name.name
+      then Hashtbl.remove forward_placeholders fd.fd_name.name  (* duplicate name: leave order alone *)
+      else Hashtbl.replace unannotated fd.fd_name.name fd
+    | _ -> ()) prog.prog_decls;
+  Hashtbl.filter_map_inplace (fun n fd ->
+    if Hashtbl.mem forward_placeholders n then Some fd else None) unannotated;
+  let started : (string, unit) Hashtbl.t = Hashtbl.create 16 in
+  let deps_of_body = function
+    | FnBlock b -> free_names_block b
+    | FnExpr e -> free_names e
+    | FnExtern -> []
+  in
+  let rec check_deps_first (body : fn_body) (self : string option) : unit result =
+    List.fold_left (fun acc n ->
+      let* () = acc in
+      if Some n = self || Hashtbl.mem started n then Ok ()
+      else match Hashtbl.find_opt unannotated n with
+        | None -> Ok ()
+        | Some fd ->
+          Hashtbl.replace started n ();
+          let* () = check_deps_first fd.fd_body (Some n) in
+          check_decl ctx (TopFn fd))
+      (Ok ()) (List.sort_uniq compare (deps_of_body body))
+  in
   let result = List.fold_left (fun acc decl ->
     let* () = acc in
-    check_decl ctx decl
+    match decl with
+    | TopFn fd when Hashtbl.mem unannotated fd.fd_name.name ->
+      if Hashtbl.mem started fd.fd_name.name then Ok ()
+      else begin
+        Hashtbl.replace started fd.fd_name.name ();
+        let* () = check_deps_first fd.fd_body (Some fd.fd_name.name) in
+        check_decl ctx decl
+      end
+    | TopFn fd ->
+      let* () = check_deps_first fd.fd_body (Some fd.fd_name.name) in
+      check_decl ctx decl
+    | TopImpl ib ->
+      let* () = List.fold_left (fun acc item ->
+        let* () = acc in
+        match item with
+        | ImplFn m -> check_deps_first m.fd_body None
+        | _ -> Ok ()) (Ok ()) ib.ib_items in
+      check_decl ctx decl
+    | _ -> check_decl ctx decl
   ) (Ok ()) prog.prog_decls in
   match result with
   | Ok () ->

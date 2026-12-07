@@ -469,12 +469,14 @@ with it, and the real scheme replaced it unchecked, so `f(1)` against a later
 placeholder is now bound only for functions without a return annotation;
 a function with one is pre-registered with its declared scheme, so forward
 calls to it are checked and instantiate generically. An unannotated
-function's placeholder is unified with a fresh instance of its inferred
-scheme once its body is checked. Residual: a forward call to a function
-*without* a return annotation still sees a monomorphic placeholder, so two
-such calls at different types are rejected (over-rejection, as before).
+function is checked before any declaration that names it, in dependency
+order (as HM checks a let-rec group), so its callers see its generalised
+scheme. Residual: mutually recursive functions without return annotations
+still share a monomorphic placeholder, reconciled against each one's
+inferred scheme after its body is checked; that is sound only once #898
+(unify does not lower type-variable levels) is fixed.
 | `fixed`
-| `test/test_fwd_call_893.ml` (13 cases; the 4 hole cases are accepted, or
+| `test/test_fwd_call_893.ml` (16 cases; the 5 hole cases are accepted, or
 crash the compiler, on `0813905`)
 |===
 

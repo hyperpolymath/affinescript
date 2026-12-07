@@ -86,4 +86,19 @@ let tests = [
       expect_passed "impl"
         "module P;\nfn main() -> Int { f(1) }\n\
          impl Int { fn f(x: String) -> String { x } }\nfn f(x: Int) -> Int { x }\n");
+  Alcotest.test_case "unannotated generic caller of a later unannotated function is checked"
+    `Quick (fun () ->
+      expect_type_error "unannotated chain"
+        "module P;\nfn wrap<T>(x: T) = id(x);\n\
+         fn main() -> Int { let b = wrap(true); 0 }\nfn id(x: Int) = x;\n");
+  Alcotest.test_case "control: an unannotated generic calling a later one stays polymorphic"
+    `Quick (fun () ->
+      expect_passed "unannotated wrap"
+        "module P;\nfn wrap<T>(x: T) = id(x);\nfn id<T>(x: T) = x;\n\
+         fn main() -> Int { let a = wrap(1); let b = wrap(true); a }\n");
+  Alcotest.test_case "control: mutually recursive unannotated functions" `Quick (fun () ->
+    expect_passed "mutual unannotated"
+      "module P;\nfn main() -> Int { if even(4) { 1 } else { 0 } }\n\
+       fn even(n: Int) = if n == 0 { true } else { odd(n - 1) };\n\
+       fn odd(n: Int) = if n == 0 { false } else { even(n - 1) };\n");
 ]
