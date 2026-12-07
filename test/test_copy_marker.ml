@@ -66,6 +66,12 @@ let tests = [
     (fun () ->
       expect_not_copy "forward"
         (prog ("fn main() -> Int { let xs = rep(\"a\", 2); 0 }\n" ^ rep)));
+  Alcotest.test_case "the bound survives unifying T with a local in the body" `Quick
+    (fun () ->
+      expect_not_copy "linked"
+        (prog ("fn rep2<T>(v: T, n: Int) -> [T] where T: Copy \
+                { let mut r = []; r = r ++ [v]; r = r ++ [v]; r }\n\
+                fn main() -> Int { let xs = rep2(\"a\", 2); 0 }")));
   Alcotest.test_case "an unbounded generic cannot pass its T to a Copy-bounded one"
     `Quick (fun () ->
       expect_not_copy "generic"

@@ -448,7 +448,7 @@ field or index right-hand side. CE-1 (two constructor calls) is an API
 issue, not a checker hole: there is no region API in this repo.
 | `partial`
 | `test/test_let_move_880.ml` (15 cases; the 5 ISO-1 programs are accepted
-on `4c9ab4a`); `test/test_copy_marker.ml` (15 cases: the Copy set and the
+on `4c9ab4a`); `test/test_copy_marker.ml` (16 cases: the Copy set and the
 `where T: Copy` bound)
 
 | #888

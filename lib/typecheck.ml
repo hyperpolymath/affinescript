@@ -309,7 +309,7 @@ let copy_enum_defs : (string, Types.tyvar list * ty list) Hashtbl.t =
 (** Type-parameter tyvars bounded [where T: Copy]. Tyvar ids are global, so
     the same id identifies the parameter inside the body and in the
     generalised scheme. *)
-let copy_bounded_tyvars : (Types.tyvar, unit) Hashtbl.t = Hashtbl.create 16
+let copy_bounded_tyvars : (Types.tyvar, unit) Hashtbl.t = Types.copy_bounded_tyvars
 
 (** Instantiations of [where T: Copy] parameters still to check, with the
     span of the variable occurrence that instantiated them. *)
