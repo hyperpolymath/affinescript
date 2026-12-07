@@ -17,6 +17,10 @@
 // `/` is deliberately avoided — it lowers to floating-point division on
 // the Deno-ESM backend.
 
+// #831: base64 works on UTF-8 octets through the explicit byte API of
+// stdlib/utf8.affine (String indices count code points since #831).
+use utf8::{utf8_encode, utf8_decode};
+
 /// Lowercase hex alphabet; the character at index `v` is the digit for
 /// nibble value `v` (0..15).
 fn hex_alphabet() -> String = "0123456789abcdef";
@@ -81,15 +85,15 @@ pub fn from_hex(s: String) -> Int {
 //
 // Unlike hex, base64 is byte-oriented: it groups the *bytes* of its input
 // three at a time and re-packs them as four 6-bit code points. AffineScript
-// has no `Bytes` type yet (stdlib #30), but the compiler exposes the byte
-// view of a `String` directly — `string_char_code_at(s, i)` returns the
-// 0..255 code of the i-th byte and `string_from_char_code(c)` builds a
-// one-byte string from `c & 0xff` (both on the interpreter and Deno-ESM
-// backends; see the implementations in lib/interp.ml / lib/codegen_deno.ml).
-// So `to_base64` / `from_base64` operate on a String whose characters are
-// Latin-1 bytes (0..255) — the natural representation for ASCII text and for
-// the byte buffers a `Bytes` type would later wrap. When stdlib #30 lands,
-// these gain `Bytes` overloads; the String forms stay as the text path.
+// has no `Bytes` type yet (stdlib #30), so bytes are an `[Int]` of 0..255:
+// `to_base64_bytes` / `from_base64_bytes` are the binary path. The String
+// forms `to_base64` / `from_base64` are the text path: they encode the UTF-8
+// octets of the text (`utf8_encode`, RFC 4648 over UTF-8) and decode back
+// through `utf8_decode`, which fails loudly if the decoded octets are not
+// UTF-8. Since #831 (ADR-0029) a String index counts Unicode scalar values on
+// every backend, so the pre-#831 trick of reading a String one octet at a time
+// with `string_char_code_at` (octets on the interpreter and wasm, UTF-16 units
+// on Bun) is gone: `to_base64("é")` is `w6k=` on every backend.
 //
 // As in the hex half, integer `/` and `%` are avoided (they lower to
 // floating-point division on the Deno-ESM backend); all group/remainder
@@ -114,18 +118,18 @@ fn b64_digit(alphabet: String, sextet: Int) -> String =
 fn b64_value(alphabet: String, digit: String) -> Int =
   string_find(alphabet, digit);
 
-/// Encode the bytes of `input` as base64 using `alphabet`, appending `=`
+/// Encode `bytes` (each 0..255) as base64 using `alphabet`, appending `=`
 /// padding when `pad` is true. Shared core for the standard and URL-safe
 /// front doors below.
-fn b64_encode_with(alphabet: String, pad: Bool, input: String) -> String {
-  let n = len(input);
+fn b64_encode_with(alphabet: String, pad: Bool, bytes: [Int]) -> String {
+  let n = len(bytes);
   let mut out = "";
   let mut i = 0;
   // Whole 3-byte groups -> 4 sextets, no padding.
   while i + 3 <= n {
-    let b0 = string_char_code_at(input, i);
-    let b1 = string_char_code_at(input, i + 1);
-    let b2 = string_char_code_at(input, i + 2);
+    let b0 = bytes[i];
+    let b1 = bytes[i + 1];
+    let b2 = bytes[i + 2];
     out = out
       ++ b64_digit(alphabet, b0 >> 2)
       ++ b64_digit(alphabet, ((b0 & 3) << 4) | (b1 >> 4))
@@ -136,7 +140,7 @@ fn b64_encode_with(alphabet: String, pad: Bool, input: String) -> String {
   // Tail: either 1 or 2 leftover bytes.
   let rem = n - i;
   if rem == 1 {
-    let b0 = string_char_code_at(input, i);
+    let b0 = bytes[i];
     out = out
       ++ b64_digit(alphabet, b0 >> 2)
       ++ b64_digit(alphabet, (b0 & 3) << 4);
@@ -145,8 +149,8 @@ fn b64_encode_with(alphabet: String, pad: Bool, input: String) -> String {
     }
   } else {
     if rem == 2 {
-      let b0 = string_char_code_at(input, i);
-      let b1 = string_char_code_at(input, i + 1);
+      let b0 = bytes[i];
+      let b1 = bytes[i + 1];
       out = out
         ++ b64_digit(alphabet, b0 >> 2)
         ++ b64_digit(alphabet, ((b0 & 3) << 4) | (b1 >> 4))
@@ -163,20 +167,24 @@ fn b64_encode_with(alphabet: String, pad: Bool, input: String) -> String {
 /// `to_base64("") == ""`, `to_base64("f") == "Zg=="`,
 /// `to_base64("foobar") == "Zm9vYmFy"`.
 pub fn to_base64(input: String) -> String =
-  b64_encode_with(b64_alphabet(), true, input);
+  b64_encode_with(b64_alphabet(), true, utf8_encode(input));
 
 /// URL- and filename-safe base64 (RFC 4648 §5) without padding — the form
 /// used by JWT segments. `to_base64_url("f") == "Zg"`.
 pub fn to_base64_url(input: String) -> String =
-  b64_encode_with(b64_url_alphabet(), false, input);
+  b64_encode_with(b64_url_alphabet(), false, utf8_encode(input));
+
+/// Standard base64 (RFC 4648 §4) of raw bytes (each 0..255), with padding.
+pub fn to_base64_bytes(bytes: [Int]) -> String =
+  b64_encode_with(b64_alphabet(), true, bytes);
 
 /// Decode base64 text under `alphabet` to the original bytes. Characters
 /// not in `alphabet` (the `=` pad, newlines, whitespace) are skipped, so a
 /// single decoder handles padded and unpadded input and tolerates wrapped
 /// lines. Shared core for the standard and URL-safe front doors below.
-fn b64_decode_with(alphabet: String, s: String) -> String {
+fn b64_decode_with(alphabet: String, s: String) -> [Int] {
   let n = len(s);
-  let mut out = "";
+  let mut out = [];
   // Accumulate sextets into a bit buffer; emit a byte per 8 bits.
   let mut buf = 0;
   let mut bits = 0;
@@ -188,7 +196,7 @@ fn b64_decode_with(alphabet: String, s: String) -> String {
       bits = bits + 6;
       if bits >= 8 {
         bits = bits - 8;
-        out = out ++ string_from_char_code((buf >> bits) & 255);
+        out = out ++ [(buf >> bits) & 255];
       }
     }
     i = i + 1;
@@ -199,9 +207,13 @@ fn b64_decode_with(alphabet: String, s: String) -> String {
 /// Decode standard base64 (RFC 4648 §4) to the original bytes. Accepts
 /// padded or unpadded input. `from_base64("Zm9vYmFy") == "foobar"`.
 pub fn from_base64(s: String) -> String =
+  utf8_decode(b64_decode_with(b64_alphabet(), s));
+
+/// Decode standard base64 to raw bytes (each 0..255).
+pub fn from_base64_bytes(s: String) -> [Int] =
   b64_decode_with(b64_alphabet(), s);
 
 /// Decode URL-safe base64 (RFC 4648 §5) to the original bytes. Accepts
 /// padded or unpadded input. `from_base64_url("Zg") == "f"`.
 pub fn from_base64_url(s: String) -> String =
-  b64_decode_with(b64_url_alphabet(), s);
+  utf8_decode(b64_decode_with(b64_url_alphabet(), s));

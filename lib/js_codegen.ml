@@ -56,6 +56,87 @@ let decrease_indent ctx = { ctx with indent = max 0 (ctx.indent - 1) }
    library dependencies — `deno run foo.js` or `node foo.js` is enough.
    ============================================================================ *)
 
+(* #831 / ADR-0029: the String-index runtime shared by the plain-JS prelude
+   below and the Bun-ESM runtime ([Codegen_deno.common_prelude]), so the two
+   JS backends cannot drift. Every index counts Unicode scalar values, as on
+   the interpreter and core wasm; a lone surrogate fails loudly. *)
+let scalar_index_runtime = {|// #831 / ADR-0029 (owner ruling relayed 2026-12-07): a String index counts
+// Unicode scalar values on every backend. A JS string is UTF-16, so each
+// index op goes through a validated scalar view: the UTF-16 offset at which
+// each scalar starts, then s.length. A one-entry cache (the last string
+// viewed) keeps the `n = len(s); while i < n { ...(s, i) }` scan linear.
+// A lone surrogate is not a scalar value: the view throws, never guesses.
+const __as_svCache = { s: null, o: null };
+const __as_scalarView = (s, who) => {
+  s = String(s);
+  if (s === __as_svCache.s) return __as_svCache.o;
+  const offs = [];
+  for (let i = 0; i < s.length; i++) {
+    offs.push(i);
+    const c = s.charCodeAt(i);
+    if (c >= 0xD800 && c <= 0xDBFF && i + 1 < s.length) {
+      const d = s.charCodeAt(i + 1);
+      if (d >= 0xDC00 && d <= 0xDFFF) { i++; continue; }
+    }
+    if (c >= 0xD800 && c <= 0xDFFF) {
+      throw new Error(`${who}: lone surrogate at UTF-16 index ${i} (the string is not a sequence of Unicode scalar values)`);
+    }
+  }
+  offs.push(s.length);
+  __as_svCache.s = s; __as_svCache.o = offs;
+  return offs;
+};
+const __as_isScalar = (n) => Number.isInteger(n) && n >= 0 && n <= 0x10FFFF && !(n >= 0xD800 && n <= 0xDFFF);
+const __as_strLen = (s) => __as_scalarView(s, "len").length - 1;
+const __as_len = (x) => (typeof x === "string" ? __as_strLen(x) : x.length);
+const __as_strSub = (s, start, n) => {
+  s = String(s);
+  const o = __as_scalarView(s, "string_sub"), cnt = o.length - 1;
+  const a = Math.max(0, Math.min(start, cnt));
+  const k = Math.max(0, Math.min(n, cnt - a));
+  return s.slice(o[a], o[a + k]);
+};
+const __as_slice = (x, lo, hi) => {
+  if (typeof x !== "string") return x.slice(lo, hi);
+  const o = __as_scalarView(x, "slice"), cnt = o.length - 1;
+  const norm = (i) => (i < 0 ? Math.max(0, cnt + i) : Math.min(i, cnt));
+  const a = norm(lo), b = norm(hi);
+  return b > a ? x.slice(o[a], o[b]) : "";
+};
+const __as_strGet = (s, i) => {
+  s = String(s);
+  const o = __as_scalarView(s, "string_get"), cnt = o.length - 1;
+  if (!(Number.isInteger(i) && i >= 0 && i < cnt)) {
+    throw new Error(`string_get: index ${i} out of bounds (length ${cnt})`);
+  }
+  return s.slice(o[i], o[i + 1]);
+};
+const __as_strFind = (s, n) => {
+  s = String(s); n = String(n);
+  __as_scalarView(n, "string_find");
+  const o = __as_scalarView(s, "string_find");
+  const u = s.indexOf(n);
+  if (u < 0) return -1;
+  let k = 0;
+  while (o[k] < u) k++;
+  return k;
+};
+const __as_charToInt = (c) => String(c).codePointAt(0);
+const __as_intToChar = (n) => {
+  if (!__as_isScalar(n)) throw new Error(`int_to_char: ${n} is not a Unicode scalar value (0..0x10FFFF excluding surrogates)`);
+  return String.fromCodePoint(n);
+};
+const __as_strCharCodeAt = (s, i) => {
+  s = String(s);
+  const o = __as_scalarView(s, "string_char_code_at");
+  return Number.isInteger(i) && i >= 0 && i < o.length - 1 ? s.codePointAt(o[i]) : -1;
+};
+const __as_strFromCharCode = (n) => {
+  if (!__as_isScalar(n)) throw new Error(`string_from_char_code: ${n} is not a Unicode scalar value (0..0x10FFFF excluding surrogates)`);
+  return String.fromCodePoint(n);
+};
+|}
+
 let prelude = {|// ---- AffineScript JS runtime (MVP) ----
 const Some = (value) => ({ tag: "Some", value });
 const None = { tag: "None" };
@@ -112,6 +193,8 @@ const __as_stringFromCodePoints = (cps) => {
   }
   return s;
 };
+|} ^ scalar_index_runtime ^ {|const __as_charToString = (c) => String(c);
+const __as_concat = (a, b) => (Array.isArray(a) ? a.concat(b) : a + b);
 // ---- end runtime ----
 
 |}
@@ -213,6 +296,12 @@ let rec gen_expr ctx (expr : expr) : string =
     when Int_div_classifier.expr_is_int ctx.idc e1
       && Int_div_classifier.expr_is_int ctx.idc e2 ->
       "Math.trunc((" ^ gen_expr ctx e1 ^ ") / (" ^ gen_expr ctx e2 ^ "))"
+  | ExprBinary (e1, OpConcat, e2) ->
+      (* `++` is String or array concatenation. JS `+` stringifies arrays
+         (`[1] + [2]` is "12"), so dispatch on shape, as Bun-ESM does. This
+         was latent until #831 let stdlib code that appends arrays (e.g.
+         stdlib/utf8.affine `utf8_encode`) compile on this backend. *)
+      "__as_concat(" ^ gen_expr ctx e1 ^ ", " ^ gen_expr ctx e2 ^ ")"
   | ExprBinary (e1, op, e2) ->
       let op_str = match op with
         | OpAdd -> "+"
@@ -233,7 +322,7 @@ let rec gen_expr ctx (expr : expr) : string =
         | OpBitXor -> "^"
         | OpShl -> "<<"
         | OpShr -> ">>"
-        | OpConcat -> "+"  (* JS string/array overload *)
+        | OpConcat -> assert false  (* handled above: __as_concat *)
       in
       "(" ^ gen_expr ctx e1 ^ " " ^ op_str ^ " " ^ gen_expr ctx e2 ^ ")"
   | ExprUnary (op, e) ->
@@ -763,8 +852,13 @@ let generate (program : program) (symbols : Symbol.t) : string =
   List.iter (fun n -> Hashtbl.replace top_names n "")
     [ "Some"; "None"; "Ok"; "Err"; "Unit"; "print"; "println";
       "__as_stdin_buf"; "__as_stdin_off"; "read_line";
-      "__as_codePoints"; "__as_utf8ByteLength"; "__as_stringFromCodePoints" ];
-  (* [unicode_aliases]: bind the Unicode primitives' source names to their
+      "__as_codePoints"; "__as_utf8ByteLength"; "__as_stringFromCodePoints";
+      "__as_svCache"; "__as_scalarView"; "__as_isScalar"; "__as_strLen";
+      "__as_len"; "__as_strSub"; "__as_slice"; "__as_strGet"; "__as_strFind";
+      "__as_charToInt"; "__as_intToChar"; "__as_strCharCodeAt";
+      "__as_strFromCharCode"; "__as_charToString"; "__as_concat" ];
+  (* [unicode_aliases]: bind the Unicode primitives' (and, since #831, the
+     String-index builtins') source names to their
      runtime helpers only when the program declares no top-level binding of
      that name. A user's own top-level `code_points` then replaces the
      intrinsic (as on the interpreter and Bun-ESM), and a local or parameter
@@ -782,7 +876,20 @@ let generate (program : program) (symbols : Symbol.t) : string =
       end)
     [ ("utf8_byte_length", "__as_utf8ByteLength");
       ("code_points", "__as_codePoints");
-      ("string_from_code_points", "__as_stringFromCodePoints") ];
+      ("string_from_code_points", "__as_stringFromCodePoints");
+      (* #831 / ADR-0029: the String-index family, counting Unicode scalar
+         values as on every other backend ([scalar_index_runtime]). *)
+      ("len", "__as_len");
+      ("string_length", "__as_strLen");
+      ("string_get", "__as_strGet");
+      ("string_sub", "__as_strSub");
+      ("string_char_code_at", "__as_strCharCodeAt");
+      ("string_from_char_code", "__as_strFromCharCode");
+      ("string_find", "__as_strFind");
+      ("slice", "__as_slice");
+      ("char_to_int", "__as_charToInt");
+      ("int_to_char", "__as_intToChar");
+      ("char_to_string", "__as_charToString") ];
   let claim name signature =
     match Hashtbl.find_opt top_names name with
     | None -> Hashtbl.replace top_names name signature; true

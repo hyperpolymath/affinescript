@@ -7,6 +7,13 @@
 // mirrors stdlib/string.affine. Exercises the integer bit-op + string
 // primitive lowering (`&` / `>>` / `<<` / `|` / `string_sub` /
 // `string_find` / `++`) that the hex conversion is built on.
+//
+// #831 (ADR-0029): the base64 half below keeps the pre-#831 core that reads
+// a String of scalars 0..255 one scalar at a time (`string_char_code_at`,
+// `string_from_char_code`), which is unchanged on Bun for that range. The
+// stdlib now encodes text as its UTF-8 octets via stdlib/utf8.affine (not
+// linkable from this standalone corpus); that path is checked against RFC
+// 4648 on the interpreter and Bun-ESM by test/test_unicode_octets.ml.
 
 fn hex_alphabet() -> String = "0123456789abcdef";
 
