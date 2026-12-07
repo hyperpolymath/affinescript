@@ -76,6 +76,11 @@ type fn_signature = {
       documented residual that true Polonius origins (ADR-022 / #553)
       close. *)
   fn_ret_borrow_params : int list;
+
+  (** Option A: per parameter, may the function consume it? See
+      [compute_param_consumes]. A by-value argument moves only where this is
+      [true]. *)
+  fn_param_consumes : bool list;
 }
 
 (** Borrow checker context with function signatures *)
@@ -469,6 +474,15 @@ let add_fn_signature (ctx : context) (fd : fn_decl) : unit =
     (* Standalone use: intraprocedural only (no callee summaries available).
        [build_context] recomputes interprocedurally via a fixpoint. *)
     fn_ret_borrow_params = compute_ret_borrow_params (fun _ -> None) fd;
+    (* No callee summaries here: a by-value parameter of a function with a
+       body is assumed to be consumed (the safe direction). *)
+    fn_param_consumes =
+      List.map (fun (p : param) ->
+        match param_ownership p, fd.fd_body with
+        | Some Own, _ -> true
+        | Some (Ref | Mut), _ -> false
+        | None, FnExtern -> false
+        | None, _ -> true) fd.fd_params;
   } in
   Hashtbl.replace ctx.fn_sigs fd.fd_name.name sig_
 
@@ -482,6 +496,289 @@ let add_fn_signature (ctx : context) (fd : fn_decl) : unit =
     function that returns another ref-returning call's result eventually
     inherits the origin.  Origins only grow and are bounded by arity, so the
     loop terminates.  #554 (interprocedural residual (a)). *)
+(** A pattern's bound names with their binding sites. *)
+let rec pat_binders_sp (p : pattern) : (string * Span.t) list =
+  match p with
+  | PatWildcard _ | PatLit _ -> []
+  | PatVar id -> [ (id.name, id.span) ]
+  | PatAs (id, q) -> (id.name, id.span) :: pat_binders_sp q
+  | PatTuple ps | PatCon (_, ps) -> List.concat_map pat_binders_sp ps
+  | PatRecord (fs, _) ->
+    List.concat_map (fun ((id : ident), po) ->
+      match po with Some q -> pat_binders_sp q | None -> [ (id.name, id.span) ]) fs
+  | PatOr (a, b) -> pat_binders_sp a @ pat_binders_sp b
+
+(** Every name bound anywhere inside a block or expression: [let] patterns,
+    match / catch / handler arm patterns, [for] patterns and lambda
+    parameters. Used for two purposes: a loop body's own bindings are fresh on
+    every iteration (their moves are forgotten between the two passes), and a
+    call through a name bound in the function is higher-order (option A). *)
+let rec binders_in_expr (acc : (string * Span.t) list) (e : expr) : (string * Span.t) list =
+  let arms acc (ms : match_arm list) =
+    List.fold_left (fun acc (a : match_arm) ->
+      let acc = pat_binders_sp a.ma_pat @ acc in
+      let acc = match a.ma_guard with Some g -> binders_in_expr acc g | None -> acc in
+      binders_in_expr acc a.ma_body) acc ms
+  in
+  match e with
+  | ExprSpan (x, _) | ExprField (x, _) | ExprTupleIndex (x, _) | ExprUnary (_, x)
+  | ExprRowRestrict (x, _) | ExprCellTupleIndex (x, _, _) | ExprCellField (x, _, _) ->
+    binders_in_expr acc x
+  | ExprLet lb ->
+    let acc = pat_binders_sp lb.el_pat @ binders_in_expr acc lb.el_value in
+    (match lb.el_body with Some b -> binders_in_expr acc b | None -> acc)
+  | ExprIf ei ->
+    let acc = binders_in_expr (binders_in_expr acc ei.ei_cond) ei.ei_then in
+    (match ei.ei_else with Some x -> binders_in_expr acc x | None -> acc)
+  | ExprMatch em -> arms (binders_in_expr acc em.em_scrutinee) em.em_arms
+  | ExprLambda lam ->
+    binders_in_expr
+      (List.map (fun (p : param) -> (p.p_name.name, p.p_name.span)) lam.elam_params @ acc) lam.elam_body
+  | ExprApp (f, xs) -> List.fold_left binders_in_expr (binders_in_expr acc f) xs
+  | ExprIndex (a, b) | ExprFloatIndex (a, b) | ExprBinary (a, _, b)
+  | ExprFloatBinary (a, _, b) | ExprStringConcat (a, b) | ExprStringEq (a, b, _)
+  | ExprStringRel (a, b, _) -> binders_in_expr (binders_in_expr acc a) b
+  | ExprTuple xs | ExprArray xs | ExprFloatArray xs -> List.fold_left binders_in_expr acc xs
+  | ExprCellTuple xs -> List.fold_left (fun acc (x, _) -> binders_in_expr acc x) acc xs
+  | ExprCellRecord fs -> List.fold_left (fun acc (_, x, _) -> binders_in_expr acc x) acc fs
+  | ExprRecord er ->
+    let acc = List.fold_left (fun acc (_, eo) ->
+      match eo with Some x -> binders_in_expr acc x | None -> acc) acc er.er_fields in
+    (match er.er_spread with Some x -> binders_in_expr acc x | None -> acc)
+  | ExprBlock blk -> binders_in_block acc blk
+  | ExprReturn (Some x) | ExprResume (Some x) -> binders_in_expr acc x
+  | ExprTry et ->
+    let acc = binders_in_block acc et.et_body in
+    let acc = match et.et_catch with Some ms -> arms acc ms | None -> acc in
+    (match et.et_finally with Some b -> binders_in_block acc b | None -> acc)
+  | ExprHandle eh ->
+    List.fold_left (fun acc h ->
+      match h with
+      | HandlerReturn (p, b) -> binders_in_expr (pat_binders_sp p @ acc) b
+      | HandlerOp (_, ps, b) ->
+        binders_in_expr (List.concat_map pat_binders_sp ps @ acc) b)
+      (binders_in_expr acc eh.eh_body) eh.eh_handlers
+  | ExprUnsafe ops ->
+    List.fold_left (fun acc op ->
+      match op with
+      | UnsafeRead x | UnsafeForget x | UnsafeTransmute (_, _, x) -> binders_in_expr acc x
+      | UnsafeWrite (a, b) | UnsafeOffset (a, b) ->
+        binders_in_expr (binders_in_expr acc a) b) acc ops
+  | ExprLit _ | ExprVar _ | ExprBreak _ | ExprContinue _ | ExprVariant _
+  | ExprReturn None | ExprResume None -> acc
+
+and binders_in_block (acc : (string * Span.t) list) (blk : block) : (string * Span.t) list =
+  let acc = List.fold_left (fun acc s ->
+    match s with
+    | StmtLet sl -> pat_binders_sp sl.sl_pat @ binders_in_expr acc sl.sl_value
+    | StmtExpr x -> binders_in_expr acc x
+    | StmtAssign (l, _, r) -> binders_in_expr (binders_in_expr acc l) r
+    | StmtWhile (c, b) -> binders_in_block (binders_in_expr acc c) b
+    | StmtFor (p, it, b) -> binders_in_block (pat_binders_sp p @ binders_in_expr acc it) b)
+    acc blk.blk_stmts in
+  match blk.blk_expr with Some x -> binders_in_expr acc x | None -> acc
+
+(** {1 Option A: the "consumes parameter i" summary (#880 / #888 follow-up)}
+
+    Owner ruling, 7 Dec 2026: a by-value argument moves only when the callee
+    may consume that parameter. [fn_param_consumes] says, per parameter,
+    whether the callee may consume it:
+    - [own]: always;
+    - [ref] / [mut]: never (#888 rejects a move out of either);
+    - by-value parameter of an [extern fn]: never. This is an ASSUMED
+      contract, listed in docs/SOUNDNESS.adoc's trusted base: a host takes
+      `own` when it consumes;
+    - by-value parameter of a function with a body: computed below.
+
+    A by-value parameter [p] is consumed when a non-Copy occurrence of it (or
+    of a projection of it) *flows*: into a [let] or an assignment, a return,
+    an aggregate (tuple, array, record, constructor argument), an [own]
+    argument, a consuming by-value argument, a call of an unknown or
+    higher-order callee, a method receiver, a resumed value, a captured
+    closure body's result, or a match scrutinee whose arms bind variables. A
+    read (an operand, a [ref] argument, a non-consuming by-value argument, a
+    condition, a discarded statement value, a Copy field) does not flow. Copy
+    comes from the type checker's per-occurrence types
+    ([Typecheck.occurrence_is_copy]); an occurrence it did not type is
+    treated as non-Copy. Computed to a least fixpoint over the program's
+    functions, like the return-borrow summary, so recursion through a
+    non-consuming parameter stays non-consuming. *)
+
+(** Is a declared type Copy (the destination-side test: a return type)? Same
+    set as [Typecheck.is_copy_ty]. *)
+let rec ty_expr_is_copy (t : type_expr) : bool =
+  match t with
+  | TyCon id ->
+    List.mem id.name [ "Int"; "Float"; "Bool"; "Char"; "Unit"; "Never"; "()" ]
+  | TyTuple ts -> List.for_all ty_expr_is_copy ts
+  | TyArrow _ -> true
+  | TyRef _ -> true
+  | _ -> false
+
+let compute_param_consumes
+    (lookup : string -> (ownership option list * bool list) option)
+    (fd : fn_decl) : bool list =
+  let rec peel = function ExprSpan (e, _) -> peel e | e -> e in
+  let occ_copy span = Typecheck.occurrence_is_copy span = Some true in
+  let ret_copy =
+    match fd.fd_ret_ty with Some t -> ty_expr_is_copy t | None -> false
+  in
+  (* Names bound in this function: a call through one is higher-order. *)
+  let locals =
+    List.map (fun (p : param) -> p.p_name.name) fd.fd_params
+    @ List.map fst
+        (match fd.fd_body with
+         | FnBlock blk -> binders_in_block [] blk
+         | FnExpr e -> binders_in_expr [] e
+         | FnExtern -> [])
+  in
+  (* A callee with no summary: a call through a local (higher-order) or a
+     data constructor (stores its arguments) may consume; any other global
+     name (a builtin, an extern or an imported function) is treated like an
+     extern: its by-value parameters are reads. Imported functions are a
+     residual (no cross-module summaries), listed in docs/SOUNDNESS.adoc. *)
+  let unknown_callee_consumes (f : expr) : bool =
+    match peel f with
+    | ExprVar fid ->
+      List.mem fid.name locals
+      || (String.length fid.name > 0
+          && Char.uppercase_ascii fid.name.[0] = fid.name.[0]
+          && Char.lowercase_ascii fid.name.[0] <> fid.name.[0])
+    | _ -> true
+  in
+  (* The set of names (parameters and local binders) that flow, computed as a
+     least fixpoint: walk the body, marking every name with a flowing non-Copy
+     occurrence, until no new name is marked. A binding form ([let], [for], a
+     [match] with binders) is an alias of its source: the source flows only
+     if one of the names it binds is already marked. Linear per pass, at most
+     one pass per name. Names are not scoped (shadowing conflates them), which
+     only marks more. *)
+  let consumed : (string, unit) Hashtbl.t = Hashtbl.create 16 in
+  let changed = ref true in
+  let mark n =
+    if not (Hashtbl.mem consumed n) then (Hashtbl.replace consumed n (); changed := true)
+  in
+  let () =
+    let alias_flow (names : string list) : bool = List.exists (Hashtbl.mem consumed) names in
+    let rec walk (flow : bool) (e : expr) : unit =
+        match e with
+        | ExprSpan (e', _) -> walk flow e'
+        | ExprVar id ->
+          if flow && not (occ_copy id.span) then mark id.name
+        | ExprLit _ | ExprBreak _ | ExprContinue _ | ExprVariant _ -> ()
+        | ExprField (b, f) -> walk (flow && not (occ_copy f.span)) b
+        | ExprTupleIndex (b, _) | ExprCellTupleIndex (b, _, _)
+        | ExprCellField (b, _, _) | ExprRowRestrict (b, _) -> walk flow b
+        | ExprIndex (b, i) | ExprFloatIndex (b, i) ->
+          let elem_copy =
+            match peel b with
+            | ExprVar id -> Typecheck.occurrence_elem_is_copy id.span = Some true
+            | _ -> false
+          in
+          walk (flow && not elem_copy) b; walk false i
+        | ExprTuple es | ExprArray es | ExprFloatArray es -> List.iter (walk true) es
+        | ExprCellTuple es -> List.iter (fun (x, _) -> walk true x) es
+        | ExprCellRecord fs -> List.iter (fun (_, x, _) -> walk true x) fs
+        | ExprRecord er ->
+          List.iter (fun ((id : ident), eo) ->
+            match eo with
+            | Some x -> walk true x
+            | None -> mark id.name) er.er_fields;
+          Option.iter (walk true) er.er_spread
+        | ExprBinary (a, _, b) | ExprFloatBinary (a, _, b)
+        | ExprStringConcat (a, b) | ExprStringEq (a, b, _)
+        | ExprStringRel (a, b, _) -> walk false a; walk false b
+        | ExprUnary (_, x) -> walk false x
+        | ExprApp (f, args) ->
+          (match peel f with
+           | ExprField (b, m) when Typecheck.occurrence_is_copy m.span = None ->
+             (* a method call: the receiver may be taken by value *)
+             walk true b
+           | _ -> walk false f);
+          let sig_ =
+            match peel f with
+            | ExprVar fid when not (List.mem fid.name locals) -> lookup fid.name
+            | _ -> None
+          in
+          List.iteri (fun j a ->
+            let fl =
+              match sig_ with
+              | None -> unknown_callee_consumes f
+              | Some (owns, cons) ->
+                (match List.nth_opt owns j with
+                 | Some (Some Own) -> true
+                 | Some (Some (Ref | Mut)) -> false
+                 | Some None ->
+                   (match List.nth_opt cons j with Some c -> c | None -> true)
+                 | None -> true)
+            in
+            walk fl a) args
+        | ExprLet lb ->
+          walk (alias_flow (pattern_binders lb.el_pat)) lb.el_value;
+          Option.iter (walk flow) lb.el_body
+        | ExprIf ei ->
+          walk false ei.ei_cond; walk flow ei.ei_then;
+          Option.iter (walk flow) ei.ei_else
+        | ExprMatch em ->
+          let binders =
+            List.concat_map (fun (a : match_arm) -> pattern_binders a.ma_pat) em.em_arms
+          in
+          (match peel em.em_scrutinee with
+           | ExprTuple es -> List.iter (walk (alias_flow binders)) es
+           | s -> walk (alias_flow binders) s);
+          List.iter (fun (a : match_arm) ->
+            Option.iter (walk false) a.ma_guard; walk flow a.ma_body) em.em_arms
+        | ExprLambda lam -> walk true lam.elam_body
+        | ExprBlock blk -> walk_block flow blk
+        | ExprReturn eo -> Option.iter (walk (not ret_copy)) eo
+        | ExprTry et ->
+          walk_block flow et.et_body;
+          Option.iter (List.iter (fun (a : match_arm) ->
+            Option.iter (walk false) a.ma_guard; walk flow a.ma_body)) et.et_catch;
+          Option.iter (walk_block false) et.et_finally
+        | ExprHandle eh ->
+          walk flow eh.eh_body;
+          List.iter (function
+            | HandlerReturn (_, b) | HandlerOp (_, _, b) -> walk flow b)
+            eh.eh_handlers
+        | ExprResume eo -> Option.iter (walk true) eo
+        | ExprUnsafe ops ->
+          List.iter (function
+            | UnsafeRead x | UnsafeForget x | UnsafeTransmute (_, _, x) -> walk true x
+            | UnsafeWrite (a, b) | UnsafeOffset (a, b) -> walk true a; walk true b)
+            ops
+    and walk_block flow (blk : block) =
+      List.iter walk_stmt blk.blk_stmts;
+      Option.iter (walk flow) blk.blk_expr
+    and walk_stmt = function
+      | StmtLet sl -> walk (alias_flow (pattern_binders sl.sl_pat)) sl.sl_value
+      | StmtExpr e -> walk false e
+      | StmtAssign (l, _, r) -> walk false l; walk true r
+      | StmtWhile (c, b) -> walk false c; walk_block false b
+      | StmtFor (pat, it, b) ->
+        let elem_copy =
+          match peel it with
+          | ExprVar id -> Typecheck.occurrence_elem_is_copy id.span = Some true
+          | _ -> false
+        in
+        walk ((not elem_copy) && alias_flow (pattern_binders pat)) it;
+        walk_block false b
+    in
+    while !changed do
+      changed := false;
+      match fd.fd_body with
+      | FnBlock blk -> walk_block (not ret_copy) blk
+      | FnExpr e -> walk (not ret_copy) e
+      | FnExtern -> ()
+    done
+  in
+  List.map (fun (prm : param) ->
+    match param_ownership prm, fd.fd_body with
+    | Some Own, _ -> true
+    | Some (Ref | Mut), _ -> false
+    | None, FnExtern -> false
+    | None, _ -> Hashtbl.mem consumed prm.p_name.name) fd.fd_params
+
 let build_context (program : program) : context =
   let ctx = create_context () in
   let fds =
@@ -492,6 +789,7 @@ let build_context (program : program) : context =
       fn_name = fd.fd_name.name;
       fn_param_ownerships = List.map param_ownership fd.fd_params;
       fn_ret_borrow_params = [];
+      fn_param_consumes = List.map (fun _ -> false) fd.fd_params;
     }) fds;
   let lookup name =
     match Hashtbl.find_opt ctx.fn_sigs name with
@@ -507,6 +805,25 @@ let build_context (program : program) : context =
       | Some s when new_sum <> s.fn_ret_borrow_params ->
         Hashtbl.replace ctx.fn_sigs fd.fd_name.name
           { s with fn_ret_borrow_params = new_sum };
+        changed := true
+      | _ -> ()
+    ) fds
+  done;
+  (* Option A: least fixpoint of the consumes summary. It only grows (a
+     parameter flips to consuming, never back), so this terminates. *)
+  let lookup_c name =
+    match Hashtbl.find_opt ctx.fn_sigs name with
+    | Some s -> Some (s.fn_param_ownerships, s.fn_param_consumes)
+    | None -> None
+  in
+  let changed = ref true in
+  while !changed do
+    changed := false;
+    List.iter (fun (fd : fn_decl) ->
+      let c = compute_param_consumes lookup_c fd in
+      match Hashtbl.find_opt ctx.fn_sigs fd.fd_name.name with
+      | Some s when c <> s.fn_param_consumes ->
+        Hashtbl.replace ctx.fn_sigs fd.fd_name.name { s with fn_param_consumes = c };
         changed := true
       | _ -> ()
     ) fds
@@ -577,10 +894,30 @@ let places_overlap (p1 : place) (p2 : place) : bool =
   | Some r1, Some r2 -> r1 = r2
   | _ -> false
 
+(** Option A (#880 residual): moves are tracked by path. Two places overlap
+    for a move when they share a root and one path is a prefix of the other;
+    distinct fields do not overlap ([m.name] moved leaves [m.xs] usable), any
+    two index steps do (the index is unknown). Borrows keep the coarser
+    root-only [places_overlap]. *)
+let move_overlap (p1 : place) (p2 : place) : bool =
+  let rec path p =
+    match p with
+    | PlaceVar (_, id) -> (id, [])
+    | PlaceField (b, f) -> let (r, ps) = path b in (r, ps @ [ Some f ])
+    | PlaceIndex (b, _) | PlaceDeref b -> let (r, ps) = path b in (r, ps @ [ None ])
+  in
+  let (r1, a) = path p1 and (r2, b) = path p2 in
+  let rec prefix a b =
+    match a, b with
+    | [], _ | _, [] -> true
+    | x :: a', y :: b' -> x = y && prefix a' b'
+  in
+  r1 = r2 && prefix a b
+
 (** Check if a place is moved and return the move site if so *)
 let find_move (state : state) (place : place) : Span.t option =
   List.find_map (fun mr ->
-    if places_overlap place mr.m_place then Some mr.m_span
+    if move_overlap place mr.m_place then Some mr.m_span
     else None
   ) state.moved
 
@@ -879,6 +1216,70 @@ and expr_to_place (symbols : Symbol.t) (expr : expr) : place option =
   | ExprSpan (e, _) ->
     expr_to_place symbols e
   | _ -> None
+
+(** Option A: move [e] if it is a variable or a field projection of a
+    non-Copy type (per the type checker's per-occurrence types). Used where a
+    value is taken: a consuming by-value argument, an aggregate element, a
+    `let` of a field. An occurrence the type checker did not type, and any
+    other expression, records nothing (unchanged behaviour). *)
+let move_if_non_copy (state : state) (symbols : Symbol.t) (e : expr) : unit result =
+  let rec peel = function ExprSpan (x, _) -> peel x | x -> x in
+  let span_copy =
+    match peel e with
+    | ExprVar id -> Some (id.span, Typecheck.occurrence_is_copy id.span)
+    | ExprField (_, f) -> Some (f.span, Typecheck.occurrence_is_copy f.span)
+    | _ -> None
+  in
+  match span_copy with
+  | Some (span, Some false) ->
+    (match expr_to_place symbols e with
+     | Some place -> record_move state place span
+     | None -> Ok ())
+  | _ -> Ok ()
+
+let bound_after (symbols : Symbol.t) (names : (string * Span.t) list) (mr : move_record) : bool =
+  (* [mr] is a move of one of [names] recorded at or after that name's
+     binding site, i.e. a move of that binding and not of an outer variable
+     the checker conflates with it by name. *)
+  match root_var mr.m_place with
+  | None -> false
+  | Some s ->
+    List.exists (fun (n, (sp : Span.t)) ->
+      (match lookup_symbol_by_name symbols n with
+       | Some sym -> sym.Symbol.sym_id = s
+       | None -> false)
+      && mr.m_span.Span.file = sp.Span.file
+      && mr.m_span.Span.start_pos.Span.offset >= sp.Span.start_pos.Span.offset) names
+
+(** Option A: does [e] always leave the function (end in `return`)? A branch
+    that does never reaches the join point, so its moves are not merged.
+    [break] and [continue] do not count: their moves reach later code. *)
+let rec always_returns (e : expr) : bool =
+  match e with
+  | ExprSpan (x, _) -> always_returns x
+  | ExprReturn _ -> true
+  | ExprBlock blk ->
+    List.exists (function StmtExpr x -> always_returns x | _ -> false) blk.blk_stmts
+    || (match blk.blk_expr with Some x -> always_returns x | None -> false)
+  | ExprIf { ei_then; ei_else = Some e2; _ } -> always_returns ei_then && always_returns e2
+  | _ -> false
+
+(** Option A: drop the moves of [names] recorded since [base] (by physical
+    identity): the names were bound in a scope that is ending, so a later,
+    unrelated binding of the same name (this checker resolves names, not
+    scopes) is not reported as used after move. Moves recorded before the
+    scope are kept. *)
+let drop_scoped_moves (state : state) (symbols : Symbol.t)
+    (names : (string * Span.t) list) (base : move_record list) : unit =
+  state.moved <- List.filter (fun mr ->
+    List.memq mr base || not (bound_after symbols names mr)) state.moved
+
+(** Forget the moves of the given names: they are bound afresh (a loop
+    body's own [let]s and patterns on the next iteration). Name-based, like
+    the rest of this checker's symbol lookup. *)
+let forget_moves_of_names (state : state) (symbols : Symbol.t)
+    (names : (string * Span.t) list) : unit =
+  state.moved <- List.filter (fun mr -> not (bound_after symbols names mr)) state.moved
 
 (** Look up the live borrow that [expr] denotes, after the expression has
     been checked. Handles three cases:
@@ -1209,6 +1610,21 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
       | ExprSpan (e, _) -> unwrap_callee e
       | e -> e
     in
+    let callee_sig =
+      match unwrap_callee func with
+      | ExprVar fn_id -> Hashtbl.find_opt ctx.fn_sigs fn_id.name
+      | _ -> None
+    in
+    (* A data constructor stores its arguments (an aggregate). *)
+    let callee_is_ctor =
+      match unwrap_callee func with
+      | ExprVariant _ -> true
+      | ExprVar id when not (Hashtbl.mem ctx.fn_sigs id.name) ->
+        Hashtbl.fold (fun _ (s : Symbol.symbol) acc ->
+          acc || (s.sym_name = id.name && s.sym_kind = Symbol.SKConstructor))
+          symbols.Symbol.all_symbols false
+      | _ -> false
+    in
     let param_ownerships =
       match unwrap_callee func with
       | ExprVar fn_id ->
@@ -1280,8 +1696,23 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
           | None -> Ok (esc, tmp)
           end
         | None ->
-          (* No ownership annotation - just check usage *)
-          Ok (esc, tmp)
+          (* Option A (#880): a by-value parameter that the callee may
+             consume ([fn_param_consumes]) takes the argument, so a non-Copy
+             variable or field passed to it is moved, as by a `let`. A
+             non-consuming by-value parameter is a read. Unknown and
+             higher-order callees are unchanged here (a residual named in
+             docs/SOUNDNESS.adoc); constructors are aggregates (below). *)
+          let consumes_i =
+            callee_is_ctor
+            || (match callee_sig with
+                | Some s ->
+                  (match List.nth_opt s.fn_param_consumes i with Some c -> c | None -> false)
+                | None -> false)
+          in
+          if consumes_i then
+            let* () = move_if_non_copy state symbols arg in
+            Ok (esc, tmp)
+          else Ok (esc, tmp)
       ) (Ok ([], [])) (List.mapi (fun i a -> (i, a)) args) param_ownerships
     in
     (* Release the temporary (non-escaping) call-argument borrows.  The
@@ -1444,6 +1875,9 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
     let saved_moved = state.moved in
     (* Check then branch *)
     let* () = check_expr ctx state symbols ei.ei_then in
+    if always_returns ei.ei_then then begin
+      state.moved <- saved_moved; state.borrows <- saved_borrows
+    end;
     let then_borrows = state.borrows in
     let then_moved = state.moved in
     let then_escaping = value_escaping state symbols ei.ei_then in
@@ -1455,6 +1889,10 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
       | Some e -> check_expr ctx state symbols e
       | None -> Ok ()
     in
+    (match ei.ei_else with
+     | Some e when always_returns e ->
+       state.moved <- saved_moved; state.borrows <- saved_borrows
+     | _ -> ());
     (* Merge branch states: borrows must be from both branches, moves from either *)
     let else_borrows = state.borrows in
     let else_moved = state.moved in
@@ -1484,7 +1922,17 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
     Ok ()
 
   | ExprMatch em ->
-    let* () = check_expr ctx state symbols em.em_scrutinee in
+    (* Option A: `match (a, b) { ... }` inspects [a] and [b] as `match a`
+       would; the tuple is not stored, so its elements are not moved.
+       (A move through a pattern is a residual either way.) *)
+    let* () =
+      let rec peel = function ExprSpan (x, _) -> peel x | x -> x in
+      match peel em.em_scrutinee with
+      | ExprTuple es ->
+        List.fold_left (fun acc e ->
+          let* () = acc in check_expr ctx state symbols e) (Ok ()) es
+      | _ -> check_expr ctx state symbols em.em_scrutinee
+    in
     (* Each arm is independent: run each against the post-scrutinee state,
        then merge.  A place is moved after the match if it is moved in any
        arm (conservative: we require moves to happen in all arms before
@@ -1503,6 +1951,10 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
           | None   -> Ok ())
           (fun () -> check_expr ctx state symbols arm.ma_body)
       in
+      if always_returns arm.ma_body then begin
+        state.moved <- base_moved; state.borrows <- base_borrows
+      end else
+        drop_scoped_moves state symbols (pat_binders_sp arm.ma_pat) base_moved;
       (* Borrows the arm's value carries out (its tail is in value position),
          captured before the next arm resets the state. *)
       let esc = match r with
@@ -1558,32 +2010,42 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
       Ok ()
     end
 
-  | ExprTuple exprs ->
+  (* Option A (#880): an aggregate stores its elements, so a non-Copy
+     variable or field placed in a tuple, array or record is moved. *)
+  | ExprTuple exprs | ExprArray exprs ->
     List.fold_left (fun acc e ->
       let* () = acc in
-      check_expr ctx state symbols e
-    ) (Ok ()) exprs
-
-  | ExprArray exprs ->
-    List.fold_left (fun acc e ->
-      let* () = acc in
-      check_expr ctx state symbols e
+      let* () = check_expr ctx state symbols e in
+      move_if_non_copy state symbols e
     ) (Ok ()) exprs
 
   | ExprRecord er ->
-    let* () = List.fold_left (fun acc (_id, e_opt) ->
+    let* () = List.fold_left (fun acc ((id : ident), e_opt) ->
       let* () = acc in
       match e_opt with
-      | Some e -> check_expr ctx state symbols e
-      | None -> Ok ()
+      | Some e ->
+        let* () = check_expr ctx state symbols e in
+        move_if_non_copy state symbols e
+      | None ->
+        (* punned `#{ x }`: the field is the variable `x` *)
+        let v = ExprVar id in
+        let* () = check_expr ctx state symbols v in
+        move_if_non_copy state symbols v
     ) (Ok ()) er.er_fields in
     begin match er.er_spread with
-      | Some e -> check_expr ctx state symbols e
+      | Some e ->
+        let* () = check_expr ctx state symbols e in
+        move_if_non_copy state symbols e
       | None -> Ok ()
     end
 
-  | ExprField (base, _) ->
-    check_expr ctx state symbols base
+  | ExprField (base, f) ->
+    (* Option A: a field read uses that field's path, so a sibling field
+       moved out earlier (`m.name`) does not make `m.xs` unusable. A base
+       that is not a place is checked as before. *)
+    (match expr_to_place symbols expr with
+     | Some place -> check_use state place f.span
+     | None -> check_expr ctx state symbols base)
 
   | ExprTupleIndex (base, _) ->
     check_expr ctx state symbols base
@@ -1697,6 +2159,10 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
               | None -> Ok ())
               (fun () -> check_expr ctx state symbols arm.ma_body)
           in
+          if always_returns arm.ma_body then begin
+            state.moved <- base_moved; state.borrows <- base_borrows
+          end else
+            drop_scoped_moves state symbols (pat_binders_sp arm.ma_pat) base_moved;
           (r, state.borrows, state.moved)
         ) arms in
         merge_arm_results state base_borrows base_moved arm_results
@@ -1731,6 +2197,7 @@ and check_block (ctx : context) (state : state) (symbols : Symbol.t) (blk : bloc
      block-local variables expire at block exit (lexical lifetimes).
      Moves persist — a moved value stays moved after the block. *)
   let borrows_at_entry = state.borrows in
+  let moved_at_entry = state.moved in
   (* Snapshot the borrow-graph scope state so block-local symbols and
      ref-bindings introduced here do not leak past block exit. CORE-01. *)
   let block_locals_at_entry = state.block_local_syms in
@@ -1839,6 +2306,11 @@ and check_block (ctx : context) (state : state) (symbols : Symbol.t) (blk : bloc
      keeping only those that existed before the block (i.e., borrow outer-scope
      variables that the block merely uses — these are unaffected).
      This is a conservative lexical-lifetime approximation. *)
+  (* Option A: this block's own [let] names go out of scope here. *)
+  drop_scoped_moves state symbols
+    (List.concat_map (function StmtLet sl -> pat_binders_sp sl.sl_pat | _ -> [])
+       blk.blk_stmts)
+    moved_at_entry;
   state.borrows <- borrows_at_entry;
   state.block_local_syms <- block_locals_at_entry;
   state.ref_bindings <- ref_bindings_at_entry;
@@ -1897,6 +2369,11 @@ and check_stmt (ctx : context) (state : state) (symbols : Symbol.t) (stmt : stmt
           (match expr_to_place symbols sl.sl_value with
            | Some (PlaceVar _ as place) -> record_move state place id.span
            | _ -> Ok ())
+      | ExprField _ ->
+        (* Option A (#880 residual): `let b = s.h` of a non-Copy field moves
+           it. The lexical checker roots a move at the variable, so the
+           sibling fields of `s` are unusable afterwards too (conservative). *)
+        move_if_non_copy state symbols sl.sl_value
       | _ -> Ok ()
     in
     (* Borrow-graph: bind the let symbol to the borrow if RHS is a ref;
@@ -2020,6 +2497,7 @@ and check_stmt (ctx : context) (state : state) (symbols : Symbol.t) (stmt : stmt
               (match expr_to_place symbols rhs with
                | Some (PlaceVar _ as p) -> record_move state p id.span
                | _ -> Ok ())
+            | ExprField _ -> move_if_non_copy state symbols rhs
             | _ -> Ok ()
           in
           if is_whole_place_write then
@@ -2085,6 +2563,8 @@ and check_stmt (ctx : context) (state : state) (symbols : Symbol.t) (stmt : stmt
        choice when iter-2 doesn't add new conflicts). *)
     let* () = check_expr ctx state symbols cond in
     let* () = check_block ctx state symbols body in
+    (* Option A: the body's own bindings are fresh on every iteration. *)
+    forget_moves_of_names state symbols (binders_in_block [] body);
     let snap_borrows = state.borrows in
     let snap_moved = state.moved in
     let snap_ref_bindings = state.ref_bindings in
@@ -2130,13 +2610,15 @@ and check_stmt (ctx : context) (state : state) (symbols : Symbol.t) (stmt : stmt
       match root_var mr.m_place with
       | Some s -> not (List.mem s loop_syms)
       | None -> true) state.moved;
+    forget_moves_of_names state symbols (binders_in_block [] body);
     let snap_borrows = state.borrows in
     let snap_moved = state.moved in
     let snap_ref_bindings = state.ref_bindings in
     let snap_block_locals = state.block_local_syms in
     let snap_mutable = state.mutable_bindings in
     let r =
-      let* () = check_expr ctx state symbols iter in
+      (* The iterator is evaluated once, before the loop: the second pass
+         re-checks only the body (option A: `for e in f(m)` moves `m` once). *)
       check_block ctx state symbols body
     in
     state.borrows <- snap_borrows;

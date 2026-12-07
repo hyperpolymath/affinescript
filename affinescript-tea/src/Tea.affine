@@ -27,7 +27,9 @@ use prelude::*;
 // ── Host primitives ─────────────────────────────────────────────────────────
 
 /// A real DOM node, owned by the host.
-pub extern type Node;
+// A DOM node is a garbage-collected reference the host shares freely: Copy
+// (an ASSUMED trusted-base contract, docs/SOUNDNESS.adoc).
+pub extern type Node: copy;
 /// A DOM (or synthetic timer/frame) event, owned by the host.
 pub extern type Event;
 /// A host-allocated mutable cell: the runtime's only mutable state.
@@ -334,14 +336,16 @@ pub fn create<M>(h: Html<M>, dispatch: M -> Unit) -> Node {
 }
 
 /// The `Key` of a virtual node, or "" when it has none.
+/// Returns a copy of the key (`k ++ ""`): a String moves, and the key is
+/// read, not taken, so `h` stays usable.
 pub fn key_of<M>(h: Html<M>) -> String {
   match h {
     Html::Text(_) => "",
-    Html::Lazy(k, _, _) => k,
+    Html::Lazy(k, _, _) => k ++ "",
     Html::Element(_, _, attrs, _) => {
       for a in attrs {
         match a {
-          Attr::Key(k) => { return k; },
+          Attr::Key(k) => { return k ++ ""; },
           _ => ()
         }
       }

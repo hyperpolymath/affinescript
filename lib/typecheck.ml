@@ -278,6 +278,14 @@ let rec strip_spans = function ExprSpan (e, _) -> strip_spans e | e -> e
     by [check_program]. *)
 let let_var_rhs_types : (Span.t, ty) Hashtbl.t = Hashtbl.create 64
 
+(** Option A (#880/#888 follow-up): the type of every variable occurrence and
+    every field projection the type checker synthesised, keyed by the
+    identifier's span (the parser records no other expression spans). The
+    borrow checker's "consumes parameter i" summary and its by-value-argument
+    and aggregate moves read it to tell a Copy value from a moved one. Reset
+    by [check_program]. *)
+let occurrence_types : (Span.t, ty) Hashtbl.t = Hashtbl.create 256
+
 let note_let_var_rhs (rhs : expr) (ty : ty) : unit =
   match strip_spans rhs with
   | ExprVar id -> Hashtbl.replace let_var_rhs_types id.span ty
@@ -368,6 +376,17 @@ let let_var_rhs_is_copy (span : Span.t) : bool option =
     before checking bodies (for forward and mutual references), by name.
     [check_fn_decl] unifies it with the function's real scheme. *)
 let forward_placeholders : (string, ty) Hashtbl.t = Hashtbl.create 32
+
+(** [Some copy] for a variable occurrence or field projection the type
+    checker typed, keyed by the identifier's span. *)
+let occurrence_is_copy (span : Span.t) : bool option =
+  Option.map is_copy_ty (Hashtbl.find_opt occurrence_types span)
+
+(** [Some copy] for the element type of an [Array[T]] variable occurrence. *)
+let occurrence_elem_is_copy (span : Span.t) : bool option =
+  match Option.map repr (Hashtbl.find_opt occurrence_types span) with
+  | Some (TApp (TCon "Array", [t])) -> Some (is_copy_ty t)
+  | _ -> None
 
 let note_statement_call (e : expr) : unit =
   match strip_spans e with
@@ -1128,7 +1147,11 @@ let rec synth (ctx : context) (expr : expr) : ty result =
   (* Variables — instantiate their scheme *)
   | ExprVar { name; span } ->
     last_var_span := span;
-    lookup_var ctx name
+    let* ty = lookup_var ctx name in
+    (* option A: remember each variable occurrence's type for the borrow
+       checker (Copy or not). *)
+    Hashtbl.replace occurrence_types span ty;
+    Ok ty
 
   (* Let bindings: let pat = e1 in e2 *)
   | ExprLet { el_pat; el_ty; el_value; el_body; el_mut = _; el_quantity = _ } ->
@@ -1330,11 +1353,16 @@ let rec synth (ctx : context) (expr : expr) : ty result =
 
   (* Record literal *)
   | ExprRecord { er_fields; er_spread } as rec_node ->
-    let* field_tys = List.fold_left (fun acc (({ name; _ } : ident), expr_opt) ->
+    let* field_tys = List.fold_left (fun acc (({ name; span } : ident), expr_opt) ->
       let* fields = acc in
       let* ty = begin match expr_opt with
         | Some e -> synth ctx e
-        | None -> lookup_var ctx name
+        | None ->
+          (* punned `#{ x }` reads the variable `x`: record it as an
+             occurrence (option A) *)
+          let* t = lookup_var ctx name in
+          Hashtbl.replace occurrence_types span t;
+          Ok t
       end in
       Ok ((name, ty) :: fields)
     ) (Ok []) er_fields in
@@ -1401,7 +1429,7 @@ let rec synth (ctx : context) (expr : expr) : ty result =
     end
 
   (* Field access — first try record-field projection, then trait method lookup *)
-  | ExprField (obj, { name = field; _ }) as field_node ->
+  | ExprField (obj, { name = field; span = field_span }) as field_node ->
     let* obj_ty = synth ctx obj in
     (* Auto-deref reference/owned wrappers before record projection
        (issue #122 v2): `c.field` where `c : ref/own/mut S` projects the
@@ -1433,6 +1461,8 @@ let rec synth (ctx : context) (expr : expr) : ty result =
              | None -> ())
           | None -> ())
        | _ -> ());
+      (* option A: remember the projection's type for the borrow checker. *)
+      Hashtbl.replace occurrence_types field_span field_ty;
       Ok field_ty
     | Error _ ->
       (* Record projection failed — try trait method dispatch.
@@ -2968,6 +2998,7 @@ let check_program ?(import_types : (string, scheme) Hashtbl.t option)
   copy_obligations := [];
   Hashtbl.reset forward_placeholders;
   Hashtbl.reset let_var_rhs_types;
+  Hashtbl.reset occurrence_types;
   let ctx = create_context symbols in
   register_builtins ctx;
   (* ADR-014 / #228: record `use Mod;` qualifiers so qualified type/effect

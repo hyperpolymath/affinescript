@@ -440,16 +440,26 @@ an `extern type X: copy` (trusted base, below) and a type parameter bounded
 `where T: Copy`; a call instantiating such a parameter with a non-Copy type
 is a type error. `String`, arrays, other extern and user types, `own T`,
 `mut T` and unbounded type parameters move; `stdlib` `repeat` and
-`intersperse` duplicate their argument and now require `where T: Copy`. A `for` loop's pattern variables are re-bound each
-iteration, so moving one is no longer reported in the second pass. Not
-covered (duplication through other routes, still accepted): a by-value
-argument to a non-`own` parameter, aggregate construction (`(a, 0)`), and a
-field or index right-hand side. CE-1 (two constructor calls) is an API
+`intersperse` duplicate their argument and now require `where T: Copy`.
+Option A (owner ruling, 7 Dec 2026): every function has a "consumes parameter
+i" summary, a least fixpoint over the program: `own` always, `ref`/`mut` never,
+an extern by-value parameter never (trusted base, below), and a by-value
+parameter with a body when a non-Copy occurrence of it flows into a `let`, a
+return, an aggregate, an `own` or consuming argument, a callback or a method
+receiver. A by-value argument to a consuming parameter moves; a tuple, array,
+record, punned field, spread or constructor moves its non-Copy elements; a
+non-Copy field right-hand side moves that field, and moves are tracked by path. A `for` loop's pattern variables are re-bound each
+iteration, so moving one is no longer reported in the second pass. Not covered (still
+accepted): a function imported from another module is treated like an extern
+(no cross-module summaries); a direct call of a local closure does not move
+its argument (function types carry no consumption); a move through a match or
+`let` pattern, and an index right-hand side (`let b = xs[i]`). CE-1 (two constructor calls) is an API
 issue, not a checker hole: there is no region API in this repo.
 | `partial`
 | `test/test_let_move_880.ml` (15 cases; the 5 ISO-1 programs are accepted
 on `4c9ab4a`); `test/test_copy_marker.ml` (16 cases: the Copy set and the
-`where T: Copy` bound)
+`where T: Copy` bound); `test/test_consumes_summary.ml` (22 cases;
+the 12 hole cases are accepted on `0813905`)
 
 | #888
 | A function may not move out of its `ref` parameter, or out of a field or
@@ -457,10 +467,10 @@ element of it: the caller still owns the value. `fn steal(ref p: Point) -> Int
 = consume(p)` let the caller consume `p` a second time (p14, and p15 through
 `let`). The move is now `CannotMoveOutOfBorrow`. A `mut` parameter is copied
 in and out (#848), so it may be moved out of only if it is re-assigned before
-every return, as `stdlib/option.affine`'s `take` does. Not covered: extern
-`ref` parameters (an open owner decision); a `ref` parameter passed by value
-to a function that consumes it (#880's by-value residual); a move through a
-pattern match.
+every return, as `stdlib/option.affine`'s `take` does. A `ref` parameter
+passed by value to a function that consumes it is rejected too, through option
+A (row #880). Not covered: extern `ref` parameters (read-only by contract,
+trusted base); a move through a pattern match.
 | `partial`
 | `test/test_ref_param_move_888.ml` (12 cases; the 6 hole cases are accepted
 on `4c9ab4a`)
@@ -500,13 +510,14 @@ yet had the probing round ADR-028 asks for.
 checked; see _Trusted base_.
 
 * *Owned-value duplication outside `let`* (#880, `partial`) — a by-value
-argument to a non-`own` parameter, aggregate construction, and a field or index
-right-hand side still copy a non-Copy value without a move. The Copy set is
-now decided (A1); closing these is option A, the callee "consumes parameter
-i" summary (owner ruling, 7 Dec 2026), in progress.
+argument, aggregate construction and a field
+right-hand side are closed by option A (the "consumes parameter i" summary).
+Still accepted: a call into another module (treated like an extern), a direct
+call of a local closure that consumes its argument, a move through a pattern,
+and an index right-hand side.
 * *Move out of a borrowed parameter* (#888, `partial`) — an extern `ref`
-parameter, a `ref` parameter passed by value to a consumer, and a move through
-a pattern match are not covered.
+parameter and a move through a pattern match are not covered. (A `ref`
+parameter passed by value to a consumer is closed by option A.)
 
 If you are deciding whether AffineScript is "sound enough" for a use, the
 interpreter non-tail resume row and the #880 and #888 residuals above
@@ -551,8 +562,16 @@ that may be duplicated freely, such as a garbage-collected reference (a DOM
 node). The compiler treats it as Copy and never tracks a move of it, so this
 holds only if no host operation consumes or invalidates such a handle. A handle
 that is freed or consumed (a region, a file, a socket) must not be marked.
-Each marked type is listed here when it is added. Pinned by
-`test/test_copy_marker.ml`. No `stdlib` extern type is marked by this change.
+Each marked type is listed here: `stdlib/Userscript.affine` `Node` and
+`affinescript-tea/src/Tea.affine` `Node` (both DOM nodes). Pinned by
+`test/test_copy_marker.ml`.
+
+Extern by-value parameters (ASSUMED):: An `extern fn` does not consume a
+parameter it takes by value; a host function that consumes takes `own`. The
+"consumes parameter i" summary (option A) relies on this: a by-value argument
+to an extern is a read, so the caller keeps using it. Builtins and functions
+imported from another module are treated the same way (a named residual of
+row #880). Pinned by `test/test_consumes_summary.ml`.
 
 == Closed holes are not proofs
 
