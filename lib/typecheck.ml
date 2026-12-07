@@ -758,11 +758,18 @@ let type_of_unop (op : unary_op) : ty * ty =
   | OpNeg -> (ty_int, ty_int)
   | OpNot -> (ty_bool, ty_bool)
   | OpBitNot -> (ty_int, ty_int)
-  | OpRef | OpMutRef ->
-    (* `&mut e` types exactly like `&e` — a reference. Exclusivity is a
-       static borrow-checker property only (CORE-01 pt2 / #177). *)
+  | OpRef ->
     let tv = fresh_tyvar 0 in
     (tv, TRef tv)
+  | OpMutRef ->
+    (* KindSound (#881): `&mut e` is an *exclusive* borrow, typed `mut T`,
+       distinct from the shared `&e : ref T`. Typing both as `ref T` meant
+       no signature could demand exclusivity: a `mut T` parameter accepted
+       no argument at all, and a writer taking `ref T` accepted two live
+       `&a`. The borrow checker still enforces shared-XOR-exclusive on the
+       loans; this makes the kind visible to signatures. *)
+    let tv = fresh_tyvar 0 in
+    (tv, TMut tv)
   | OpDeref ->
     let tv = fresh_tyvar 0 in
     (TRef tv, tv)

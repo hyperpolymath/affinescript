@@ -43,6 +43,7 @@ let () =
       ("Bun integer block scope", Test_int_scope_bun.tests);
       ("mut parameter write-through or loud failure (#848)", Test_mut_param_848.tests);
       ("let of a non-Copy value is a move (#880 ISO-1)", Test_let_move_880.tests);
+      ("&mut is an exclusive borrow type (#881 KindSound)", Test_mut_borrow_881.tests);
       ("Unicode strings / UTF-8 octets, cross-backend", Test_unicode_octets.tests);
       ("Same cube: faces compile alike (#601)", Test_same_cube.tests);
       ("float_to_string format (#643)", Test_float_format.tests);

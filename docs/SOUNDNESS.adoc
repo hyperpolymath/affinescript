@@ -364,6 +364,21 @@ issue, not a checker hole: there is no region API in this repo.
 | `partial`
 | `test/test_let_move_880.ml` (15 cases; the 5 ISO-1 programs are accepted
 on `4c9ab4a`)
+
+| #881
+| `&mut e` has type `mut T`, distinct from `&e : ref T` (KindSound). Both used
+to type as `ref T`, so no signature could demand an exclusive borrow: a
+`mut T` parameter accepted no argument, and a writer taking `ref T` accepted
+two live `&a` (CE-5). Now `&a` into a `mut T` parameter is a type error and
+two live `&mut a` are a borrow error. `mut T` does not coerce to `ref T`. At
+a call to a known function, a `&p`/`&mut p` argument to a `ref`/`mut`
+parameter borrows for the call only unless the return-borrow summary says the
+result carries it, and a reference binder passes the loan it holds. With
+#880, copying a `&mut` binder moves it, so #847's U-G1 is rejected; #857's
+D-01 is rejected too. `&mut` still fails loud on core wasm and Bun-ESM
+(#848), and the interpreter refuses a write through it at run time.
+| `fixed`
+| `test/test_mut_borrow_881.ml` (11 cases; 7 fail on `4c9ab4a`)
 |===
 
 == Still open — read before claiming "sound"

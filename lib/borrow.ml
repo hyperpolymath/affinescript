@@ -1216,10 +1216,47 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
     let* (escaping, temp) =
       List.fold_left2 (fun acc (i, arg) param_own ->
         let* (esc, tmp) = acc in
+        let borrows_before = state.borrows in
         (* First check the argument expression itself *)
         let* () = check_expr ctx state symbols arg in
+        let rec peel_arg = function ExprSpan (e, _) -> peel_arg e | e -> e in
+        let arg_is_ref_expr =
+          match peel_arg arg with
+          | ExprUnary ((OpRef | OpMutRef), _) -> true
+          | _ -> false
+        in
+        let arg_ref_binder_loan =
+          match peel_arg arg with
+          | ExprVar _ -> ref_source_borrow state symbols arg
+          | _ -> None
+        in
         (* Then check ownership constraints *)
         match param_own with
+        | (Some Ref | Some Mut) when arg_is_ref_expr ->
+          (* KindSound: a `ref T` / `mut T` parameter takes a reference
+             value, so the argument may be `&p` / `&mut p`. Its loan was
+             recorded by [check_expr] above; for a known callee it lasts for
+             the call only, unless the return-borrow summary says the result
+             carries it out. (Before `&mut e : mut T`, a `mut T` parameter
+             could not be called, so this path was unreachable and such a
+             loan lingered to block exit: `bump(&mut x); bump(&mut x)` was
+             rejected as two live exclusive borrows.) *)
+          let fresh =
+            List.filter (fun b ->
+              not (List.exists (fun c -> c.b_id = b.b_id) borrows_before))
+              state.borrows
+          in
+          if List.mem i ret_origins then Ok (fresh @ esc, tmp)
+          else Ok (esc, fresh @ tmp)
+        | (Some Ref | Some Mut) when Option.is_some arg_ref_binder_loan ->
+          (* A reference binder passed to a reference parameter passes the
+             loan it already holds; it is not itself re-borrowed (which
+             demanded `let mut r` for a `mut` parameter). The binder keeps
+             its loan, so it is never released here; if the result carries
+             the borrow out, the result binder shares that loan. *)
+          (match arg_ref_binder_loan with
+           | Some b when List.mem i ret_origins -> Ok (b :: esc, tmp)
+           | _ -> Ok (esc, tmp))
         | Some Own ->
           (* Owned parameter - argument must be moved *)
           begin match expr_to_place symbols arg with
