@@ -147,4 +147,11 @@ let tests = [
     with
     | Test_let_move_880.Borrow_error (Borrow.UseAfterMove _) -> ()
     | v -> Alcotest.failf "partial: expected use-after-move, got %s" (show v));
+  Alcotest.test_case "an over-application still moves an own argument" `Quick (fun () ->
+    match check
+            "module P;\nfn g(own a: String) -> Int -> Int { fn(x: Int) => x }\n\
+             fn main() -> Int {\n  let s = \"x\";\n  let r = g(s, 1);\n  let t = s;\n  0\n}\n"
+    with
+    | Test_let_move_880.Borrow_error (Borrow.UseAfterMove _) -> ()
+    | v -> Alcotest.failf "over: expected use-after-move, got %s" (show v));
 ]

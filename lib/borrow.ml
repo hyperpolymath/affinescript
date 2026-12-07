@@ -1219,17 +1219,17 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
       | _ -> List.map (fun _ -> None) args  (* Higher-order call, assume no ownership *)
     in
     (* #900: pair each supplied argument with the parameter at its position.
-       Fewer arguments than parameters is a partial application of the named
-       function (the type checker accepts it), so the supplied arguments get
-       that function's ownership: an `own` argument is still moved. More
-       arguments than parameters cannot be a call of the named function (the
-       type checker rejects it), so the callee is a local shadowing the name
-       ([fn_sigs] is keyed by name): it is treated as an unknown callee, with
-       no ownership, as every other local callee is. *)
+       The type checker accepts a partial application (fewer arguments) and
+       an over-application of a function that returns a function (more
+       arguments), so the argument count need not match. The first arguments
+       get the named function's ownership, so an `own` argument is moved
+       either way; arguments past its parameters go to the function it
+       returns, whose ownership is unknown, as for any higher-order call.
+       ([fn_sigs] is keyed by name, so a local shadowing a top-level function
+       is still checked against that function's ownership; pre-existing.) *)
     let param_ownerships =
-      let np = List.length param_ownerships and na = List.length args in
-      if na <= np then List.filteri (fun i _ -> i < na) param_ownerships
-      else List.map (fun _ -> None) args
+      List.mapi (fun i _ ->
+        match List.nth_opt param_ownerships i with Some o -> o | None -> None) args
     in
     (* The callee's return-borrow summary: argument indices whose borrow
        flows out through the result.  Empty for value-returning and for
