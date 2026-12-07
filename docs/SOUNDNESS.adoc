@@ -405,6 +405,37 @@ mutual references that `check` and `compile` accept; it now calls
 | `test/test_interp_eval.ml` (18 cases: each program passes the full frontend,
 then its interpreter output is compared with the expected lines and with the
 Bun-ESM output of the same program; all 18 fail on `4248912`).
+
+| #880
+| A `let` or assignment whose right-hand side is a variable of a non-Copy type
+moves that variable (ISO-1). It used to record nothing, so
+`let b = a; region_free(a); region_free(b)` (a double free of an owned
+handle) passed `check`. Copy types are the scalars, `ref T`, functions and
+tuples of Copy types, read from the type checker's inferred type; records,
+variants, arrays, `String`, extern and user types, `own T`, `mut T` and type
+parameters move. A `for` loop's pattern variables are re-bound each
+iteration, so moving one is no longer reported in the second pass. Not
+covered (duplication through other routes, still accepted): a by-value
+argument to a non-`own` parameter, aggregate construction (`(a, 0)`), and a
+field or index right-hand side. CE-1 (two constructor calls) is an API
+issue, not a checker hole: there is no region API in this repo.
+| `partial`
+| `test/test_let_move_880.ml` (15 cases; the 5 ISO-1 programs are accepted
+on `4c9ab4a`)
+
+| #888
+| A function may not move out of its `ref` parameter, or out of a field or
+element of it: the caller still owns the value. `fn steal(ref p: Point) -> Int
+= consume(p)` let the caller consume `p` a second time (p14, and p15 through
+`let`). The move is now `CannotMoveOutOfBorrow`. A `mut` parameter is copied
+in and out (#848), so it may be moved out of only if it is re-assigned before
+every return, as `stdlib/option.affine`'s `take` does. Not covered: extern
+`ref` parameters (an open owner decision); a `ref` parameter passed by value
+to a function that consumes it (#880's by-value residual); a move through a
+pattern match.
+| `partial`
+| `test/test_ref_param_move_888.ml` (12 cases; the 6 hole cases are accepted
+on `4c9ab4a`)
 |===
 
 == Still open — read before claiming "sound"
@@ -427,9 +458,17 @@ yet had the probing round ADR-028 asks for.
 * *Extern `ref` parameters* (#884 p03, `assumed`) — read-only by contract, not
 checked; see _Trusted base_.
 
+* *Owned-value duplication outside `let`* (#880, `partial`) — a by-value
+argument to a non-`own` parameter, aggregate construction, and a field or index
+right-hand side still copy a non-Copy value without a move. Closing them needs
+a decision on which types are Copy (notably `String`).
+* *Move out of a borrowed parameter* (#888, `partial`) — an extern `ref`
+parameter, a `ref` parameter passed by value to a consumer, and a move through
+a pattern match are not covered.
+
 If you are deciding whether AffineScript is "sound enough" for a use, the
-interpreter non-tail resume row above is the one remaining residual, and the
-metatheory caveat below applies to it.
+interpreter non-tail resume row and the #880 and #888 residuals above
+are the remaining residuals in this table, and the metatheory caveat below applies to them.
 
 === Pinned-residual discipline
 
