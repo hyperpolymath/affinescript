@@ -4,7 +4,7 @@
 // Freshness stamp — a real main-ancestor commit (survives squash-merge); advance
 // it (and --reseal) in any change that touches a soundness path. See "Keeping
 // this honest" and tools/check-soundness-ledger.sh (property 4).
-:ground-truth-sha: 2aec910
+:ground-truth-sha: 0813905
 :ground-truth-date: 2026-12-07
 :stamp-verified-by: tools/check-soundness-ledger.sh
 :toc: macro
@@ -459,6 +459,24 @@ pattern match.
 | `partial`
 | `test/test_ref_param_move_888.ml` (12 cases; the 6 hole cases are accepted
 on `4c9ab4a`)
+
+| #898
+| Let-generalisation does not quantify over a type variable that a binder in
+scope still constrains. `Unify.unify` linked a variable without lowering the
+levels of the variables it was bound to, so one created inside a `let` and
+unified with a lambda parameter's type kept its deep level and
+`Typecheck.generalize` quantified it: `let g = \|z\| { if true { y } else { z } }`
+made `g` polymorphic in `y`'s type, and `g(1) : Int` returned a Bool (`check`
+passed; `eval` failed with a runtime type mismatch). Binding now lowers
+every variable in the bound type to the binder's level (Rémy). Operator
+operand variables take the checker's current level, and trait-impl
+instantiation variables a level that never lowers another variable
+(`Types.fresh_level`), so generic functions stay generic. A function without
+a return annotation that calls a later one is now monomorphic in that call
+until the #893 dependency ordering lands (over-rejection, not a hole).
+| `fixed`
+| `test/test_unify_levels_898.ml` (8 cases; the 3 hole cases are accepted on
+`0813905`)
 |===
 
 == Still open — read before claiming "sound"

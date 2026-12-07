@@ -85,6 +85,57 @@ let rec effvar_occurs_in_eff (var : effvar) (e : eff) : bool =
     end
   | EUnion effs -> List.exists (effvar_occurs_in_eff var) effs
 
+(** #898: level adjustment (Rémy). Binding a variable at level [lev] to [t]
+    places every unbound variable of [t] in the same environment, so each
+    must be at most [lev]: otherwise [Typecheck.generalize] quantifies a
+    variable that a binder in scope still constrains (a lambda parameter, a
+    forward placeholder) and a let-bound value becomes polymorphic in a type
+    that its scope has fixed. Row and effect variables are lowered too, so a
+    type variable that later lands in one of them inherits the level. *)
+let rec lower_ty (lev : int) (ty : ty) : unit =
+  match repr ty with
+  | TVar r ->
+    begin match !r with
+      | Unbound (v, l) when l > lev -> r := Unbound (v, lev)
+      | _ -> ()
+    end
+  | TCon _ -> ()
+  | TApp (t, args) -> lower_ty lev t; List.iter (lower_ty lev) args
+  | TArrow (a, _, b, e) -> lower_ty lev a; lower_ty lev b; lower_eff lev e
+  | TTuple tys -> List.iter (lower_ty lev) tys
+  | TRecord row | TVariant row -> lower_row lev row
+  | TForall (_, _, body) | TExists (_, _, body) -> lower_ty lev body
+  | TRef t | TMut t | TOwn t -> lower_ty lev t
+
+and lower_row (lev : int) (row : row) : unit =
+  match repr_row row with
+  | REmpty -> ()
+  | RExtend (_, ty, rest) -> lower_ty lev ty; lower_row lev rest
+  | RVar r ->
+    begin match !r with
+      | RUnbound (v, l) when l > lev -> r := RUnbound (v, lev)
+      | _ -> ()
+    end
+
+and lower_eff (lev : int) (e : eff) : unit =
+  match repr_eff e with
+  | EPure | ESingleton _ -> ()
+  | EUnion effs -> List.iter (lower_eff lev) effs
+  | EVar r ->
+    begin match !r with
+      | EUnbound (v, l) when l > lev -> r := EUnbound (v, lev)
+      | _ -> ()
+    end
+
+(** The level of a row's tail variable, or [fresh_level] for a closed row. *)
+let row_tail_level (row : row) : int =
+  let rec go r = match repr_row r with
+    | RExtend (_, _, rest) -> go rest
+    | RVar { contents = RUnbound (_, l) } -> l
+    | _ -> fresh_level
+  in
+  go row
+
 (** Unify two types *)
 let rec unify (t1 : ty) (t2 : ty) : unit result =
   let t1 = repr t1 in
@@ -97,10 +148,11 @@ let rec unify (t1 : ty) (t2 : ty) : unit result =
   (* Variable on left *)
   | (TVar r, t) ->
     begin match !r with
-      | Unbound (var, _level) ->
+      | Unbound (var, level) ->
         if occurs_in_ty var t then
           Error (OccursCheck (var, t))
         else begin
+          lower_ty level t;
           r := Link t;
           Ok ()
         end
@@ -110,10 +162,11 @@ let rec unify (t1 : ty) (t2 : ty) : unit result =
   (* Variable on right *)
   | (t, TVar r) ->
     begin match !r with
-      | Unbound (var, _level) ->
+      | Unbound (var, level) ->
         if occurs_in_ty var t then
           Error (OccursCheck (var, t))
         else begin
+          lower_ty level t;
           r := Link t;
           Ok ()
         end
@@ -197,10 +250,11 @@ and unify_row (r1 : row) (r2 : row) : unit result =
   (* Variable on left *)
   | (RVar r, row) ->
     begin match !r with
-      | RUnbound (var, _level) ->
+      | RUnbound (var, level) ->
         if rowvar_occurs_in_row var row then
           Error (RowOccursCheck (var, row))
         else begin
+          lower_row level row;
           r := RLink row;
           Ok ()
         end
@@ -210,10 +264,11 @@ and unify_row (r1 : row) (r2 : row) : unit result =
   (* Variable on right *)
   | (row, RVar r) ->
     begin match !r with
-      | RUnbound (var, _level) ->
+      | RUnbound (var, level) ->
         if rowvar_occurs_in_row var row then
           Error (RowOccursCheck (var, row))
         else begin
+          lower_row level row;
           r := RLink row;
           Ok ()
         end
@@ -228,8 +283,9 @@ and unify_row (r1 : row) (r2 : row) : unit result =
   (* Extend with different labels - row rewriting *)
   | (RExtend (l1, t1, rest1), RExtend (l2, t2, rest2)) ->
     (* l1 ≠ l2, so we need to find l1 in r2 and l2 in r1 *)
-    (* Level 0 is appropriate here as unification creates monomorphic types *)
-    let new_rest = fresh_rowvar 0 in
+    (* #898: the shared tail sits where both old tails were, so it takes the
+       lower of their levels. *)
+    let new_rest = fresh_rowvar (min (row_tail_level rest1) (row_tail_level rest2)) in
     let* () = unify_row rest1 (RExtend (l2, t2, new_rest)) in
     unify_row rest2 (RExtend (l1, t1, new_rest))
 
@@ -253,10 +309,11 @@ and unify_eff (e1 : eff) (e2 : eff) : unit result =
   (* Variable on left *)
   | (EVar r, eff) ->
     begin match !r with
-      | EUnbound (var, _level) ->
+      | EUnbound (var, level) ->
         if effvar_occurs_in_eff var eff then
           Error (EffectOccursCheck (var, eff))
         else begin
+          lower_eff level eff;
           r := ELink eff;
           Ok ()
         end
@@ -266,10 +323,11 @@ and unify_eff (e1 : eff) (e2 : eff) : unit result =
   (* Variable on right *)
   | (eff, EVar r) ->
     begin match !r with
-      | EUnbound (var, _level) ->
+      | EUnbound (var, level) ->
         if effvar_occurs_in_eff var eff then
           Error (EffectOccursCheck (var, eff))
         else begin
+          lower_eff level eff;
           r := ELink eff;
           Ok ()
         end
