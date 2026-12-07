@@ -2489,7 +2489,7 @@ let register_builtins (ctx : context) : unit =
     an explicit effect row return [EffectNotDeclared]. Annotation lowering
     can raise [Module_resolution_error] or [Effect_validation_error].
     An error may leave partially updated context state. *)
-let check_fn_decl (ctx : context) (fd : fn_decl) : unit result =
+let check_fn_decl ?(owner = false) (ctx : context) (fd : fn_decl) : unit result =
   (* #135 slice 7: register the explicit `<T>` type parameters as fresh,
      generalizable unification variables before lowering param/return
      types.  Without this, an uppercase param like `x: T` lowered to a
@@ -2630,11 +2630,16 @@ let check_fn_decl (ctx : context) (fd : fn_decl) : unit result =
      level above) are quantified by `generalize` (#135 slice 7). *)
   exit_level ctx;
   let sc = generalize ctx fn_ty in
-  (* #893: calls that came before this declaration unified only with the
-     pre-registered placeholder. Check them against the real signature now:
-     unify the placeholder with a fresh instance of the scheme. *)
+  (* #893: a function without a return annotation gets a monomorphic
+     placeholder for forward references (an annotated one is registered with
+     its real scheme up front). Calls that came before it unified only with
+     the placeholder: check them against the real signature now, by unifying
+     the placeholder with a fresh instance of the scheme. Only the top-level
+     declaration that owns the placeholder does this ([owner]; an impl method
+     of the same name does not). Parameter quantities are not part of a
+     call's type, so they are erased on the instance. *)
   let* () =
-    match Hashtbl.find_opt forward_placeholders fd.fd_name.name with
+    match (if owner then Hashtbl.find_opt forward_placeholders fd.fd_name.name else None) with
     | Some ph ->
       Hashtbl.remove forward_placeholders fd.fd_name.name;
       (match repr ph with
@@ -2643,7 +2648,12 @@ let check_fn_decl (ctx : context) (fd : fn_decl) : unit result =
          (* a `where T: Copy` obligation from a forward call is reported at
             the callee's name *)
          last_var_span := fd.fd_name.span;
-         unify_or_err ph (instantiate ctx.level sc))
+         let rec erase_q t =
+           match repr t with
+           | TArrow (a, _, b, e) -> TArrow (a, QOmega, erase_q b, e)
+           | t -> t
+         in
+         unify_or_err ph (erase_q (instantiate ctx.level sc)))
     | None -> Ok ()
   in
   bind_scheme ctx fd.fd_name.name sc;
@@ -2783,7 +2793,7 @@ let register_effect_decl (ctx : context) (ed : effect_decl) : unit result =
 let check_decl (ctx : context) (decl : top_level) : (unit, type_error) Result.t =
   match decl with
   | TopFn fd ->
-    check_fn_decl ctx fd
+    check_fn_decl ~owner:true ctx fd
   | TopType td ->
     register_type_decl ctx td
   | TopEffect ed ->
@@ -3037,7 +3047,10 @@ let check_program ?(import_types : (string, scheme) Hashtbl.t option)
       (* Pre-register function with a fresh type for mutual recursion *)
       let fn_ty = fresh_tyvar ctx.level in
       bind_var ctx fd.fd_name.name fn_ty;
-      Hashtbl.replace forward_placeholders fd.fd_name.name fn_ty;
+      (* #893: a function that declares its return type gets its real scheme
+         in the second pass below; only one without gets reconciled later. *)
+      if fd.fd_ret_ty = None && fd.fd_body <> FnExtern then
+        Hashtbl.replace forward_placeholders fd.fd_name.name fn_ty;
       Ok ()
     | TopTrait td ->
       (* Register trait definition in the trait registry so that
@@ -3061,6 +3074,13 @@ let check_program ?(import_types : (string, scheme) Hashtbl.t option)
     let* () = acc in
     match decl with
     | TopFn fd when fd.fd_body = FnExtern -> check_fn_decl ctx fd
+    | TopFn fd when fd.fd_ret_ty <> None ->
+      (* #893: a function whose signature is fully annotated is registered
+         with its real, generalised scheme before any body is checked, as an
+         extern is: a forward call instantiates it like a backward call
+         (polymorphic, with its parameter quantities). The body is checked
+         in the check pass and rebinds the same scheme. *)
+      check_fn_decl ctx { fd with fd_body = FnExtern }
     | _ -> Ok ()
   ) (Ok ()) prog.prog_decls in
   (* #559: trait coherence — now that every impl is registered, reject
@@ -3070,10 +3090,63 @@ let check_program ?(import_types : (string, scheme) Hashtbl.t option)
     | Ok () -> Ok ()
     | Error re -> Error (TraitCoherenceError (Trait.show_resolution_error re))
   in
-  (* Check pass: verify all declarations *)
+  (* Check pass: verify all declarations.
+     #893: a function without a return annotation has only a monomorphic
+     placeholder until its body is checked. A caller checked first would
+     constrain that placeholder and be generalised over its variables, so
+     its scheme is wrong in both directions (too monomorphic, or quantified
+     over a variable the callee later fixes). So such a callee is checked
+     before any declaration that names it, in dependency order, as HM does
+     for a let-rec group. Only a genuine cycle (mutual recursion between
+     unannotated functions) still goes through the placeholder. *)
+  let unannotated : (string, fn_decl) Hashtbl.t = Hashtbl.create 16 in
+  List.iter (function
+    | TopFn fd when Hashtbl.mem forward_placeholders fd.fd_name.name ->
+      if Hashtbl.mem unannotated fd.fd_name.name
+      then Hashtbl.remove forward_placeholders fd.fd_name.name  (* duplicate name: leave order alone *)
+      else Hashtbl.replace unannotated fd.fd_name.name fd
+    | _ -> ()) prog.prog_decls;
+  Hashtbl.filter_map_inplace (fun n fd ->
+    if Hashtbl.mem forward_placeholders n then Some fd else None) unannotated;
+  let started : (string, unit) Hashtbl.t = Hashtbl.create 16 in
+  let deps_of_body = function
+    | FnBlock b -> free_names_block b
+    | FnExpr e -> free_names e
+    | FnExtern -> []
+  in
+  let rec check_deps_first (body : fn_body) (self : string option) : unit result =
+    List.fold_left (fun acc n ->
+      let* () = acc in
+      if Some n = self || Hashtbl.mem started n then Ok ()
+      else match Hashtbl.find_opt unannotated n with
+        | None -> Ok ()
+        | Some fd ->
+          Hashtbl.replace started n ();
+          let* () = check_deps_first fd.fd_body (Some n) in
+          check_decl ctx (TopFn fd))
+      (Ok ()) (List.sort_uniq compare (deps_of_body body))
+  in
   let result = List.fold_left (fun acc decl ->
     let* () = acc in
-    check_decl ctx decl
+    match decl with
+    | TopFn fd when Hashtbl.mem unannotated fd.fd_name.name ->
+      if Hashtbl.mem started fd.fd_name.name then Ok ()
+      else begin
+        Hashtbl.replace started fd.fd_name.name ();
+        let* () = check_deps_first fd.fd_body (Some fd.fd_name.name) in
+        check_decl ctx decl
+      end
+    | TopFn fd ->
+      let* () = check_deps_first fd.fd_body (Some fd.fd_name.name) in
+      check_decl ctx decl
+    | TopImpl ib ->
+      let* () = List.fold_left (fun acc item ->
+        let* () = acc in
+        match item with
+        | ImplFn m -> check_deps_first m.fd_body None
+        | _ -> Ok ()) (Ok ()) ib.ib_items in
+      check_decl ctx decl
+    | _ -> check_decl ctx decl
   ) (Ok ()) prog.prog_decls in
   (* A1: every `where T: Copy` instantiation must be Copy, now that all
      types are known. *)
