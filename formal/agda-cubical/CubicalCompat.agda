@@ -21,14 +21,17 @@ module CubicalCompat where
 open import Cubical.Foundations.Prelude using (Type; Path)
 open import Cubical.Data.Equality.Conversion using (eqToPath; pathToEq)
 open import Agda.Builtin.Maybe using (Maybe; nothing)
+open import Agda.Builtin.List using (_∷_; [])
 import Agda.Builtin.Equality as Eq
 
 import QttSemiring      as Q
 import BorrowProvenance as B
+import CnoSharedRead    as C
 
 -- Re-exported unchanged, in their inductive-equality (`Agda.Builtin`) form.
 open Q public using (qplus-comm; qof-plus)
 open B public using (safety; stuck-rejected; K1-rejected-by-theorem)
+open C public using (field-read-null; readOnly-sound; peek-safe; stable-read)
 
 -- QttSemiring, as a cubical path …
 qplus-comm-path : ∀ p q → Path Q.quant (Q.qplus p q) (Q.qplus q p)
@@ -49,3 +52,9 @@ qplus-comm-roundtrip p q = pathToEq (qplus-comm-path p q)
 -- theorem, as a cubical path.
 K1-rejected-path : Path (Maybe B.CState) (B.chk B.initC B.K1) nothing
 K1-rejected-path = eqToPath B.K1-rejected-by-theorem
+
+-- CnoSharedRead: the necessity witness for the certificate (a move out of a
+-- `ref` parameter, then a consume, gets stuck), as a cubical path.
+need-certificate-path :
+  Path C.Res (C.runP (C.byRef C.mv ∷ C.byOwn ∷ []) C.σ₀) C.stuck
+need-certificate-path = eqToPath (C.snd (C.snd (C.snd C.need-certificate)))
