@@ -202,6 +202,11 @@ type env = {
     (** Quantity errors accumulated by nested constructs (lambda params).
         [infer_usage_expr] returns [unit], so nested violations are
         pushed here and drained at the end of [check_function_quantities]. *)
+  bound : (string, unit) Hashtbl.t;
+    (** Every name bound locally in the current function so far (parameters,
+        lets, lambda parameters, pattern variables). A call whose callee name
+        is bound here is a call of a local value, not of a top-level function,
+        so it gets no grade-0 [ref] arguments. *)
 }
 
 (* ============================================================================
@@ -241,6 +246,7 @@ let create_env () : env =
     quantities = Hashtbl.create 16;
     usages = Hashtbl.create 16;
     errors = ref [];
+    bound = Hashtbl.create 16;
   }
 
 (** Declare a variable with its quantity annotation in the environment.
@@ -259,6 +265,29 @@ let env_use (env : env) (name : string) : unit =
   | Some UOne -> Hashtbl.replace env.usages name UMany
   | Some UMany -> ()  (* Already saturated *)
   | None -> ()  (* Not a tracked variable (e.g. free/global) *)
+
+(** #888 follow-up (grade 0 for certified [ref] reads; #884 [peek-safe]).
+    For each top-level function with a body in the program being checked:
+    which parameters are [ref]-mode. Such a function's body is borrow-checked,
+    and since #888 it may not move out of, consume or let-move a [ref]
+    parameter, nor write it (it is not [mut]): the call is a certified
+    non-consuming read of the argument. Externs are absent: there is no body
+    to certify (their [ref] parameters are read-only by an ASSUMED contract,
+    but extern handling is left unchanged here). Filled by
+    [check_program_quantities]. *)
+let certified_ref_params : (string, bool list) Hashtbl.t = Hashtbl.create 32
+
+let is_ref_mode_param (p : param) : bool =
+  match p.p_ownership with
+  | Some Ref -> true
+  | Some _ -> false
+  | None -> (match p.p_ty with TyRef _ -> true | _ -> false)
+
+let env_bind_names (env : env) (names : string list) : unit =
+  List.iter (fun n -> Hashtbl.replace env.bound n ()) names
+
+let env_bind_pat (env : env) (pat : pattern) : unit =
+  env_bind_names env (pattern_binders pat)
 
 (** Snapshot the current usage state — used before analysing branches. *)
 let env_snapshot (env : env) : (string, usage) Hashtbl.t =
@@ -324,9 +353,29 @@ let rec infer_usage_expr (env : env) (expr : expr) : unit =
 
   | ExprApp (func, args) ->
     infer_usage_expr env func;
-    List.iter (infer_usage_expr env) args
+    (* Grade 0 for a bare variable passed to a certified [ref]-mode
+       parameter (see [certified_ref_params]): the callee only reads it, so
+       `peek(q); consume(q)` uses a `@linear q` once (#884 p05/p06).
+       Liveness (no read after the move) is the borrow checker's, which
+       runs first and rejects `consume(q); peek(q)`. *)
+    let rec peel = function ExprSpan (e, _) -> peel e | e -> e in
+    let ref_flags =
+      match peel func with
+      | ExprVar f when not (Hashtbl.mem env.bound f.name) ->
+        Hashtbl.find_opt certified_ref_params f.name
+      | _ -> None
+    in
+    List.iteri (fun i arg ->
+      let graded_zero =
+        match ref_flags, peel arg with
+        | Some flags, ExprVar _ ->
+          (match List.nth_opt flags i with Some true -> true | _ -> false)
+        | _ -> false
+      in
+      if not graded_zero then infer_usage_expr env arg) args
 
   | ExprLambda lam ->
+    env_bind_names env (List.map (fun (p : param) -> p.p_name.name) lam.elam_params);
     (* A lambda may be called zero or many times, so any outer variable
        it captures is effectively used QOmega times.  We implement this
        by walking the body in a temporary copy of the env (shadowing the
@@ -402,6 +451,7 @@ let rec infer_usage_expr (env : env) (expr : expr) : unit =
     ) after_snapshot
 
   | ExprLet lb ->
+    env_bind_pat env lb.el_pat;
     (* ADR-002 / ADR-007: Let value context is scaled by the binder's
        quantity. Concretely:
          q·Γ₁ ⊢ e1 : A    (Γ₂, x:^q A) ⊢ e2 : B
@@ -463,6 +513,7 @@ let rec infer_usage_expr (env : env) (expr : expr) : unit =
     let before_arms = env_snapshot env in
     let arm_snapshots = List.map (fun (arm : match_arm) ->
       env_restore env before_arms;
+      env_bind_pat env arm.ma_pat;
       Option.iter (infer_usage_expr env) arm.ma_guard;
       infer_usage_expr env arm.ma_body;
       env_snapshot env
@@ -514,8 +565,9 @@ let rec infer_usage_expr (env : env) (expr : expr) : unit =
     infer_usage_expr env eh.eh_body;
     List.iter (fun arm ->
       match arm with
-      | HandlerReturn (_pat, body) -> infer_usage_expr env body
-      | HandlerOp (_op, _pats, body) -> infer_usage_expr env body
+      | HandlerReturn (pat, body) -> env_bind_pat env pat; infer_usage_expr env body
+      | HandlerOp (_op, pats, body) ->
+        List.iter (env_bind_pat env) pats; infer_usage_expr env body
     ) eh.eh_handlers
 
   | ExprResume e_opt ->
@@ -530,6 +582,7 @@ let rec infer_usage_expr (env : env) (expr : expr) : unit =
     infer_usage_block env et.et_body;
     Option.iter (fun arms ->
       List.iter (fun (arm : match_arm) ->
+        env_bind_pat env arm.ma_pat;
         Option.iter (infer_usage_expr env) arm.ma_guard;
         infer_usage_expr env arm.ma_body
       ) arms
@@ -594,6 +647,7 @@ and infer_usage_block (env : env) (blk : block) : unit =
 and infer_usage_stmt (env : env) (stmt : stmt) : unit =
   match stmt with
   | StmtLet sl ->
+    env_bind_pat env sl.sl_pat;
     (* Same scaling treatment as ExprLet — see ADR-002 commentary
        there. The statement form has no body to walk afterward;
        subsequent statements in the enclosing block are walked
@@ -637,8 +691,9 @@ and infer_usage_stmt (env : env) (stmt : stmt) : unit =
     infer_usage_expr env cond;
     infer_usage_block env body;
     env_join env after_loop
-  | StmtFor (_pat, iter, body) ->
+  | StmtFor (pat, iter, body) ->
     infer_usage_expr env iter;
+    env_bind_pat env pat;
     (* Same loop treatment as while *)
     let before_body = env_snapshot env in
     infer_usage_block env body;
@@ -665,6 +720,7 @@ let check_function_quantities (fd : fn_decl) : unit result =
   let env = create_env () in
   (* Step 1: declare parameter quantities *)
   List.iter (fun (param : param) ->
+    env_bind_names env [param.p_name.name];
     let q = Option.value param.p_quantity ~default:QOmega in
     env_declare env param.p_name.name q
   ) fd.fd_params;
@@ -703,6 +759,15 @@ let check_function_quantities (fd : fn_decl) : unit result =
     Iterates over all top-level function declarations and checks each one.
     Returns [Ok ()] if all pass, or the first error found. *)
 let check_program_quantities (program : program) : unit result =
+  Hashtbl.reset certified_ref_params;
+  List.iter (function
+    | TopFn fd ->
+      (match fd.fd_body with
+       | FnBlock _ | FnExpr _ ->
+         Hashtbl.replace certified_ref_params fd.fd_name.name
+           (List.map is_ref_mode_param fd.fd_params)
+       | FnExtern -> ())
+    | _ -> ()) program.prog_decls;
   List.fold_left (fun acc decl ->
     match acc with
     | Error _ -> acc
