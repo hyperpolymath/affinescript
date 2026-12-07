@@ -128,18 +128,36 @@ function installPageEnv(win, grants) {
   win.console.error = (...args) => state.logs.push("console.error: " + args.map(String).join(" "));
 
   // Listener spy: wrap the window's own add/remove so the fixture's balance
-  // claim ("no listener survives teardown") is checkable.
+  // claim ("no listener survives teardown") is checkable. It records only
+  // while the userscript's own code runs (its load, the menu handler and its
+  // teardown). Outside that window the engine may add listeners of its own:
+  // Playwright adds `__playwright_global_listeners_check__` and mouse/pointer
+  // listeners to the main world during `page.evaluate`, and they are not the
+  // artefact's.
+  let recording = false;
   const addRef = win.addEventListener.bind(win);
   const removeRef = win.removeEventListener.bind(win);
   win.addEventListener = function (type, fn, opts) {
-    listeners.adds.push(String(type));
-    listeners.live.set(fn, String(type));
+    if (recording) {
+      listeners.adds.push(String(type));
+      listeners.live.set(fn, String(type));
+    }
     return addRef(type, fn, opts);
   };
   win.removeEventListener = function (type, fn, opts) {
-    listeners.removes.push(String(type));
-    listeners.live.delete(fn);
+    if (recording || listeners.live.has(fn)) {
+      listeners.removes.push(String(type));
+      listeners.live.delete(fn);
+    }
     return removeRef(type, fn, opts);
+  };
+  const whileRecording = (run) => {
+    recording = true;
+    try {
+      return run();
+    } finally {
+      recording = false;
+    }
   };
 
   if (grants === "manager") {
@@ -201,10 +219,23 @@ function installPageEnv(win, grants) {
       };
     },
     teardown() {
-      win.dispatchEvent(new win.Event(TEARDOWN_EVENT));
+      whileRecording(() => win.dispatchEvent(new win.Event(TEARDOWN_EVENT)));
     },
     clickMenu() {
-      if (typeof state.menuHandler === "function") state.menuHandler();
+      if (typeof state.menuHandler === "function") whileRecording(() => state.menuHandler());
+    },
+    // Loads the userscript as a classic inline <script>, which runs
+    // synchronously on insertion, inside the recording window. (Playwright's
+    // addScriptTag adds the engine's own listeners while it runs, so it cannot
+    // bracket the load.)
+    load(source) {
+      const script = win.document.createElement("script");
+      script.textContent = String(source);
+      whileRecording(() => win.document.head.appendChild(script));
+    },
+    // For engines that run the script themselves (jsdom's window.eval).
+    record(on) {
+      recording = Boolean(on);
     }
   };
 
@@ -242,7 +273,12 @@ async function runInJsdom(jsdomMod, source, grants) {
   });
   const win = dom.window;
   installPageEnv(win, grants);
-  win.eval(source);
+  win.__asE2E.record(true);
+  try {
+    win.eval(source);
+  } finally {
+    win.__asE2E.record(false);
+  }
   return {
     report: async () => win.__asE2E.report(),
     teardown: async () => win.__asE2E.teardown(),
@@ -263,8 +299,16 @@ async function runInPlaywright(playwrightMod, source, grants) {
     })
   );
   await page.goto("https://affinescript.test/probe");
-  await page.evaluate(installPageEnv, grants);
-  await page.addScriptTag({ content: source });
+  // page.evaluate(fn, arg) calls fn(arg), so installPageEnv would get the
+  // grants as `win`, and the module constants it closes over do not exist in
+  // the page. Serialise it with those constants and call it with the page's
+  // own window.
+  await page.evaluate(`(() => {
+    const PROBE_ID = ${JSON.stringify(PROBE_ID)};
+    const TEARDOWN_EVENT = ${JSON.stringify(TEARDOWN_EVENT)};
+    (${installPageEnv})(window, ${JSON.stringify(grants)});
+  })()`);
+  await page.evaluate((src) => window.__asE2E.load(src), source);
   return {
     report: () => page.evaluate(() => window.__asE2E.report()),
     teardown: () => page.evaluate(() => window.__asE2E.teardown()),
