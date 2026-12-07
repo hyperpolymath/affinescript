@@ -4,36 +4,45 @@
 // AffineScript Standard Library - Unicode strings as scalar values and
 // UTF-8 octets, with the same meaning on every backend.
 //
-// Contract and per-backend ground truth: docs/UNICODE-STRINGS.adoc.
+// Contract and per-backend ground truth: docs/UNICODE-STRINGS.adoc; the
+// decision is ADR-0029 (docs/decisions/0029-string-index-units.adoc).
 //
-// Why this module exists: `len`, `string_get` and `string_sub` do NOT mean
-// the same thing on every backend. They count UTF-8 octets on the
-// interpreter and wasm, but UTF-16 code units on Bun-ESM, so
-// `len("🦜")` is 4 on one backend and 2 on another. Code that must count
-// octets (a DEED line is at most 998 octets) or must never split a character
-// should use only this module and the three primitives it rests on:
+// Since #831 (owner ruling relayed 2026-12-07) a String index counts Unicode
+// scalar values on every backend: `len`, `string_length`, `string_get`,
+// `string_sub`, `string_char_code_at`, `string_find` and `slice` on a String
+// all count code points, and `string_sub` cannot split a character. UTF-8
+// octets are reached only through explicit byte APIs:
 //
-//   utf8_byte_length(s: String) -> Int
+//   utf8_byte_length(s: String) -> Int      (primitive)
 //       the number of octets of the UTF-8 encoding of s
+//   utf8_encode(s: String) -> [Int]          (this module)
+//       those octets, each 0..255
+//   utf8_decode(bytes: [Int]) -> String      (this module)
+//       the inverse of utf8_encode; fails loudly on ill-formed UTF-8
+//
+// and the scalar sequence through two more primitives:
+//
 //   code_points(s: String) -> [Int]
 //       the Unicode scalar values of s, in order
 //   string_from_code_points(cps: [Int]) -> String
 //       the inverse of code_points
 //
-// Code points are Int, not Char: a Char is one octet on the interpreter and
-// wasm, so it cannot hold U+1F99C.
+// A Char is a Unicode scalar value (`string_get` returns one); code points
+// are also handed around as Int, which is what these functions use.
 //
 // Each primitive is defined only on well-formed input (a String that is a
 // sequence of scalar values; an [Int] of values in 0..0x10FFFF excluding the
 // surrogates D800..DFFF). On anything else it fails loudly (runtime error,
-// JS exception or wasm trap) on every backend instead of guessing. A String
-// produced by `string_sub` that cuts a character in half is NOT well-formed.
+// JS exception or wasm trap) on every backend instead of guessing; so do the
+// index builtins above.
 //
-// Backends: the three primitives are lowered on the interpreter, Bun-ESM,
-// plain JS and core wasm. The functions below are AffineScript, so they run
-// wherever a backend can link a stdlib module and supports `len`/`slice` on
-// arrays: the interpreter and Bun-ESM today. (code_points_within_octets has a
-// self-recursive helper, which the interpreter could not run before #833.)
+// `code_point_count` and `code_point_slice` predate #831, when `len` and
+// `string_sub` did not count code points on every backend. They are kept for
+// their callers and are now the index builtins themselves.
+//
+// Backends: the primitives are lowered on the interpreter, Bun-ESM, plain JS
+// and core wasm. The functions below are AffineScript, so they run wherever
+// a backend can link a stdlib module: the interpreter and Bun-ESM today.
 
 // ============================================================================
 // Per-code-point octet width
@@ -59,19 +68,19 @@ pub fn utf8_width(cp: Int) -> Int {
 // ============================================================================
 
 /// Number of Unicode scalar values in `s` (not octets, not UTF-16 units).
+/// Since #831 this is `len(s)` on every backend.
 pub fn code_point_count(s: String) -> Int {
-  len(code_points(s))
+  len(s)
 }
 
 /// The substring of `s` holding the scalar values with index in
 /// [start, end), counted in code points. Never splits a character. Indices
 /// are clamped to 0..code_point_count(s); an empty range gives "".
 pub fn code_point_slice(s: String, start: Int, end: Int) -> String {
-  let cps = code_points(s);
-  let n = len(cps);
+  let n = len(s);
   let lo = if start < 0 { 0 } else { if start > n { n } else { start } };
   let hi = if end < lo { lo } else { if end > n { n } else { end } };
-  string_from_code_points(slice(cps, lo, hi))
+  string_sub(s, lo, hi - lo)
 }
 
 // The largest k >= i such that cps[i..k) fits in `room` octets. Structural
@@ -92,4 +101,76 @@ fn code_points_fit_from(cps: [Int], n: Int, i: Int, room: Int) -> Int {
 pub fn code_points_within_octets(s: String, max_octets: Int) -> Int {
   let cps = code_points(s);
   code_points_fit_from(cps, len(cps), 0, max_octets)
+}
+
+// ============================================================================
+// Octet view (explicit byte API, #831)
+// ============================================================================
+
+/// The UTF-8 octets of one scalar value `cp` (RFC 3629 shortest form).
+pub fn utf8_encode_scalar(cp: Int) -> [Int] {
+  if cp < 128 {
+    [cp]
+  } else if cp < 2048 {
+    [192 | (cp >> 6), 128 | (cp & 63)]
+  } else if cp < 65536 {
+    [224 | (cp >> 12), 128 | ((cp >> 6) & 63), 128 | (cp & 63)]
+  } else {
+    [240 | (cp >> 18), 128 | ((cp >> 12) & 63), 128 | ((cp >> 6) & 63),
+     128 | (cp & 63)]
+  }
+}
+
+/// The UTF-8 octets of `s`, each 0..255. `len(utf8_encode(s))` equals
+/// `utf8_byte_length(s)`.
+pub fn utf8_encode(s: String) -> [Int] {
+  let mut out = [];
+  for cp in code_points(s) {
+    out = out ++ utf8_encode_scalar(cp);
+  }
+  out
+}
+
+// The payload of the continuation octet at bytes[i]; fails loudly if it is
+// not one (10xxxxxx).
+fn utf8_continuation(bytes: [Int], i: Int) -> Int {
+  let b = bytes[i];
+  if b < 128 || b > 191 {
+    panic("utf8_decode: ill-formed UTF-8 (expected a continuation octet)")
+  } else {
+    b & 63
+  }
+}
+
+/// The String whose UTF-8 encoding is `bytes`: the inverse of
+/// `utf8_encode`. Strict: a value outside 0..255, a stray continuation
+/// octet, a C0/C1/F5..FF lead, a truncated sequence, an overlong form, an
+/// encoded surrogate or a value above U+10FFFF fails loudly (no U+FFFD).
+pub fn utf8_decode(bytes: [Int]) -> String {
+  let n = len(bytes);
+  let mut cps = [];
+  let mut i = 0;
+  while i < n {
+    let b0 = bytes[i];
+    let w = if b0 < 0 { 0 } else if b0 < 128 { 1 } else if b0 < 194 { 0 }
+      else if b0 < 224 { 2 } else if b0 < 240 { 3 } else if b0 < 245 { 4 }
+      else { 0 };
+    if w == 0 || i + w > n {
+      panic("utf8_decode: ill-formed UTF-8 (bad lead octet or truncated sequence)");
+    }
+    let mut cp = if w == 1 { b0 } else if w == 2 { b0 & 31 }
+      else if w == 3 { b0 & 15 } else { b0 & 7 };
+    let mut k = 1;
+    while k < w {
+      cp = (cp << 6) | utf8_continuation(bytes, i + k);
+      k = k + 1;
+    }
+    if (w == 3 && cp < 2048) || (w == 4 && cp < 65536) {
+      panic("utf8_decode: ill-formed UTF-8 (overlong form)");
+    }
+    // string_from_code_points rejects surrogates and values above U+10FFFF.
+    cps = cps ++ [cp];
+    i = i + w;
+  }
+  string_from_code_points(cps)
 }

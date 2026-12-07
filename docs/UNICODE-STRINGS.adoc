@@ -5,14 +5,15 @@
 :toclevels: 2
 :icons: font
 
-What `String` operations mean on each backend, and the additive API that has
-one meaning on every backend. Written for the estate DEED printer, which must
+What `String` operations mean on each backend. Since #831 they have one
+meaning everywhere: a string index counts Unicode scalar values, and UTF-8
+octets are reached through an explicit byte API. Written for the estate DEED printer, which must
 count line length in UTF-8 octets (a DEED line is at most 998 octets,
 `deed.abnf` v1.3.0) and must never split a character.
 
 toc::[]
 
-== Ground truth before this change
+== Ground truth before #831
 
 Measured on `main` at `ee211d3` (2026-12-01) by compiling and running probe
 programs through the real CLI: `affinescript eval` (interp),
@@ -74,11 +75,106 @@ not lower the string builtins at all. `string_sub` can cut a character on
 every backend and yields a string that is not a sequence of Unicode scalar
 values.
 
+== After #831: a string index counts Unicode scalar values
+
+Owner ruling on #831, relayed 2026-12-07: *a string index counts Unicode
+scalar values (code points). UTF-8 octets stay available through explicit byte
+APIs (`utf8_byte_length`). `len`, `string_sub` and `string_get` agree on that
+across backends.* The decision record is ADR-0029
+(`docs/decisions/0029-string-index-units.adoc`, status accepted).
+
+The same probes, measured on this change through the real CLI (and pinned by
+`test/test_unicode_octets.ml`):
+
+[cols="2,2,2,2,2",options="header"]
+|===
+| Operation | interp | Bun ESM | plain JS | core wasm
+
+| `len` on `a` / `é` / `漢` / `🦜`
+4+| 1 / 1 / 1 / 1 (scalar values) on every backend
+
+| `len("aé漢🦜")`, `string_length("aé漢🦜")`
+4+| 4 (`utf8_byte_length` stays 10)
+
+| `string_get("aé漢🦜", 3)` then `char_to_int`
+4+| 129436 (U+1F99C). A `Char` is a Unicode scalar value.
+
+| `string_char_code_at("aé漢🦜", i)` for `i` = 0..3 / 4
+4+| 97 / 233 / 28450 / 129436 / -1 (the scalar at that index; -1 out of range)
+
+| `string_sub("aé漢🦜", 1, 2)`
+4+| `é漢` (start and length in scalars, clamped; cannot cut a character)
+
+| `slice("aé漢🦜", -2, 4)`
+4+| `漢🦜`
+
+| `string_find("aé漢🦜", "🦜")`
+4+| 3 (a scalar index, so it composes with `string_sub`)
+
+| `string_from_char_code(129436)` / `int_to_char(233)`
+4+| `🦜` / `'é'`; a non-scalar (`-1`, `0xD800`, `0x110000`) fails loudly
+
+| `string_get(s, i)` with `i` out of range
+4+| fails loudly (interp `IndexOutOfBounds`, JS throws, wasm traps)
+
+| stdlib `encoding::to_base64("é")`
+| `w6k=` | `w6k=` | `w6k=` | stdlib modules do not link (instantiation fails: unresolved import)
+|===
+
+The family that moved together, and why each one:
+
+[cols="2,5",options="header"]
+|===
+| Builtin | Decision
+
+| `len`, `string_length`
+| Scalar count of a String. `len` on an array is unchanged. On core wasm `len`
+is lowered by type: a String becomes `__builtin:string_len`, an array keeps
+the length word, and any other argument type (a type parameter) is refused at
+compile time by name, because the backend cannot tell the two apart there.
+
+| `string_get`
+| The scalar at a code-point index, as a `Char`. Out of range fails loudly on
+every backend (plain JS used to refuse the name; Bun returned `undefined`;
+wasm did not lower it).
+
+| `string_sub`, `slice` on a String
+| Start/length (or `[lo, hi)`) in scalars, clamped as before.
+
+| `string_char_code_at`
+| The scalar value at a code-point index, -1 out of range. It takes an index,
+so it counts what every index counts; the octet read it used to be is
+`utf8_encode` (below).
+
+| `string_find`
+| Returns a scalar index. Left as an octet or UTF-16 offset it would not
+compose with `string_sub` (`split` and `replace` in `stdlib/string.affine`
+would cut characters).
+
+| `string_from_char_code`, `int_to_char`, `char_to_string`, `char_to_int`
+| `Char` is a Unicode scalar value, so these build or read one scalar. The
+old `n & 0xff` octet behaviour is gone; a non-scalar fails loudly.
+
+| stdlib `string::char_at`, `string::substring`, `string::length`
+| Unchanged source: they are written on the builtins above, so they now count
+scalars too.
+|===
+
+`Char` literals: the lexer still accepts only an ASCII character between
+quotes (`LitChar of char`), so `'é'` is a lexer error. At run time a `Char` is
+a scalar on every backend (interp `Uchar.t`, JS a one-scalar string, wasm an
+`i32`); widening the literal syntax is a separate change (ADR-0029).
+
+Cost: every index operation decodes the string strictly, O(n) per call. Core
+wasm decodes from the start each time (correctness first). The JS backends
+keep a one-entry cache of the last string's scalar offsets, so the usual
+`n = len(s); while i < n { …(s, i) }` scan stays linear.
+
 == The additive API
 
-Nothing above was changed: `len`, `string_get`, `string_sub`, `char_at` and
-`substring` keep their current per-backend meaning, because existing code
-depends on it. Three new primitives have *one* meaning on every backend:
+#829 added three primitives with *one* meaning on every backend, without
+changing the index builtins. Since #831 the index builtins have one meaning
+too (scalar values, above); these remain the trusted base underneath:
 
 [cols="3,5",options="header"]
 |===
@@ -94,8 +190,9 @@ depends on it. Three new primitives have *one* meaning on every backend:
 | The string whose scalar values are `cps`: the inverse of `code_points`.
 |===
 
-Code points are `Int`, not `Char`, because a `Char` is one octet on the
-interpreter and wasm and cannot hold U+1F99C. These primitives are intrinsics,
+Code points are `Int` here. (Before #831 a `Char` was one octet on the
+interpreter and wasm and could not hold U+1F99C; it is now a scalar value, but
+the `[Int]` interface is kept.) These primitives are intrinsics,
 registered in `lib/resolve.ml` and `lib/typecheck.ml` like `string_sub`, and
 lowered in `lib/interp.ml`, `lib/codegen_deno.ml` (Bun ESM), `lib/js_codegen.ml`
 (plain JS) and `lib/codegen.ml` (core wasm).
@@ -110,15 +207,27 @@ lowered in `lib/interp.ml`, `lib/codegen_deno.ml` (Bun ESM), `lib/js_codegen.ml`
 | Octets in the UTF-8 encoding of one scalar value: 1, 2, 3 or 4.
 
 | `code_point_count(s: String) -> Int`
-| Number of scalar values in `s`.
+| Number of scalar values in `s`. Since #831, `len(s)`.
 
 | `code_point_slice(s: String, start: Int, end: Int) -> String`
 | The scalar values with index in `[start, end)`, clamped. Never splits a
-character.
+character. Since #831, a clamped `string_sub`.
 
 | `code_points_within_octets(s: String, max_octets: Int) -> Int`
 | How many leading code points fit in `max_octets` octets. With that `k`,
 `code_point_slice(s, 0, k)` is the longest prefix that fits.
+
+| `utf8_encode(s: String) -> [Int]` (#831)
+| The UTF-8 octets of `s`, each 0..255: the explicit byte view that
+`string_char_code_at` gave on the octet backends before #831.
+
+| `utf8_encode_scalar(cp: Int) -> [Int]` (#831)
+| The octets of one scalar value.
+
+| `utf8_decode(bytes: [Int]) -> String` (#831)
+| The inverse of `utf8_encode`. Strict: fails loudly on a value outside
+0..255, a bad lead or continuation octet, a truncated sequence, an overlong
+form, an encoded surrogate or a value above U+10FFFF.
 |===
 
 Which backend runs which part:
@@ -128,8 +237,9 @@ Which backend runs which part:
 | | interp | Bun ESM | plain JS | core wasm
 
 | the three primitives | yes | yes | yes | yes
-| `utf8_width`, `code_point_count`, `code_point_slice` | yes | yes | no (the backend has no `len`) | no (stdlib modules do not link)
-| `code_points_within_octets` | yes (since #833) | yes | no | no
+| `utf8_width`, `code_point_count`, `code_point_slice`, `utf8_encode` | yes | yes | yes (since #831: the backend now has `len` and the index builtins, and array `++`) | no (stdlib modules do not link)
+| `code_points_within_octets` | yes (since #833) | yes | yes (since #831) | no
+| `utf8_decode` | yes | yes | no (`panic` is not provided; refused at compile time, #832) | no
 |===
 
 === Ill-formed input fails loudly
@@ -147,7 +257,17 @@ traps (`unreachable`). That covers:
 * overlong forms, surrogates encoded in UTF-8, values above U+10FFFF and
 truncated sequences, on the octet backends;
 * lone surrogates, on the JS backends;
-* a string that `string_sub` cut in half, on every backend.
+* on the octet backends, a string literal holding a `\xHH` escape above 0x7F
+(the lexer stores that raw octet, see Findings). Since #831 `string_sub`
+counts scalars and cannot cut a character, and no builtin can make a lone
+surrogate (`string_from_char_code`, `int_to_char` and
+`string_from_code_points` refuse one), so this is the only source of an
+ill-formed String left in a program's own text.
+
+Since #831 the same rule covers every String index builtin (`len`,
+`string_length`, `string_get`, `string_sub`, `slice`, `string_char_code_at`,
+`string_find`): each decodes strictly first, so an ill-formed String fails
+loudly even when the index is out of range.
 
 The interpreter decodes with OCaml's strict `String.get_utf_8_uchar`. The wasm
 decoder (`gen_utf8_decode_loop` in `lib/codegen.ml`) rejects the same set of
@@ -199,9 +319,27 @@ Covered:
 * `code_points` values and round trips;
 * encoding at every width boundary (`0`, `0x7F`, `0x80`, `0x7FF`, `0x800`,
 `0xFFFF`, `0x10000`, `0x10FFFF`);
-* loud failure on surrogates, values above U+10FFFF, negative values, and
-strings cut by `string_sub` (both a cut lead and a cut tail);
-* the `stdlib/utf8.affine` functions where a backend runs them.
+* loud failure on surrogates, values above U+10FFFF and negative values;
+* the `stdlib/utf8.affine` functions where a backend runs them (now plain JS
+too);
+* since #831, on all four backends: `len`, `string_length`, `string_get`,
+`string_char_code_at`, `string_sub`, `slice` and `string_find` on 1- to
+4-octet characters and a 333-scalar DEED line, checked against Unicode scalar
+values (38 checks), including clamping, out-of-range `-1`, `len` on arrays,
+`string_from_char_code` / `int_to_char` / `char_to_string` round trips and the
+laws `len(s) == len(code_points(s))` and octets-stay-separate;
+* since #831, loud failure on all four backends for `string_get` out of range
+and for `string_from_char_code` / `int_to_char` on a non-scalar; and on the
+octet backends (interp, wasm) for every index builtin and both octet
+primitives on four ill-formed literals (truncated lead, stray continuation,
+overlong, encoded surrogate);
+* since #831, user functions named `len` / `string_get` / `string_sub` still
+win on every backend; `len` through a type parameter is refused by name on
+core wasm (it counts scalars on interp and Bun);
+* since #831, the explicit byte API (`utf8_encode` / `utf8_decode`) and the
+byte stdlib moved onto it (`encoding::to_base64` = RFC 4648 over UTF-8,
+`SafeHex::encode_string`) on interp and Bun, `to_base64` and array `++` on
+plain JS too, and strict `utf8_decode` failures.
 
 A backend whose host runtime is not on `PATH` is skipped with a printed SKIP
 line. The CI `build` job provides Bun and Node, so all four backends run there.
@@ -212,20 +350,39 @@ The suite was mutation-checked:
 * a missing surrogate check in the wasm encoder fails the wasm loud-failure
 check.
 
+and, for #831, each of these fails the suite (then reverted):
+
+* wasm `len` on a String returning the octet length word;
+* the JS `len` helper returning UTF-16 units (Bun ESM and plain JS);
+* interp `string_char_code_at` reading the octet;
+* wasm `string_get` without its out-of-range trap;
+* wasm or interp `string_find` skipping needle validation;
+* wasm `string_sub` using the scalar index as a byte offset;
+* the JS `string_sub` start not clamped at 0;
+* a wrong 2-octet `utf8_encode_scalar`;
+* plain-JS `++` lowered back to JS `+`.
+
+The same index semantics are also pinned by `test/test_e2e.ml` (string-wall
+slice 2), `tests/codegen/string_from_char_code.affine` (wasm),
+`test/test_intrinsic_shadow.ml` and `test/test_js_builtin_refusal.ml`.
+
 == Findings (reported, not fixed here)
 
 These came up while establishing ground truth. Each reproduces on `main` at
 `ee211d3` without this change, and each is left for a separate change.
 
 . *`len` / `string_get` / `string_sub` / `string_char_code_at` disagree
-between backends* (table above). This is a cross-backend *semantic*
+between backends* (table above). *Fixed by #831*, by the owner's ruling (code
+points, not the octet offsets proposed here; see "After #831" above and
+ADR-0029). This is a cross-backend *semantic*
 divergence, not a type-soundness hole: every result is a well-typed `Int` or
 `String`. It is the same class as #560, where `show` disagreed between
 backends and was fenced. Proposed fix, separately:
 ** make string indices octet offsets on every backend (the Rust model);
 ** make `string_sub` and `string_get` fail loudly off a character boundary;
 ** point code that needs characters at the API above.
-. *Core-wasm heap overwrites string literals.* The heap pointer starts at a
+. *Core-wasm heap overwrites string literals. Fixed by #830* (see
+`docs/SOUNDNESS.adoc`). The heap pointer starts at a
 fixed `1024` (`ensure_heap_ptr`), while string literals are laid out from
 `2048` upward (`next_string_offset`). A program that allocates more than about
 1 KiB overwrites its own literals. Repro: 60 statements of
@@ -250,7 +407,12 @@ caller. Root cause: the flattener does not carry the prelude's `Option` /
 `Ok` / `Err`, and the interpreter had no preamble. It now binds the four.
 . *The plain-JS backend lowers no string builtins* (`len`, `int_to_string`,
 `string_sub`, …): each is a `ReferenceError` at run time, not a compile-time
-refusal. It now lowers the three primitives above.
+refusal. It now lowers the three primitives above. Since #832 an unprovided
+builtin is refused at compile time by name, and since #831 the backend lowers
+the String-index family (`len`, `string_length`, `string_get`, `string_sub`,
+`slice`, `string_char_code_at`, `string_from_char_code`, `string_find`,
+`char_to_int`, `int_to_char`, `char_to_string`) and array `++` (which it
+used to lower to JS `+`, stringifying arrays).
 . *The interpreter's `println` shows a `String` as an escaped OCaml literal.
 Fixed by #843 (#833).* It printed `"\195\169"`, with quotes, while the other
 backends print the text; it now prints the text.
@@ -263,3 +425,26 @@ defines the name (a `fn` with a body, or a `const`), while the deliberate WASI
 lowerings of stdlib `extern fn`s still apply. The three Unicode primitives here
 go through the same dispatch and are covered by `test/test_intrinsic_shadow.ml`
 and `test/test_unicode_octets.ml` on every backend.
+
+Found while implementing #831, left for separate changes:
+
+. *A `\xHH` escape above 0x7F means different things by backend.* The lexer
+stores the raw octet (`lib/lexer.ml`, `string_lit`). The octet backends then
+hold ill-formed UTF-8, and every String operation fails loudly on it (tested).
+The JS backends re-encode the literal at compile time
+(`Js_codegen.js_string_lit`) as the Latin-1 scalar, so `len("\xF0")` is `1`
+and `string_get("\xF0", 0)` is U+00F0 on Bun ESM and plain JS, with no error.
+No tracked `.affine` file uses such an escape. Proposed fix: the lexer refuses
+`\x80`..`\xFF` in a string literal (a String is a sequence of scalar values;
+octets belong in `[Int]` via `utf8_decode`), or adds a `\u{…}` escape.
+. *Backends outside the four.* The userscript backend
+(`lib/codegen_userscript.ml`) lowers only `len` of the index family; since #831
+it counts scalars (`__as_len`, tested under `node` in
+`test/test_unicode_octets.ml`). The wasm-GC backend (`lib/codegen_gc.ml`) does
+not go through the #831 lowering and is not in the cross-backend test; it needs
+the same treatment before it claims String support.
+. *Plain JS lacks `panic`*, so `stdlib/utf8.affine`'s `utf8_decode` (and so
+`encoding::from_base64`, `SafeHex::decode_string`) is refused there at compile
+time (loud, #832).
+. *Core wasm links no stdlib module*: instantiation fails on the unresolved
+import (loud).

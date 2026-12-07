@@ -20,7 +20,7 @@ let eval_literal (lit : literal) : value =
   | LitBool (b, _) -> VBool b
   | LitInt (n, _) -> VInt n
   | LitFloat (f, _) -> VFloat f
-  | LitChar (c, _) -> VChar c
+  | LitChar (c, _) -> VChar (Uchar.of_char c)
   | LitString (s, _) -> VString s
 
 (** Match a pattern against a value, returning bindings *)
@@ -719,10 +719,54 @@ let utf8_scalars ~who (s : string) : int list result =
       else
         Error (RuntimeError (Printf.sprintf
           "%s: ill-formed UTF-8 at byte %d (the string is not a sequence of \
-           Unicode scalar values; was it cut mid-character by string_sub?)"
+           Unicode scalar values)"
           who i))
   in
   go 0 []
+
+(** Code-point view of a String (#831, ADR-0029: a string index counts
+    Unicode scalar values). [Ok offs] gives the byte offset at which each
+    scalar starts, followed by [String.length s], so scalar [k] occupies
+    bytes [offs.(k), offs.(k+1)) and [Array.length offs - 1] is the number of
+    scalars. Strict, like [utf8_scalars]: an ill-formed string is an error
+    naming [who], never a guess. *)
+let scalar_offsets ~who (s : string) : int array result =
+  let n = String.length s in
+  let rec go i acc =
+    if i >= n then Ok (Array.of_list (List.rev (n :: acc)))
+    else
+      let d = String.get_utf_8_uchar s i in
+      if Uchar.utf_decode_is_valid d then go (i + Uchar.utf_decode_length d) (i :: acc)
+      else
+        Error (RuntimeError (Printf.sprintf
+          "%s: ill-formed UTF-8 at byte %d (the string is not a sequence of \
+           Unicode scalar values)" who i))
+  in
+  go 0 []
+
+(** Number of scalar values, from [scalar_offsets]. *)
+let scalar_count (offs : int array) : int = Array.length offs - 1
+
+(** The scalar value at code-point index [k] (in range). *)
+let scalar_at (s : string) (offs : int array) (k : int) : Uchar.t =
+  Uchar.utf_decode_uchar (String.get_utf_8_uchar s offs.(k))
+
+(** Scalars [a, b) as a String ([0 <= a <= b <= count]). *)
+let scalar_sub (s : string) (offs : int array) (a : int) (b : int) : string =
+  String.sub s offs.(a) (offs.(b) - offs.(a))
+
+(** The UTF-8 encoding of one scalar value. *)
+let utf8_of_uchar (u : Uchar.t) : string =
+  let b = Buffer.create 4 in
+  Buffer.add_utf_8_uchar b u;
+  Buffer.contents b
+
+(** [Ok u] when [n] is a Unicode scalar value, else an error naming [who]. *)
+let scalar_of_int ~who (n : int) : Uchar.t result =
+  if Uchar.is_valid n then Ok (Uchar.of_int n)
+  else Error (RuntimeError (Printf.sprintf
+    "%s: %d is not a Unicode scalar value (0..0x10FFFF excluding surrogates)"
+    who n))
 
 let create_initial_env () : env =
   let builtins = [
@@ -775,7 +819,11 @@ let create_initial_env () : env =
     ("len", VBuiltin ("len", fun args ->
       match args with
       | [VArray arr] -> Ok (VInt (Array.length arr))
-      | [VString s] -> Ok (VInt (String.length s))
+      (* #831 / ADR-0029: a String's length is its number of Unicode scalar
+         values on every backend; octets are `utf8_byte_length`. *)
+      | [VString s] ->
+        let* offs = scalar_offsets ~who:"len" s in
+        Ok (VInt (scalar_count offs))
       | _ -> Error (TypeMismatch "len expects array or string")
     ));
 
@@ -790,29 +838,38 @@ let create_initial_env () : env =
         let lo = norm n lo and hi = norm n hi in
         Ok (VArray (if hi > lo then Array.sub arr lo (hi - lo) else [||]))
       | [VString s; VInt lo; VInt hi] ->
-        let n = String.length s in
+        (* #831: indices count Unicode scalar values. *)
+        let* offs = scalar_offsets ~who:"slice" s in
+        let n = scalar_count offs in
         let lo = norm n lo and hi = norm n hi in
-        Ok (VString (if hi > lo then String.sub s lo (hi - lo) else ""))
+        Ok (VString (if hi > lo then scalar_sub s offs lo hi else ""))
       | _ -> Error (TypeMismatch "slice expects (array|string, Int, Int)")
     ));
 
     (* -- String builtins --------------------------------------------------- *)
+    (* #831 / ADR-0029 (owner ruling relayed 2026-12-07): every String index
+       below counts Unicode scalar values, as on Bun-ESM, plain JS and core
+       wasm. `string_get` returns the scalar at that index (a [Char] is a
+       scalar value); out of range is an error. `string_sub(s, start, n)`
+       clamps both to the scalar count, so it can never cut a character. An
+       ill-formed String fails loudly ([scalar_offsets]). *)
     ("string_get", VBuiltin ("string_get", fun args ->
       match args with
       | [VString s; VInt idx] ->
-        if idx >= 0 && idx < String.length s then
-          Ok (VChar (String.get s idx))
-        else
-          Error (IndexOutOfBounds (idx, String.length s))
+        let* offs = scalar_offsets ~who:"string_get" s in
+        let n = scalar_count offs in
+        if idx >= 0 && idx < n then Ok (VChar (scalar_at s offs idx))
+        else Error (IndexOutOfBounds (idx, n))
       | _ -> Error (TypeMismatch "string_get expects (String, Int)")
     ));
     ("string_sub", VBuiltin ("string_sub", fun args ->
       match args with
       | [VString s; VInt start; VInt length] ->
-        let slen = String.length s in
+        let* offs = scalar_offsets ~who:"string_sub" s in
+        let slen = scalar_count offs in
         let start' = max 0 (min start slen) in
         let length' = max 0 (min length (slen - start')) in
-        Ok (VString (String.sub s start' length'))
+        Ok (VString (scalar_sub s offs start' (start' + length')))
       | _ -> Error (TypeMismatch "string_sub expects (String, Int, Int)")
     ));
     (* -- Unicode / UTF-8 octet primitives (docs/UNICODE-STRINGS.adoc) -------
@@ -866,6 +923,20 @@ let create_initial_env () : env =
     ("string_find", VBuiltin ("string_find", fun args ->
       match args with
       | [VString haystack; VString needle] ->
+        (* #831: the result is a code-point index (the byte search below is
+           exact on well-formed UTF-8: a match of a well-formed needle
+           starts on a scalar boundary), so both strings are validated and
+           the byte offset is mapped to its scalar index. *)
+        let* hoffs = scalar_offsets ~who:"string_find" haystack in
+        let* _ = scalar_offsets ~who:"string_find" needle in
+        let to_scalar_index = function
+          | Ok (VInt b) when b >= 0 ->
+            let k = ref 0 in
+            while hoffs.(!k) < b do incr k done;
+            Ok (VInt !k)
+          | r -> r
+        in
+        to_scalar_index @@
         let hlen = String.length haystack in
         let nlen = String.length needle in
         (* Length guards first: an empty needle matches at index 0 (standard),
@@ -890,36 +961,44 @@ let create_initial_env () : env =
     ));
     ("char_to_int", VBuiltin ("char_to_int", fun args ->
       match args with
-      | [VChar c] -> Ok (VInt (Char.code c))
+      | [VChar c] -> Ok (VInt (Uchar.to_int c))
       | _ -> Error (TypeMismatch "char_to_int expects Char")
     ));
     ("int_to_char", VBuiltin ("int_to_char", fun args ->
       match args with
+      (* #831: a Char is a Unicode scalar value; anything else fails. *)
       | [VInt n] ->
-        if n >= 0 && n <= 127 then Ok (VChar (Char.chr n))
-        else Error (RuntimeError "int_to_char: code point out of ASCII range")
+        let* u = scalar_of_int ~who:"int_to_char" n in
+        Ok (VChar u)
       | _ -> Error (TypeMismatch "int_to_char expects Int")
     ));
     ("char_to_string", VBuiltin ("char_to_string", fun args ->
       match args with
-      | [VChar c] -> Ok (VString (String.make 1 c))
+      | [VChar c] -> Ok (VString (utf8_of_uchar c))
       | _ -> Error (TypeMismatch "char_to_string expects Char")
     ));
-    (* Byte-oriented String <-> Int accessors (see typecheck.ml bindings).
-       string_char_code_at returns the 0..255 byte at [i]; out-of-bounds
-       reads return -1 (mirroring string_find's "absent" sentinel rather
-       than raising, so decoders can probe defensively).
-       string_from_char_code builds a one-byte string from [n & 0xff]. *)
+    (* String <-> Int accessors (see typecheck.ml bindings). Since #831
+       (ADR-0029) they are scalar-oriented, like every String index:
+       string_char_code_at returns the Unicode scalar value at code-point
+       index [i]; out-of-bounds reads return -1 (mirroring string_find's
+       "absent" sentinel rather than raising, so decoders can probe
+       defensively). string_from_char_code builds the one-scalar string of
+       [n] and fails loudly when [n] is not a scalar value. UTF-8 octets
+       are reached through `utf8_byte_length` and stdlib/utf8.affine. *)
     ("string_char_code_at", VBuiltin ("string_char_code_at", fun args ->
       match args with
       | [VString s; VInt i] ->
-        if i >= 0 && i < String.length s then Ok (VInt (Char.code s.[i]))
+        let* offs = scalar_offsets ~who:"string_char_code_at" s in
+        if i >= 0 && i < scalar_count offs
+        then Ok (VInt (Uchar.to_int (scalar_at s offs i)))
         else Ok (VInt (-1))
       | _ -> Error (TypeMismatch "string_char_code_at expects (String, Int)")
     ));
     ("string_from_char_code", VBuiltin ("string_from_char_code", fun args ->
       match args with
-      | [VInt n] -> Ok (VString (String.make 1 (Char.chr (n land 0xff))))
+      | [VInt n] ->
+        let* u = scalar_of_int ~who:"string_from_char_code" n in
+        Ok (VString (utf8_of_uchar u))
       | _ -> Error (TypeMismatch "string_from_char_code expects Int")
     ));
     ("show", VBuiltin ("show", fun args ->
@@ -963,7 +1042,10 @@ let create_initial_env () : env =
        error instead). Wire it as the canonical String.length surface. *)
     ("string_length", VBuiltin ("string_length", fun args ->
       match args with
-      | [VString s] -> Ok (VInt (String.length s))
+      | [VString s] ->
+        (* #831: the same count as `len` on a String. *)
+        let* offs = scalar_offsets ~who:"string_length" s in
+        Ok (VInt (scalar_count offs))
       | _ -> Error (TypeMismatch "string_length expects String")
     ));
     (* STDLIB-04e (Refs #332): `string_to_int` is the typed-alias surface

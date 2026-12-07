@@ -810,11 +810,15 @@ let gen_box_zero_arg_variant (ctx : context) (tag : int) : (context * instr list
     form, a surrogate or a value above U+10FFFF — traps ([unreachable]),
     exactly the inputs on which the interpreter's [String.get_utf_8_uchar]
     and the JS lone-surrogate check fail. Returns the code and the context
-    with the loop's scratch locals allocated. *)
-let gen_utf8_decode_loop (ctx : context) ~(src : int) ~(cp : int)
+    with the loop's scratch locals allocated. When [?i] is given, the loop
+    keeps its byte position in that local, so [on_cp] can read the offset at
+    which the current scalar starts (#831: code-point indexing). *)
+let gen_utf8_decode_loop ?i (ctx : context) ~(src : int) ~(cp : int)
     ~(on_cp : instr list) : context * instr list =
   let (c1, slen) = alloc_local ctx "__u8_slen" in
-  let (c2, i)    = alloc_local c1  "__u8_i"    in
+  let (c2, i) = match i with
+    | Some i -> (c1, i)
+    | None -> alloc_local c1 "__u8_i" in
   let (c3, b)    = alloc_local c2  "__u8_b"    in
   let (c4, n)    = alloc_local c3  "__u8_n"    in
   let (c5, k)    = alloc_local c4  "__u8_k"    in
@@ -874,6 +878,109 @@ let gen_utf8_decode_loop (ctx : context) ~(src : int) ~(cp : int)
         [ LocalGet i; LocalGet n; I32Add; LocalSet i; Br 0 ]) ]) ]
   in
   (c5, code)
+
+(** #831 / ADR-0029 (owner ruling relayed 2026-12-07): a String index counts
+    Unicode scalar values on every backend. A core-wasm String is its UTF-8
+    octets, so each index operation first decodes it strictly
+    ([gen_utf8_decode_loop]: ill-formed UTF-8 traps, never guesses) — O(n)
+    per call, correctness first. These helpers build those passes.
+
+    [gen_scalar_count]: validate the string at [src] and leave its number of
+    scalar values in [cnt]. *)
+let gen_scalar_count (ctx : context) ~(src : int) ~(cnt : int)
+    : context * instr list =
+  let (c1, cp) = alloc_local ctx "__sc_cp" in
+  let (c2, scan) =
+    gen_utf8_decode_loop c1 ~src ~cp
+      ~on_cp:[ LocalGet cnt; I32Const 1l; I32Add; LocalSet cnt ] in
+  (c2, [ I32Const 0l; LocalSet cnt ] @ scan)
+
+(** The scalar value at code-point index [idx] of the string at [src], or -1
+    when [idx] is out of range, left in [res]; one strict decode pass. *)
+let gen_scalar_at (ctx : context) ~(src : int) ~(idx : int) ~(res : int)
+    : context * instr list =
+  let (c1, cp) = alloc_local ctx "__sa_cp" in
+  let (c2, j)  = alloc_local c1 "__sa_j" in
+  let (c3, scan) =
+    gen_utf8_decode_loop c2 ~src ~cp
+      ~on_cp:[ LocalGet j; LocalGet idx; I32Eq;
+               If (BtEmpty, [ LocalGet cp; LocalSet res ], []);
+               LocalGet j; I32Const 1l; I32Add; LocalSet j ] in
+  (c3, [ I32Const (-1l); LocalSet res; I32Const 0l; LocalSet j ] @ scan)
+
+(** Byte offsets of code-point indices [a] and [b]
+    ([0 <= a <= b <= count]) of the string at [src], into [boff] / [eoff]. An
+    index equal to the count maps to the byte length. One strict pass. *)
+let gen_scalar_offsets (ctx : context) ~(src : int) ~(a : int) ~(b : int)
+    ~(boff : int) ~(eoff : int) : context * instr list =
+  let (c1, cp) = alloc_local ctx "__so_cp" in
+  let (c2, i)  = alloc_local c1 "__so_i" in
+  let (c3, j)  = alloc_local c2 "__so_j" in
+  let (c4, scan) =
+    gen_utf8_decode_loop ~i c3 ~src ~cp
+      ~on_cp:[ LocalGet j; LocalGet a; I32Eq;
+               If (BtEmpty, [ LocalGet i; LocalSet boff ], []);
+               LocalGet j; LocalGet b; I32Eq;
+               If (BtEmpty, [ LocalGet i; LocalSet eoff ], []);
+               LocalGet j; I32Const 1l; I32Add; LocalSet j ] in
+  (c4, [ LocalGet src; I32Load (2, 0); LocalTee boff; LocalSet eoff;
+         I32Const 0l; LocalSet j ] @ scan)
+
+(** A fresh String holding bytes [boff, eoff) of the string at [src]
+    (`[len: i32][bytes...]`, bump-allocated); leaves its pointer. *)
+let gen_byte_range_string (ctx : context) ~(src : int) ~(boff : int)
+    ~(eoff : int) : context * instr list =
+  let (c1, heap_idx) = ensure_heap_ptr ctx in
+  let (c2, dst) = alloc_local c1 "__brs_dst" in
+  let (c3, n)   = alloc_local c2 "__brs_n" in
+  let (c4, k)   = alloc_local c3 "__brs_k" in
+  (c4,
+   [ LocalGet eoff; LocalGet boff; I32Sub; LocalSet n;
+     GlobalGet heap_idx; LocalSet dst;
+     GlobalGet heap_idx; I32Const 4l; LocalGet n; I32Add; I32Add;
+     GlobalSet heap_idx;
+     LocalGet dst; LocalGet n; I32Store (2, 0);
+     I32Const 0l; LocalSet k;
+     Block (BtEmpty, [ Loop (BtEmpty, [
+       LocalGet k; LocalGet n; I32GeS; BrIf 1;
+       LocalGet dst; LocalGet k; I32Add;
+       LocalGet src; LocalGet boff; I32Add; LocalGet k; I32Add;
+       I32Load8U (0, 4);
+       I32Store8 (0, 4);
+       LocalGet k; I32Const 1l; I32Add; LocalSet k;
+       Br 0 ]) ]);
+     LocalGet dst ])
+
+(** Trap unless [v] is a Unicode scalar value (0..0x10FFFF, no surrogates). *)
+let trap_unless_scalar (v : int) : instr list =
+  [ LocalGet v; I32Const 0l; I32LtS;
+    LocalGet v; I32Const 0x10FFFFl; I32GtS; I32Or;
+    LocalGet v; I32Const 0xD800l; I32GeS;
+    LocalGet v; I32Const 0xDFFFl; I32LeS; I32And; I32Or;
+    If (BtEmpty, [ Unreachable ], []) ]
+
+(** The 1..4 octet UTF-8 encoding of the scalar in [v], written at
+    [dst + 4 + pos]; advances [pos]. *)
+let utf8_encode_scalar ~(v : int) ~(dst : int) ~(pos : int) : instr list =
+  let put off byte =
+    [ LocalGet dst; LocalGet pos; I32Add ] @ byte @ [ I32Store8 (0, 4 + off) ] in
+  let cont shift =
+    [ LocalGet v; I32Const (Int32.of_int shift); I32ShrU;
+      I32Const 0x3Fl; I32And; I32Const 0x80l; I32Or ] in
+  let lead mark shift =
+    [ LocalGet v; I32Const (Int32.of_int shift); I32ShrU;
+      I32Const mark; I32Or ] in
+  let advance k = [ LocalGet pos; I32Const k; I32Add; LocalSet pos ] in
+  [ LocalGet v; I32Const 0x80l; I32LtU;
+    If (BtEmpty, put 0 [ LocalGet v ] @ advance 1l,
+      [ LocalGet v; I32Const 0x800l; I32LtU;
+        If (BtEmpty, put 0 (lead 0xC0l 6) @ put 1 (cont 0) @ advance 2l,
+          [ LocalGet v; I32Const 0x10000l; I32LtU;
+            If (BtEmpty,
+              put 0 (lead 0xE0l 12) @ put 1 (cont 6) @ put 2 (cont 0)
+              @ advance 3l,
+              put 0 (lead 0xF0l 18) @ put 1 (cont 12) @ put 2 (cont 6)
+              @ put 3 (cont 0) @ advance 4l) ]) ]) ]
 
 (** Generate code for an expression, returning instructions and updated context *)
 let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
@@ -1737,9 +1844,25 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         in
         Ok (ctx_with_heap, code)
 
-      | Some id, _ when (id.name = "string_length" || id.name = "len")
+      | Some id, _ when (id.name = "string_length"
+                         || id.name = "__builtin:string_len")
                         && List.length args = 1 ->
-        (* STDLIB-04e (#332) wasm-backend lowering. AS string layout is
+        (* #831 / ADR-0029: a String's length is its number of Unicode
+           scalar values. `string_length` is String-only; `len` on a String
+           reaches here as `__builtin:string_len`
+           (Typecheck.elab_poly_builtin), while `len` on an array keeps the
+           length-word read below. Validates the string (traps on ill-formed
+           UTF-8) and counts. *)
+        let* (c1, s_code) = gen_expr ctx (List.hd args) in
+        let (c2, src) = alloc_local c1 "__slen_src" in
+        let (c3, cnt) = alloc_local c2 "__slen_cnt" in
+        let (c4, count) = gen_scalar_count c3 ~src ~cnt in
+        Ok (c4, s_code @ [ LocalSet src ] @ count @ [ LocalGet cnt ])
+
+      | Some id, _ when id.name = "len" && List.length args = 1 ->
+        (* `len` on an array (or on a value whose type the checker did not
+           resolve to String; see docs/UNICODE-STRINGS.adoc).
+           STDLIB-04e (#332) wasm-backend lowering. AS string layout is
            `[len: i32][bytes...]` at the pointer the arg evaluates to —
            reading the length is one i32.load at offset 0. The interp
            binding (lib/interp.ml) was wired in #362; this handler is
@@ -1817,38 +1940,14 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
                 LocalGet arr; LocalGet j; I32Const 4l; I32Mul; I32Add;
                 I32Load (2, 4); LocalSet v ] @ body @
               [ LocalGet j; I32Const 1l; I32Add; LocalSet j; Br 0 ]) ]) ] in
-        let validate =
-          [ LocalGet v; I32Const 0l; I32LtS;
-            LocalGet v; I32Const 0x10FFFFl; I32GtS; I32Or;
-            LocalGet v; I32Const 0xD800l; I32GeS;
-            LocalGet v; I32Const 0xDFFFl; I32LeS; I32And; I32Or;
-            If (BtEmpty, [ Unreachable ], []) ] in
+        let validate = trap_unless_scalar v in
         (* width = 1 + [v >= 0x80] + [v >= 0x800] + [v >= 0x10000] *)
         let add_width =
           [ LocalGet w; I32Const 1l; I32Add;
             LocalGet v; I32Const 0x80l; I32GeS; I32Add;
             LocalGet v; I32Const 0x800l; I32GeS; I32Add;
             LocalGet v; I32Const 0x10000l; I32GeS; I32Add; LocalSet w ] in
-        let put off byte =
-          [ LocalGet dst; LocalGet pos; I32Add ] @ byte @ [ I32Store8 (0, 4 + off) ] in
-        let cont shift =
-          [ LocalGet v; I32Const (Int32.of_int shift); I32ShrU;
-            I32Const 0x3Fl; I32And; I32Const 0x80l; I32Or ] in
-        let lead mark shift =
-          [ LocalGet v; I32Const (Int32.of_int shift); I32ShrU;
-            I32Const mark; I32Or ] in
-        let advance k = [ LocalGet pos; I32Const k; I32Add; LocalSet pos ] in
-        let encode =
-          [ LocalGet v; I32Const 0x80l; I32LtU;
-            If (BtEmpty, put 0 [ LocalGet v ] @ advance 1l,
-              [ LocalGet v; I32Const 0x800l; I32LtU;
-                If (BtEmpty, put 0 (lead 0xC0l 6) @ put 1 (cont 0) @ advance 2l,
-                  [ LocalGet v; I32Const 0x10000l; I32LtU;
-                    If (BtEmpty,
-                      put 0 (lead 0xE0l 12) @ put 1 (cont 6) @ put 2 (cont 0)
-                      @ advance 3l,
-                      put 0 (lead 0xF0l 18) @ put 1 (cont 12) @ put 2 (cont 6)
-                      @ put 3 (cont 0) @ advance 4l) ]) ]) ] in
+        let encode = utf8_encode_scalar ~v ~dst ~pos in
         Ok (c9,
             a_code @ [ LocalSet arr; LocalGet arr; I32Load (2, 0); LocalSet cnt;
                        I32Const 0l; LocalSet w ] @
@@ -1862,35 +1961,42 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
 
       | Some id, _ when id.name = "string_char_code_at"
                         && List.length args = 2 ->
-        (* PHASE-F string-wall slice 1 (proposals/MIGRATION-PLAN.adoc
-           §"The two walls"). String indexing on the read-side
-           `[len: i32 LE][utf8 bytes...]` ABI: byte `i` lives at
-           `base + 4 + i`. Total function — out-of-bounds (i < 0 OR
-           i >= len) returns -1, matching the interp oracle
-           (lib/interp.ml `string_char_code_at`) so the absent-byte
-           sentinel is shared across both backends. The bounds test must
-           guard the load: an OOB `I32Load8U` could trap or read foreign
-           linear memory, so this is `If`, not `Select` (which would
-           evaluate the load unconditionally). *)
+        (* #831 / ADR-0029: the Unicode scalar value at code-point index
+           `i`, or -1 out of range (the sentinel the interpreter and the JS
+           backends share). One strict decode pass; ill-formed UTF-8 traps.
+           (Before #831 this read the octet at byte offset `i`; octets are
+           now `utf8_byte_length` and stdlib/utf8.affine.) *)
         let* (ctx1, s_code) = gen_expr ctx  (List.nth args 0) in
         let* (ctx2, i_code) = gen_expr ctx1 (List.nth args 1) in
-        let (ctx3, base_local) = alloc_local ctx2 "__scca_base" in
-        let (ctx4, idx_local)  = alloc_local ctx3 "__scca_idx" in
-        let code =
-          s_code @ [LocalSet base_local] @
-          i_code @ [LocalSet idx_local] @
-          (* condition: (idx >= 0) && (idx < len), len = i32 at base+0 *)
-          [ LocalGet idx_local; I32Const 0l; I32GeS ] @
-          [ LocalGet idx_local; LocalGet base_local; I32Load (2, 0); I32LtS ] @
-          [ I32And ] @
-          [ If (BtType I32,
-                (* in-bounds: zero-extend byte at base + idx + 4 *)
-                [ LocalGet base_local; LocalGet idx_local; I32Add;
-                  I32Load8U (0, 4) ],
-                (* out-of-bounds sentinel, shared with the interp oracle *)
-                [ I32Const (-1l) ]) ]
-        in
-        Ok (ctx4, code)
+        let (c3, src) = alloc_local ctx2 "__scca_src" in
+        let (c4, idx) = alloc_local c3 "__scca_idx" in
+        let (c5, res) = alloc_local c4 "__scca_res" in
+        let (c6, scan) = gen_scalar_at c5 ~src ~idx ~res in
+        Ok (c6, s_code @ [ LocalSet src ] @ i_code @ [ LocalSet idx ] @ scan
+                @ [ LocalGet res ])
+
+      | Some id, _ when id.name = "string_get" && List.length args = 2 ->
+        (* #831 / ADR-0029: the scalar at code-point index `i` as a Char (an
+           i32 holding the scalar value); out of range traps, as the
+           interpreter raises IndexOutOfBounds and the JS backends throw. *)
+        let* (ctx1, s_code) = gen_expr ctx  (List.nth args 0) in
+        let* (ctx2, i_code) = gen_expr ctx1 (List.nth args 1) in
+        let (c3, src) = alloc_local ctx2 "__sget_src" in
+        let (c4, idx) = alloc_local c3 "__sget_idx" in
+        let (c5, res) = alloc_local c4 "__sget_res" in
+        let (c6, scan) = gen_scalar_at c5 ~src ~idx ~res in
+        Ok (c6, s_code @ [ LocalSet src ] @ i_code @ [ LocalSet idx ] @ scan
+                @ [ LocalGet res; I32Const (-1l); I32Eq;
+                    If (BtEmpty, [ Unreachable ], []);
+                    LocalGet res ])
+
+      | Some id, _ when id.name = "int_to_char" && List.length args = 1 ->
+        (* #831 / ADR-0029: a Char is a Unicode scalar value held in an i32,
+           so this is the identity on scalars and traps on anything else
+           (the interpreter errors and the JS backends throw). *)
+        let* (c1, n_code) = gen_expr ctx (List.hd args) in
+        let (c2, v) = alloc_local c1 "__i2c_v" in
+        Ok (c2, n_code @ [ LocalSet v ] @ trap_unless_scalar v @ [ LocalGet v ])
 
       | Some id, _ when id.name = "char_to_int"
                         && List.length args = 1 ->
@@ -1904,95 +2010,82 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         let* (ctx_with_arg, arg_code) = gen_expr ctx (List.hd args) in
         Ok (ctx_with_arg, arg_code)
 
-      | Some id, _ when id.name = "string_from_char_code"
+      | Some id, _ when (id.name = "string_from_char_code"
+                         || id.name = "char_to_string")
                         && List.length args = 1 ->
-        (* PHASE-F string-wall slice 2: the write-side of the
-           `[len: i32 LE][utf8 bytes...]` ABI. `string_from_char_code(n)`
-           builds a one-byte string from the low 8 bits of `n` — matching
-           the interp oracle (lib/interp.ml: `String.make 1 (Char.chr
-           (n land 0xff))`). This is the first heap-allocating string op:
-           bump-allocate 5 bytes `[len=1][byte]`, store the length word and
-           the byte, and leave the base pointer as the result.
-
-           `I32Store8` writes only the low 8 bits, so it performs the
-           `land 0xff` masking itself (incl. the correct result for negative
-           `n`: e.g. -1 stores 0xFF, read back as 255 via the slice-1
-           `I32Load8U`), so no explicit mask instruction is needed. *)
+        (* #831 / ADR-0029: the one-scalar String of `n`, the inverse of
+           `string_char_code_at` (and, since a Char is an i32 holding a
+           scalar value, `char_to_string` as well); traps unless `n` is a Unicode scalar value
+           (the interpreter errors and the JS backends throw). Allocates
+           `[len][1..4 octets]` (8 bytes covers every width). *)
         let* (ctx_n, n_code) = gen_expr ctx (List.hd args) in
-        let (ctx_a, alloc_code) = gen_heap_alloc ctx_n 5 in
-        let (ctx_p, ptr_local) = alloc_local ctx_a "__sfcc_ptr" in
-        let (ctx_v, val_local) = alloc_local ctx_p "__sfcc_val" in
-        let code =
-          n_code @ [LocalSet val_local] @       (* val_local = n *)
-          alloc_code @ [LocalSet ptr_local] @   (* ptr_local = base addr *)
-          (* [ptr + 0] = length 1 *)
-          [ LocalGet ptr_local; I32Const 1l; I32Store (2, 0) ] @
-          (* [ptr + 4] = low byte of n (I32Store8 truncates) *)
-          [ LocalGet ptr_local; LocalGet val_local; I32Store8 (0, 4) ] @
-          (* result: the string pointer *)
-          [ LocalGet ptr_local ]
-        in
-        Ok (ctx_v, code)
+        let (ctx_a, alloc_code) = gen_heap_alloc ctx_n 8 in
+        let (c1, dst) = alloc_local ctx_a "__sfcc_ptr" in
+        let (c2, v)   = alloc_local c1 "__sfcc_val" in
+        let (c3, pos) = alloc_local c2 "__sfcc_pos" in
+        Ok (c3,
+            n_code @ [ LocalSet v ] @ trap_unless_scalar v @
+            alloc_code @ [ LocalSet dst; I32Const 0l; LocalSet pos ] @
+            utf8_encode_scalar ~v ~dst ~pos @
+            [ LocalGet dst; LocalGet pos; I32Store (2, 0); LocalGet dst ])
 
       | Some id, _ when id.name = "__builtin:string_slice"
                         && List.length args = 3 ->
         (* #560: `slice(s, lo, hi)` on a String, after
            Typecheck.elaborate_string_concat picked the String case of the
            polymorphic builtin. Half-open [lo, hi); a negative index counts
-           from the end; both are clamped. This matches the interpreter
-           oracle (lib/interp.ml `slice`) and JS `.slice` on the Deno backend:
+           from the end; both are clamped. #831 / ADR-0029: the indices count
+           Unicode scalar values, as on the interpreter and the JS backends:
+             n      = scalar count
              norm i = i < 0 ? max 0 (n + i) : min i n
-             len    = max 0 (norm hi - norm lo)
-           followed by the same allocate-then-copy as `string_sub`. *)
+             hi'    = lo + max 0 (norm hi - norm lo)
+           then the bytes between the two scalar offsets are copied. *)
         let* (ctx1, s_code)  = gen_expr ctx  (List.nth args 0) in
         let* (ctx2, lo_code) = gen_expr ctx1 (List.nth args 1) in
         let* (ctx3, hi_code) = gen_expr ctx2 (List.nth args 2) in
-        let (ctx4, heap_idx) = ensure_heap_ptr ctx3 in
-        let (c5,  src) = alloc_local ctx4 "__sslc_src" in
-        let (c6,  n)   = alloc_local c5   "__sslc_n"   in
-        let (c7,  lo)  = alloc_local c6   "__sslc_lo"  in
-        let (c8,  hi)  = alloc_local c7   "__sslc_hi"  in
-        let (c9,  dst) = alloc_local c8   "__sslc_dst" in
-        let (c10, k)   = alloc_local c9   "__sslc_k"   in
+        let (c4, src)  = alloc_local ctx3 "__sslc_src"  in
+        let (c5, n)    = alloc_local c4   "__sslc_n"    in
+        let (c6, lo)   = alloc_local c5   "__sslc_lo"   in
+        let (c7, hi)   = alloc_local c6   "__sslc_hi"   in
+        let (c8, boff) = alloc_local c7   "__sslc_boff" in
+        let (c9, eoff) = alloc_local c8   "__sslc_eoff" in
+        let (c10, count) = gen_scalar_count c9 ~src ~cnt:n in
+        let (c11, offs) =
+          gen_scalar_offsets c10 ~src ~a:lo ~b:hi ~boff ~eoff in
+        let (c12, copy) = gen_byte_range_string c11 ~src ~boff ~eoff in
         (* local := (local < 0) ? max(0, n + local) : min(local, n) *)
         let norm v =
           [ LocalGet v; I32Const 0l; I32LtS;
             If (BtEmpty,
-              (* n + v, floored at 0 *)
               [ LocalGet n; LocalGet v; I32Add; I32Const 0l;
                 LocalGet n; LocalGet v; I32Add; I32Const 0l; I32GtS;
                 Select; LocalSet v ],
-              (* min(v, n) *)
               [ LocalGet v; LocalGet n; LocalGet v; LocalGet n; I32LtS;
                 Select; LocalSet v ]) ] in
         let code =
           s_code  @ [LocalSet src] @
           lo_code @ [LocalSet lo] @
           hi_code @ [LocalSet hi] @
-          [ LocalGet src; I32Load (2, 0); LocalSet n ] @
-          norm lo @ norm hi @
-          (* hi := max(0, hi - lo), now the byte count *)
-          [ LocalGet hi; LocalGet lo; I32Sub; I32Const 0l;
-            LocalGet hi; LocalGet lo; I32Sub; I32Const 0l; I32GtS;
+          count @ norm lo @ norm hi @
+          (* hi := max(lo, hi) *)
+          [ LocalGet hi; LocalGet lo; LocalGet hi; LocalGet lo; I32GtS;
             Select; LocalSet hi ] @
-          (* dst = heap; heap += 4 + count; dst[0] = count *)
-          [ GlobalGet heap_idx; LocalSet dst;
-            GlobalGet heap_idx; I32Const 4l; LocalGet hi; I32Add; I32Add;
-            GlobalSet heap_idx;
-            LocalGet dst; LocalGet hi; I32Store (2, 0) ] @
-          (* for k in 0..count: dst[4+k] = src[4 + lo + k] *)
-          [ I32Const 0l; LocalSet k;
-            Block (BtEmpty, [ Loop (BtEmpty, [
-              LocalGet k; LocalGet hi; I32GeS; BrIf 1;
-              LocalGet dst; LocalGet k; I32Add;
-              LocalGet src; LocalGet lo; I32Add; LocalGet k; I32Add;
-              I32Load8U (0, 4);
-              I32Store8 (0, 4);
-              LocalGet k; I32Const 1l; I32Add; LocalSet k;
-              Br 0 ]) ]) ] @
-          [ LocalGet dst ]
+          offs @ copy
         in
-        Ok (c10, code)
+        Ok (c12, code)
+
+      | Some id, _ when String.length id.name > 17
+                        && String.sub id.name 0 17 = "__len_unresolved:" ->
+        (* #831: `len` whose argument the checker did not resolve to a String
+           or an array (e.g. a type parameter). Core wasm would have to pick
+           the octet length word or the scalar count blind, so it refuses by
+           name rather than risk the pre-#831 octet answer. *)
+        let tname = String.sub id.name 17 (String.length id.name - 17) in
+        Error (UnsupportedFeature (Printf.sprintf
+          "len on %s is not lowered on the core-WASM backend: it cannot tell \
+           a String (whose length counts Unicode scalar values, #831) from an \
+           array here. Give the argument a concrete String or array type."
+          tname))
 
       | Some id, _ when String.length id.name > 19
                         && String.sub id.name 0 19 = "__show_unsupported:" ->
@@ -2009,29 +2102,31 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
 
       | Some id, _ when id.name = "string_sub"
                         && List.length args = 3 ->
-        (* PHASE-F string-wall slice 3: the runtime-length copy op.
-           `string_sub(s, start, length)` returns the substring of `length`
-           bytes from `start`, with both clamped to the source — matching the
-           interp oracle (lib/interp.ml):
-             slen   = len s
+        (* PHASE-F string-wall slice 3, re-based on code points by #831 /
+           ADR-0029. `string_sub(s, start, length)` returns `length` Unicode
+           scalar values from code-point index `start`, both clamped to the
+           source, matching the interp oracle (lib/interp.ml):
+             slen   = scalar count of s
              start' = max 0 (min start slen)
              length'= max 0 (min length (slen - start'))
-           This introduces the two capabilities the rest of the string wall
-           needs: a *runtime-sized* heap allocation (4 + length' bytes) and a
-           *byte-copy loop*, both modelled on the list `++` lowering (the
-           canonical allocate-then-copy idiom in this file). `min`/`max` use
-           `Select` over the operand pair (no side effects). *)
+           It therefore never cuts a character. One validating count pass,
+           one pass for the two byte offsets, then the byte copy.
+           `min`/`max` use `Select` over the operand pair (no side
+           effects). *)
         let* (ctx1, s_code)     = gen_expr ctx  (List.nth args 0) in
         let* (ctx2, start_code) = gen_expr ctx1 (List.nth args 1) in
         let* (ctx3, len_code)   = gen_expr ctx2 (List.nth args 2) in
-        let (ctx4, heap_idx) = ensure_heap_ptr ctx3 in
-        let (c5,  src)   = alloc_local ctx4 "__ssub_src"   in
-        let (c6,  slen)  = alloc_local c5   "__ssub_slen"  in
-        let (c7,  start_) = alloc_local c6  "__ssub_start" in
-        let (c8,  len_)  = alloc_local c7   "__ssub_len"   in
-        let (c9,  dst)   = alloc_local c8   "__ssub_dst"   in
-        let (c10, k)     = alloc_local c9   "__ssub_k"     in
-        let (c11, tmp)   = alloc_local c10  "__ssub_tmp"   in
+        let (c4, src)    = alloc_local ctx3 "__ssub_src"   in
+        let (c5, slen)   = alloc_local c4   "__ssub_slen"  in
+        let (c6, start_) = alloc_local c5   "__ssub_start" in
+        let (c7, len_)   = alloc_local c6   "__ssub_len"   in
+        let (c8, tmp)    = alloc_local c7   "__ssub_tmp"   in
+        let (c9, boff)   = alloc_local c8   "__ssub_boff"  in
+        let (c10, eoff)  = alloc_local c9   "__ssub_eoff"  in
+        let (c11, count) = gen_scalar_count c10 ~src ~cnt:slen in
+        let (c12, offs) =
+          gen_scalar_offsets c11 ~src ~a:start_ ~b:len_ ~boff ~eoff in
+        let (c13, copy) = gen_byte_range_string c12 ~src ~boff ~eoff in
         (* min(a,b) via Select: stack [a; b; a<b] -> a<b ? a : b *)
         let imin_into a_get b_get dst_local =
           a_get @ b_get @ a_get @ b_get @ [ I32LtS; Select; LocalSet dst_local ] in
@@ -2042,8 +2137,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
           s_code @ [LocalSet src] @
           start_code @ [LocalSet start_] @   (* start_ temporarily = raw start *)
           len_code @ [LocalSet len_] @       (* len_ temporarily = raw length *)
-          (* slen = src[0] *)
-          [ LocalGet src; I32Load (2, 0); LocalSet slen ] @
+          count @
           (* start' = max(0, min(raw_start, slen)) *)
           imin_into [LocalGet start_] [LocalGet slen] tmp @
           imax0_into [LocalGet tmp] start_ @
@@ -2051,27 +2145,11 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
           imin_into [LocalGet len_]
                     [LocalGet slen; LocalGet start_; I32Sub] tmp @
           imax0_into [LocalGet tmp] len_ @
-          (* dst = heap; heap += 4 + length' *)
-          [ GlobalGet heap_idx; LocalSet dst;
-            GlobalGet heap_idx; I32Const 4l; LocalGet len_; I32Add; I32Add;
-            GlobalSet heap_idx;
-            (* dst[0] = length' *)
-            LocalGet dst; LocalGet len_; I32Store (2, 0) ] @
-          (* copy loop: for k in 0..length': dst[4+k] = src[4 + start' + k] *)
-          [ I32Const 0l; LocalSet k;
-            Block (BtEmpty, [ Loop (BtEmpty, [
-              LocalGet k; LocalGet len_; I32GeS; BrIf 1;
-              (* dst slot address (store uses static +4): dst + k *)
-              LocalGet dst; LocalGet k; I32Add;
-              (* source byte (load uses static +4): src + start' + k *)
-              LocalGet src; LocalGet start_; I32Add; LocalGet k; I32Add;
-              I32Load8U (0, 4);
-              I32Store8 (0, 4);
-              LocalGet k; I32Const 1l; I32Add; LocalSet k;
-              Br 0 ]) ]) ] @
-          [ LocalGet dst ]
+          (* len_ := start' + length', the end index *)
+          [ LocalGet start_; LocalGet len_; I32Add; LocalSet len_ ] @
+          offs @ copy
         in
-        Ok (c11, code)
+        Ok (c13, code)
 
       | Some id, _ when (id.name = "to_lowercase" || id.name = "to_uppercase")
                         && List.length args = 1 ->
@@ -2230,6 +2308,21 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
         let (c8,  i)    = alloc_local c7   "__sfind_i"    in
         let (c9,  j)    = alloc_local c8   "__sfind_j"    in
         let (c10, m)    = alloc_local c9   "__sfind_m"    in
+        (* #831 / ADR-0029: the byte search above is exact on well-formed
+           UTF-8 (a well-formed needle can only match at a scalar boundary);
+           validate both strings (trap on ill-formed) and map the byte offset
+           of the match to its code-point index: the number of scalars that
+           start before it. *)
+        let (c11, cp)  = alloc_local c10 "__sfind_cp"  in
+        let (c12, pos) = alloc_local c11 "__sfind_pos" in
+        let (c13, k)   = alloc_local c12 "__sfind_k"   in
+        let (c14, check_needle) =
+          gen_utf8_decode_loop c13 ~src:ndl ~cp ~on_cp:[] in
+        let (c15, to_index) =
+          gen_utf8_decode_loop ~i:pos c14 ~src:hay ~cp
+            ~on_cp:[ LocalGet pos; LocalGet res; I32LtS;
+                     If (BtEmpty,
+                       [ LocalGet k; I32Const 1l; I32Add; LocalSet k ], []) ] in
         (* inner: m := (haystack[i .. i+nlen) == needle), via AND-accumulation *)
         let inner =
           [ I32Const 1l; LocalSet m;
@@ -2260,9 +2353,13 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
                 LocalGet i; LocalGet res; LocalGet m; Select; LocalSet res;
                 LocalGet i; I32Const 1l; I32Add; LocalSet i;
                 Br 0 ]) ]);
-            LocalGet res ]
+          ] @ check_needle @
+          [ I32Const 0l; LocalSet k ] @ to_index @
+          (* res < 0 ? -1 : k *)
+          [ LocalGet k; I32Const (-1l);
+            LocalGet res; I32Const 0l; I32GeS; Select ]
         in
-        Ok (c10, code)
+        Ok (c15, code)
 
       | Some id, _ when (id.name = "int_to_string"
                          || id.name = "__builtin:int_to_string")

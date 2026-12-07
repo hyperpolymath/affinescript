@@ -6,9 +6,102 @@ Jonathan D.A. Jewell <j.d.a.jewell@open.ac.uk>
 :toclevels: 2
 :icons: font
 
-Status:: *DRAFT — awaiting owner decision* (issue #831). Nothing here is implemented. No semantics change in this PR.
-Date:: 2026-12-01
-Series:: Settled-decisions ledger. Builds on PR #829 (`docs/UNICODE-STRINGS.adoc`, open at the time of writing), which measured the divergence and added three backend-independent primitives without changing the old ones.
+Status:: *ACCEPTED — option B, code points* (issue #831). Owner ruling relayed 2026-12-07; implemented in the change that closes #831.
+Date:: 2026-12-01 (draft); 2026-12-07 (accepted)
+Series:: Settled-decisions ledger. Builds on PR #829 (`docs/UNICODE-STRINGS.adoc`), which measured the divergence and added three backend-independent primitives without changing the old ones.
+
+== Decision
+
+Owner ruling on #831, relayed 2026-12-07 by the owner's hub session:
+
+[quote]
+____
+A string index counts Unicode scalar values (code points). UTF-8 octets stay
+available through explicit byte APIs (`utf8_byte_length`). Make `len`,
+`string_sub` and `string_get` agree on that across backends.
+____
+
+This is option B below. The draft recommended option A (octets); the ruling
+chose B. The evidence sections are kept as written, as the record the choice
+was made on. What the implementation decided where the ruling left room:
+
+The index family::
+Every builtin that takes or returns a String position counts scalars, so that
+positions compose: `len`, `string_length`, `string_get`, `string_sub`,
+`slice` on a String, `string_char_code_at` and `string_find`. The aliases the
+draft listed follow: `string_length` is `len` on a String;
+`string_char_code_at(s, i)` is the scalar value at index `i` (-1 out of range,
+as before); stdlib `string::char_at` and `string::substring` are written on
+`string_get` / `string_sub` and so count scalars without a source change.
+`string_find` is not in the ruling's list, but left as an octet or UTF-16
+offset it would not compose with `string_sub`.
+
+`Char`::
+*A `Char` is a Unicode scalar value* on every backend at run time:
+`string_get` returns the scalar at the index (U+1F99C, not its first octet or
+a lone surrogate). The interpreter's `VChar` holds a `Uchar.t`; Bun ESM and
+plain JS already held a one-scalar string; core wasm holds the scalar in an
+`i32`. `int_to_char`, `char_to_string`, `char_to_int` and
+`string_from_char_code` build or read one scalar and fail loudly on a
+non-scalar (the old `n & 0xff` octet behaviour is gone). Not changed: the
+literal syntax. The lexer still accepts only an ASCII character between
+quotes (`LitChar of char`), so `'é'` is still a lexer error; widening it is a
+separate change.
+
+Bounds and ill-formed input::
+`string_get` out of range fails loudly on every backend (it has no `Char` to
+return). `string_sub` and `slice` clamp, as before, now in scalars, so they
+cannot cut a character. Every index builtin decodes strictly first, so an
+ill-formed String (on the octet backends, only a `\xHH` literal above 0x7F can
+make one now) fails loudly even when the index is out of range. No U+FFFD
+anywhere.
+
+Octets::
+Through explicit byte APIs only: the primitive `utf8_byte_length`, and
+`utf8_encode` / `utf8_decode` (`[Int]` of 0..255; `utf8_decode` strict) added
+to `stdlib/utf8.affine`. The byte-oriented stdlib moved onto them:
+`encoding::to_base64` / `from_base64` are RFC 4648 over the UTF-8 octets of
+the text (`w6k=` for `é` on every backend; Bun used to give `6Q==`), with new
+`to_base64_bytes` / `from_base64_bytes` for raw bytes; `SafeHex::encode_string`
+/ `decode_string` hex the UTF-8 octets. `stdlib/utf8.affine`'s
+`code_point_count` and `code_point_slice` are kept for their callers and are
+now `len` and a clamped `string_sub`.
+
+Cost::
+O(n) per index operation: each decodes the string. Core wasm decodes from the
+start every time (correctness first, as the ruling allowed). The JS backends
+keep a one-entry cache of the last string's scalar offsets (the B-cache
+candidate measured below), so a `len`-then-index scan stays linear. `len` is
+no longer O(1) on any backend. On core wasm, `len` is chosen by type at
+elaboration (String: scalar count; array: the length word); on an argument
+whose type is not resolved (a type parameter) it is refused at compile time by
+name rather than guess.
+
+Shadowing::
+A program's own function (or local) named like any of these builtins is still
+called on every backend (#841); the `len` / `slice` / `show` elaboration now
+also checks that the callee still resolves to the builtin's own scheme.
+
+Tests::
+`test/test_unicode_octets.ml` checks all of the above against Unicode values on
+the interpreter, Bun ESM, plain JS and core wasm, including loud failures; it
+was mutation-checked. See `docs/UNICODE-STRINGS.adoc` ("After #831", "Tests").
+
+Proof-friendliness, revisited::
+The draft rated B weaker for the DEED octet bound because the printer indexes
+by code point and budgets by octet. That cost stands: a proof relates the two
+measures through `utf8_width` (the octet law in `docs/UNICODE-STRINGS.adoc`),
+which `code_points_within_octets` already does. In exchange, a String is a
+`list scalar` with no well-formedness side condition on `string_sub`, and
+option E (an opaque offset type) stays the direction of travel; its offsets
+would now wrap scalar indices.
+
+Beyond this repository::
+Estate code compiled to Bun ESM that indexes non-ASCII text (the DEED printer,
+kyX) changes meaning from UTF-16 units to scalars; code that needs octets must
+call the byte API. Those repositories should be searched for the builtins
+above and the result kept with the estate's list of cross-repository
+migrations.
 
 == Context
 
@@ -380,7 +473,10 @@ byte-exact code such as encodings and digests.
 | Cost: largest migration and two new types. Best taken after A, which it does not contradict.
 |===
 
-== Recommendation
+== Recommendation (draft, superseded)
+
+This was the draft's recommendation. The owner chose option B instead; see
+"Decision" at the top.
 
 *Option A*, with the Bun lowering measured as A-cache plus
 `Buffer.byteLength` for `len`, and *Option E recorded as the direction of

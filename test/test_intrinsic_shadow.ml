@@ -140,6 +140,11 @@ let cases = [
   int_case Pure "string_from_char_code" "n: Int" "65";
   int_case Pure "string_slice" "s: String, a: Int, b: Int" {|"abc", 0, 1|};
   int_case Pure "string_sub" "s: String, a: Int, b: Int" {|"abc", 0, 1|};
+  (* #831 / ADR-0029: string_get, int_to_char and char_to_string became
+     name-matched wasm arms when String indices moved to code points. *)
+  int_case Pure "string_get" "s: String, i: Int" {|"abc", 0|};
+  int_case Pure "int_to_char" "n: Int" "65";
+  int_case Pure "char_to_string" "c: Char" "'a'";
   int_case Pure "to_lowercase" "s: String" {|"ABC"|};
   int_case Pure "to_uppercase" "s: String" {|"abc"|};
   int_case Pure "trim" "s: String" {|" a "|};

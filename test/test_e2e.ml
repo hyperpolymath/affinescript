@@ -4189,10 +4189,9 @@ let stringwall_index_tests = [
 (* ---- PHASE-F string-wall slice 2: string_from_char_code ----
 
    `string_from_char_code(n)` gained a wasm-backend lowering (the write-side
-   of the [len: i32 LE][utf8] ABI): bump-allocate [len=1][byte], where the
-   byte is the low 8 bits of n. The interp binding already existed
-   (lib/interp.ml: String.make 1 (Char.chr (n land 0xff))); these pin the
-   interp oracle the wasm lowering must reproduce. Observable via the
+   of the [len: i32 LE][utf8] ABI). Since #831 (ADR-0029) it builds the
+   one-scalar string of n (1..4 UTF-8 octets) and fails loudly on a
+   non-scalar; these pin the interp oracle the wasm lowering must reproduce. Observable via the
    slice-1 reader string_char_code_at and via string_length. *)
 
 let test_stringwall_sfcc_roundtrip () =
@@ -4207,13 +4206,32 @@ let test_stringwall_sfcc_high_byte () =
   Alcotest.(check int) "code 255 survives (unsigned byte)" 255
     (eval_int_fn "fn f() -> Int { string_char_code_at(string_from_char_code(255), 0) }")
 
+(* #831 / ADR-0029: string_from_char_code builds the one-scalar string of
+   [n] (no longer the low byte), and fails loudly when [n] is not a Unicode
+   scalar value. *)
 let test_stringwall_sfcc_mask_overflow () =
-  Alcotest.(check int) "256 masked to low byte == 0" 0
+  Alcotest.(check int) "256 is the scalar U+0100, not masked" 256
     (eval_int_fn "fn f() -> Int { string_char_code_at(string_from_char_code(256), 0) }")
 
+let sfcc_fails_loudly n =
+  let src = Printf.sprintf
+      "fn f() -> Int { string_char_code_at(string_from_char_code(%d), 0) }" n in
+  let prog = Parse_driver.parse_string ~file:"<stringwall>" src in
+  match Interp.eval_program prog with
+  | Error e -> Alcotest.failf "interp failed: %s" (Value.show_eval_error e)
+  | Ok env ->
+    (match Value.lookup_env "f" env with
+     | Ok fn ->
+       (match Interp.apply_function fn [] with
+        | Ok v -> Alcotest.failf "string_from_char_code(%d) returned %s; \
+                                  expected a loud failure" n (Value.show_value v)
+        | Error _ -> ())
+     | Error e -> Alcotest.failf "lookup f failed: %s" (Value.show_eval_error e))
+
 let test_stringwall_sfcc_mask_negative () =
-  Alcotest.(check int) "low byte of -1 == 255" 255
-    (eval_int_fn "fn f() -> Int { string_char_code_at(string_from_char_code(-1), 0) }")
+  sfcc_fails_loudly (-1);
+  sfcc_fails_loudly 0xD800;
+  sfcc_fails_loudly 0x110000
 
 let test_stringwall_sfcc_length () =
   Alcotest.(check int) "string_length(sfcc(n)) == 1" 1
@@ -4227,8 +4245,8 @@ let stringwall_alloc_tests = [
   Alcotest.test_case "scca(sfcc(66),0) == 66" `Quick test_stringwall_sfcc_roundtrip;
   Alcotest.test_case "sfcc(0) NUL byte == 0" `Quick test_stringwall_sfcc_nul;
   Alcotest.test_case "sfcc(255) == 255" `Quick test_stringwall_sfcc_high_byte;
-  Alcotest.test_case "sfcc(256) masked == 0" `Quick test_stringwall_sfcc_mask_overflow;
-  Alcotest.test_case "sfcc(-1) low byte == 255" `Quick test_stringwall_sfcc_mask_negative;
+  Alcotest.test_case "sfcc(256) == U+0100 (#831)" `Quick test_stringwall_sfcc_mask_overflow;
+  Alcotest.test_case "sfcc(non-scalar) fails loudly (#831)" `Quick test_stringwall_sfcc_mask_negative;
   Alcotest.test_case "string_length(sfcc) == 1" `Quick test_stringwall_sfcc_length;
   Alcotest.test_case "index past 1-byte string == -1" `Quick test_stringwall_sfcc_oob;
 ]

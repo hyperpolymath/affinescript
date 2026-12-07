@@ -974,6 +974,13 @@ let poly_builtin_sites : (expr * ty) list ref = ref []
 
 let reset_poly_builtin_sites () : unit = poly_builtin_sites := []
 
+(** The schemes [register_builtins] binds for `slice` / `show` / `len`. A
+    call is recorded in {!poly_builtin_sites} only when its callee still
+    resolves to the builtin's own scheme (physical identity), so a local or
+    user binding of the same name (#841: user definitions win) is never
+    rewritten into a `__builtin:` lowering. *)
+let builtin_poly_schemes : (string * scheme) list ref = ref []
+
 (** Float heap wall — heterogeneous tuples. A tuple with at least one scalar
     `Float` field is laid out with uniform 8-byte cells (see {!Ast.ExprCellTuple}).
     These two physical-identity *maps* carry the per-cell kinds (a set is not
@@ -1182,7 +1189,11 @@ let rec synth (ctx : context) (expr : expr) : ty result =
     (* #560: remember the instantiated type at `slice`/`show` calls; the
        argument type is read off it after [apply_args] has unified it. *)
     (match fn_expr, args with
-     | ExprVar { name = ("slice" | "show"); _ }, _ :: _ ->
+     | ExprVar { name = ("slice" | "show" | "len") as n; _ }, _ :: _
+       when (match Hashtbl.find_opt ctx.name_types n,
+                   List.assoc_opt n !builtin_poly_schemes with
+             | Some a, Some b -> a == b
+             | _ -> false) ->
        poly_builtin_sites := (app_node, fn_ty) :: !poly_builtin_sites
      | _ -> ());
     begin match args with
@@ -1919,6 +1930,18 @@ let elab_poly_builtin (id : ident) (fty : ty) (args : expr list) : expr =
   (* #836: `__builtin:` names cannot be written in source, so a program's
      own `string_slice` / `int_to_string` never captures these calls. *)
   | "slice", Some (TCon "String"), _ -> call "__builtin:string_slice"
+  (* #831 / ADR-0029: `len` on a String counts Unicode scalar values, which
+     core wasm cannot read off the length word (that is the octet count, and
+     arrays share the arm), so the String case gets its own lowering. *)
+  | "len", Some (TCon "String"), _ -> call "__builtin:string_len"
+  | "len", Some (TApp (TCon "Array", _)), _ -> ExprApp (ExprVar id, args)
+  (* Any other argument type (a type parameter, an unresolved variable): core
+     wasm cannot tell a String's scalar count from an array's length word, so
+     the call is renamed for a loud, named refusal instead of silently
+     reading octets. *)
+  | "len", Some t, _ ->
+    let tname = match t with TCon c -> c | TApp (TCon c, _) -> c | _ -> "this type" in
+    call ("__len_unresolved:" ^ tname)
   | "show", Some (TCon "Int"), _ -> call "__builtin:int_to_string"
   | "show", Some (TCon "Bool"), [b] ->
     ExprIf { ei_cond = b;
@@ -2088,13 +2111,12 @@ let elaborate_string_concat (program : program) : program =
     || !cell_record_sites <> [] || !cell_field_sites <> []
     || !poly_builtin_sites <> []
   in
-  (* #560: a program that defines its own `slice`/`show` keeps calling it. *)
+  (* #560: a program that defines its own `slice`/`show`/`len` keeps calling it. *)
+  let poly n = n = "slice" || n = "show" || n = "len" in
   poly_builtin_shadowed :=
     List.filter_map (function
-      | TopFn fd when fd.fd_name.name = "slice" || fd.fd_name.name = "show" ->
-        Some fd.fd_name.name
-      | TopExternFn { ef_name; _ }
-        when ef_name.name = "slice" || ef_name.name = "show" -> Some ef_name.name
+      | TopFn fd when poly fd.fd_name.name -> Some fd.fd_name.name
+      | TopExternFn { ef_name; _ } when poly ef_name.name -> Some ef_name.name
       | _ -> None) program.prog_decls;
   let result =
     if any_sites
@@ -2294,6 +2316,10 @@ let register_builtins (ctx : context) : unit =
     (TArrow (ty_int, QOmega, ty_string, EPure));
   bind_scheme ctx "show"
     (poly1 (fun a -> TArrow (a, QOmega, ty_string, EPure)));
+  builtin_poly_schemes :=
+    List.filter_map (fun n ->
+        Option.map (fun sc -> (n, sc)) (Hashtbl.find_opt ctx.name_types n))
+      [ "slice"; "show"; "len" ];
   (* Reconcile with the resolver builtin-seed list (resolve.ml seed_builtins):
      file-I/O / env / time / float-math builtins were seeded for resolution
      but never typed here, so stdlib files using them failed typecheck with

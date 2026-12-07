@@ -15,7 +15,9 @@ type value =
   | VBool of bool
   | VInt of int
   | VFloat of float
-  | VChar of char
+  | VChar of Uchar.t
+      (** A Unicode scalar value (#831, ADR-0029): `string_get` returns the
+          scalar at a code-point index, so a [Char] is no longer one octet. *)
   | VString of string
   | VTuple of value list
   | VArray of value array
@@ -143,7 +145,14 @@ let rec show_value (v : value) : string =
   | VBool false -> "false"
   | VInt n -> string_of_int n
   | VFloat f -> string_of_float f
-  | VChar c -> "'" ^ Char.escaped c ^ "'"
+  | VChar c ->
+    let u = Uchar.to_int c in
+    if u < 0x80 then "'" ^ Char.escaped (Char.chr u) ^ "'"
+    else begin
+      let b = Buffer.create 4 in
+      Buffer.add_utf_8_uchar b c;
+      "'" ^ Buffer.contents b ^ "'"
+    end
   | VString s -> "\"" ^ String.escaped s ^ "\""
   | VTuple vs ->
     "(" ^ String.concat ", " (List.map show_value vs) ^ ")"

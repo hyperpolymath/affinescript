@@ -4,6 +4,9 @@
 module SafeHex;
 
 use prelude::{Result, Ok, Err, Option, Some, None};
+// #831: text is hex-encoded as its UTF-8 octets (String indices count
+// Unicode scalar values, so octets come from the explicit byte API).
+use utf8::{utf8_encode, utf8_decode};
 
 pub fn encode_byte(v: Int) -> String {
   let nibble_hi = (v >> 4) & 15;
@@ -55,27 +58,20 @@ fn hex_char_val(c: Char) -> Int {
   }
 }
 
+/// Lowercase hex of the UTF-8 octets of `s` (two digits per octet).
 pub fn encode_string(s: String) -> String {
-  let n = len(s);
   let mut result = "";
-  let mut i = 0;
-  while i < n {
-    let code = char_to_int(string_get(s, i));
-    result = result ++ encode_byte(code & 255);
-    i = i + 1;
+  for b in utf8_encode(s) {
+    result = result ++ encode_byte(b);
   }
   result
 }
 
 pub fn decode_string(hex: String) -> Result<String, String> {
   match decode_hex(hex) {
-    Ok(bytes) => {
-      let mut result = "";
-      for b in bytes {
-        result = result ++ show(int_to_char(b));
-      }
-      Ok(result)
-    },
+    // The inverse of encode_string: the octets must be UTF-8 (utf8_decode
+    // fails loudly otherwise).
+    Ok(bytes) => Ok(utf8_decode(bytes)),
     Err(e) => Err(e)
   }
 }

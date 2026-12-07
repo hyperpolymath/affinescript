@@ -4,7 +4,7 @@
 // Freshness stamp — a real main-ancestor commit (survives squash-merge); advance
 // it (and --reseal) in any change that touches a soundness path. See "Keeping
 // this honest" and tools/check-soundness-ledger.sh (property 4).
-:ground-truth-sha: 4c9ab4a
+:ground-truth-sha: 1348e56
 :ground-truth-date: 2026-12-07
 :stamp-verified-by: tools/check-soundness-ledger.sh
 :toc: macro
@@ -335,8 +335,10 @@ function compiled before its closure signature existed emit invalid wasm.
 like a compiler intrinsic, as on the interpreter and Bun-ESM. The intrinsic
 arms of `gen_expr`'s call dispatch matched the callee by spelling, so
 `fn string_sub(s: String, a: Int, b: Int) -> Int { 7 }` was never called: the
-intrinsic ran and the program printed a heap pointer (1024). All 26 arms
-(28 names) now dispatch on `intrinsic_callee`, which is empty for a name the
+intrinsic ran and the program printed a heap pointer (1024). Every
+name-matched arm (the test reads the list out of `lib/codegen.ml`, so an arm
+added without a case fails it; #831 added `string_get`, `int_to_char` and
+`char_to_string`) now dispatches on `intrinsic_callee`, which is empty for a name the
 program binds: a `fn` with a body or a `const` (here or imported), or a
 local. A name that is only declared (`extern fn`) keeps its lowering, so the
 WASI lowerings are unchanged. The calls that elaboration makes for `show` on
@@ -385,6 +387,27 @@ write into the literal region. Layout invariant:
 `test_wasm_heap_literals_intact_after_alloc` — run under Bun's WASI;
 `test_wasm_heap_exhaustion_traps`); `lib/codegen.ml`
 `memory_layout_of_datas` / `check_memory_layout`
+
+| #831
+| A String index means the same thing on every backend: it counts Unicode
+scalar values (owner ruling relayed 2026-12-07; ADR-0029). `len`,
+`string_length`, `string_get`, `string_sub`, `slice`, `string_char_code_at` and
+`string_find` used to count UTF-8 octets on the interpreter and core wasm and
+UTF-16 units on Bun-ESM, so a well-typed program printed different values per
+backend with no error (`len("🦜")` was 4 or 2), and `string_sub` could cut a
+character into an ill-formed String. A `Char` is now a scalar value; `string_get`
+out of range, a non-scalar given to `string_from_char_code` / `int_to_char`, and
+any ill-formed String fail loudly on every backend; `string_sub` cannot cut a
+character. On core wasm, `len` on an argument the checker did not resolve to a
+String or array is refused by name. The userscript target's `len` counts scalars too. Not covered: the wasm-GC
+backend, and a `\xHH` literal above 0x7F, which the JS backends re-encode as a
+scalar at compile time (both in `docs/UNICODE-STRINGS.adoc`, Findings).
+| `fixed` (interp, Bun-ESM, plain JS, core wasm)
+| `test/test_unicode_octets.ml` (each backend against Unicode values. Run
+against the `4c9ab4a` compiler, the code-point index suite fails on all four
+backends, as do the ill-formed `len` / `string_get` / `string_char_code_at` /
+`string_find` cases on interp and wasm and `string_get` out of range on Bun-ESM,
+plain JS and wasm)
 
 | #833
 | The tree-walking interpreter — the oracle the compiled backends are compared
