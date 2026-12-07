@@ -4,7 +4,7 @@
 // Freshness stamp — a real main-ancestor commit (survives squash-merge); advance
 // it (and --reseal) in any change that touches a soundness path. See "Keeping
 // this honest" and tools/check-soundness-ledger.sh (property 4).
-:ground-truth-sha: 2aec910
+:ground-truth-sha: 0813905
 :ground-truth-date: 2026-12-07
 :stamp-verified-by: tools/check-soundness-ledger.sh
 :toc: macro
@@ -459,6 +459,19 @@ pattern match.
 | `partial`
 | `test/test_ref_param_move_888.ml` (12 cases; the 6 hole cases are accepted
 on `4c9ab4a`)
+
+| #893
+| A call to a function declared later in the module is checked against that
+function's signature. `check_program` binds each function to a monomorphic
+placeholder for forward and mutual references; a forward call unified only
+with it, and the real scheme replaced it unchecked, so `f(1)` against a later
+`fn f(x: String)` passed `check` (a wrong arity crashed the compiler). The
+placeholder is now unified with a fresh instance of the scheme. Residual: a
+forward call to a generic function is still monomorphic, so two forward
+calls at different types are rejected (over-rejection, as before).
+| `fixed`
+| `test/test_fwd_call_893.ml` (8 cases; the 3 hole cases are accepted on
+`0813905`)
 |===
 
 == Still open — read before claiming "sound"

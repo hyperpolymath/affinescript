@@ -294,6 +294,11 @@ let rec is_copy_ty (t : ty) : bool =
 let let_var_rhs_is_copy (span : Span.t) : bool option =
   Option.map is_copy_ty (Hashtbl.find_opt let_var_rhs_types span)
 
+(** #893: the monomorphic placeholder [check_program] binds for each function
+    before checking bodies (for forward and mutual references), by name.
+    [check_fn_decl] unifies it with the function's real scheme. *)
+let forward_placeholders : (string, ty) Hashtbl.t = Hashtbl.create 32
+
 let note_statement_call (e : expr) : unit =
   match strip_spans e with
   | ExprApp (f, _) as app ->
@@ -2508,6 +2513,16 @@ let check_fn_decl (ctx : context) (fd : fn_decl) : unit result =
      level above) are quantified by `generalize` (#135 slice 7). *)
   exit_level ctx;
   let sc = generalize ctx fn_ty in
+  (* #893: calls that came before this declaration unified only with the
+     pre-registered placeholder. Check them against the real signature now:
+     unify the placeholder with a fresh instance of the scheme. *)
+  let* () =
+    match Hashtbl.find_opt forward_placeholders fd.fd_name.name with
+    | Some ph ->
+      Hashtbl.remove forward_placeholders fd.fd_name.name;
+      unify_or_err ph (instantiate ctx.level sc)
+    | None -> Ok ()
+  in
   bind_scheme ctx fd.fd_name.name sc;
   restore_tp ();
   Ok ()
@@ -2847,6 +2862,7 @@ let check_program ?(import_types : (string, scheme) Hashtbl.t option)
     : (context, type_error) Result.t =
   try
   statement_calls := [];
+  Hashtbl.reset forward_placeholders;
   Hashtbl.reset let_var_rhs_types;
   let ctx = create_context symbols in
   register_builtins ctx;
@@ -2886,6 +2902,7 @@ let check_program ?(import_types : (string, scheme) Hashtbl.t option)
       (* Pre-register function with a fresh type for mutual recursion *)
       let fn_ty = fresh_tyvar ctx.level in
       bind_var ctx fd.fd_name.name fn_ty;
+      Hashtbl.replace forward_placeholders fd.fd_name.name fn_ty;
       Ok ()
     | TopTrait td ->
       (* Register trait definition in the trait registry so that
