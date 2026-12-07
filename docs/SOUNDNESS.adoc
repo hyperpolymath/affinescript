@@ -102,6 +102,12 @@ message — the day the hole is fixed.
 | A known gap with no fix yet, tracked by an issue. Stated here so it cannot be
 mistaken for a guarantee. Pinned the same way as `residual (pinned)`.
 
+| `assumed`
+| A contract the compiler relies on but cannot check, so it is part of the
+trusted base (see _Trusted base_ below). A pin test asserts the checker still
+accepts the shape the contract covers, so the day a check lands the pin fails
+and the row is revisited. An `assumed` row is not a guarantee.
+
 | `partial`
 | Implemented and load-bearing for common cases; the named residual is the gap.
 |===
@@ -228,6 +234,24 @@ references after v1, second-class first (option D), then first-class (ADR-022).
 | `partial`
 | `test/test_borrow_polonius.ml` (parallel-run diff gate + `known_divergences`,
 count pinned at 7)
+
+| #884 p03 (extern `ref`)
+| An extern's `ref` parameter is read-only *by contract* (owner ruling,
+2026-12-07). An extern that writes its argument must take `own` (or `mut`,
+after v1). The compiler cannot check this, because an extern has no body:
+`extern fn region_write(ref r: Region, v: Int)` called from a `ref` callee is
+accepted (probe p03 of the CNO experiment, draft #884,
+`formal/agda/CNO-SHARED-READ-EXPERIMENT.adoc`), and a host that writes `r`
+breaks the guarantee a `ref` caller relies on. This is the writer in CE-5,
+the program that breaks the guest-region `KindSound` clause
+(metadatastician/standards#1778). Listed in the trusted base. No extern in
+`stdlib/` or `examples/` declares a `ref` or `mut` parameter today.
+| `assumed`
+| `test/test_extern_ref_contract.ml`: `test_extern_ref_contract_assumed`
+(pin: p03 passes the whole frontend; fails the day a check lands) and
+`test_extern_ref_inventory` (every extern `ref`/`mut` parameter in `stdlib/`
+and `examples/` must be on a reviewed list, empty today, so a new one cannot
+be added without review)
 
 | #555-stub / #624
 | The Lean and Why3 experimental backends now FAIL LOUD on an early `return`
@@ -400,6 +424,8 @@ see `docs/CAPABILITY-MATRIX.adoc`.)
 programs cannot be written in v1. That is a removal, not a soundness result for
 what is left: moves and call-site exclusivity through parameter modes have not
 yet had the probing round ADR-028 asks for.
+* *Extern `ref` parameters* (#884 p03, `assumed`) — read-only by contract, not
+checked; see _Trusted base_.
 
 If you are deciding whether AffineScript is "sound enough" for a use, the
 interpreter non-tail resume row above is the one remaining residual, and the
@@ -421,6 +447,23 @@ it". The gate cannot tell those apart. So: *when an `*_xfail` pin reports `XPASS
 the correct first move is to open this ledger, not to silence the test.* This is
 the one place the anti-drift machinery hands off to a human, and it is named here
 so the hand-off is deliberate.
+
+== Trusted base (assumed, not checked)
+
+What the guarantees above rest on without the compiler checking it. Each entry
+is `assumed`: stated so it cannot be mistaken for a checked property, and
+pinned where a test can pin it. This list is repo-wide; component-local trusted
+bases (for example the UTF-8 primitives in
+link:UNICODE-STRINGS.adoc[UNICODE-STRINGS.adoc]) are listed with their
+component.
+
+[horizontal]
+Extern `ref` parameters (ASSUMED):: An `extern fn` never writes through a
+parameter it declares `ref`. A host function that writes takes `own` (or
+`mut`, after v1). The compiler cannot see the host's body, so a `ref` caller's
+"my value is unchanged" holds only if every host honours this. Pinned by
+`test/test_extern_ref_contract.ml` (the ledger row "#884 p03"). Applies to
+every host of every target: wasm imports, Bun-ESM and JS globals.
 
 == Closed holes are not proofs
 
