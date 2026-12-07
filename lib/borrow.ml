@@ -1218,6 +1218,14 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
         end
       | _ -> List.map (fun _ -> None) args  (* Higher-order call, assume no ownership *)
     in
+    (* #900: pair each argument with the ownership at its own position. The
+       checker accepts `f()` against a single unit parameter (an implicit
+       `()`), so there can be fewer arguments than parameters; the implicit
+       argument has no place, hence no ownership to enforce. *)
+    let param_ownerships =
+      List.mapi (fun i _ ->
+        match List.nth_opt param_ownerships i with Some o -> o | None -> None) args
+    in
     (* The callee's return-borrow summary: argument indices whose borrow
        flows out through the result.  Empty for value-returning and for
        higher-order/unknown callees — so nothing below changes for them,
