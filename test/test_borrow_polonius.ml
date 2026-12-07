@@ -129,7 +129,7 @@ let t_empty () =
    zero-divergence property M3's parallel-run gate will enforce corpus-wide. Scope
    is straight-line bodies (see Borrow_extract); these fixtures qualify. *)
 let polonius_vs_lexical path =
-  match Test_e2e.parse_fixture (Test_e2e.fixture path) with
+  match Test_e2e.parse_fixture_post_v1 (Test_e2e.fixture path) with
   | Error m -> Alcotest.fail ("parse: " ^ m)
   | Ok prog ->
     match Test_e2e.resolve_program prog with

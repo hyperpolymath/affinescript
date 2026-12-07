@@ -60,7 +60,18 @@ let tests = [
     | Ok () -> ()
     | Error e -> Alcotest.failf "should compile: %s" e);
   Alcotest.test_case "wasm: &mut expression is a named error" `Quick (fun () ->
-    expect_named "&mut on wasm" "&mut" (wasm mut_ref_src));
+    (* The parse front door refuses `&mut` in v1 (ADR-028 option E, #553;
+       see the next test). The backend fence stays as defence in depth, so
+       it is exercised on the internal post-v1 route. *)
+    expect_named "&mut on wasm" "&mut"
+      (V1_surface.with_post_v1_references (fun () -> wasm mut_ref_src)));
+  Alcotest.test_case "v1: &mut expression is refused at parse (option E, #553)" `Quick
+    (fun () ->
+      match Parse_driver.parse_string ~file:"<848>" mut_ref_src with
+      | _ -> Alcotest.fail "&mut parsed: the v1 gate (ADR-028 option E) is off"
+      | exception Parse_driver.Parse_error (msg, _) ->
+        if not (contains msg "#553" && contains msg "v1") then
+          Alcotest.failf "refusal does not name v1 and #553: %s" msg);
   Alcotest.test_case "wasm: a tuple element as a mut argument is a named error" `Quick
     (fun () ->
       expect_named "element argument" "only a variable"
@@ -84,7 +95,8 @@ let tests = [
       | Ok _ -> ()
       | Error e -> Alcotest.failf "nothing is lost until it is called: %s" e);
   Alcotest.test_case "bun: &mut expression is a named error" `Quick (fun () ->
-    expect_named "&mut on bun" "&mut" (bun mut_ref_src));
+    expect_named "&mut on bun" "&mut"
+      (V1_surface.with_post_v1_references (fun () -> bun mut_ref_src)));
   Alcotest.test_case "bun: a mut param that is only read still compiles" `Quick (fun () ->
     match bun "fn peek(mut m: Int) -> Int { m + 1 }\n\
                pub fn main() -> Int { let mut x = 5; peek(x) }\n" with

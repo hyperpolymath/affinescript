@@ -4,8 +4,8 @@
 // Freshness stamp — a real main-ancestor commit (survives squash-merge); advance
 // it (and --reseal) in any change that touches a soundness path. See "Keeping
 // this honest" and tools/check-soundness-ledger.sh (property 4).
-:ground-truth-sha: 28d949f
-:ground-truth-date: 2026-12-05
+:ground-truth-sha: 4c9ab4a
+:ground-truth-date: 2026-12-07
 :stamp-verified-by: tools/check-soundness-ledger.sh
 :toc: macro
 :toclevels: 2
@@ -171,6 +171,34 @@ predicate.
 | `removed`
 | `test/e2e/fixtures/assume_rejected.affine` + `test_parse_assume_rejected`
 
+| #847 / #857 (references, option E)
+| References are withdrawn in v1: ADR-028 option E, the owner's decision on
+#553 (2026-12-07). The lexical checker accepted 19 known unsound programs:
+#847's 15 (a borrow copied into a tuple or array, a reference binder
+reassigned in a loop / `if` / `match`, a closure capturing a reference, an
+aggregate-wrapped returned borrow, and `&*r` / `&mut *r` recording no loan),
+`U-G1` (an exclusive reference copied, not moved; ADR-028 §2.4) and #857's
+`D-01` / `D-06` / `D-19`. Every one needs a reference expression or a
+reference-returning function. `&e`, `&mut e`, `*e`, and `ref T` / `mut T`
+anywhere but a parameter's own mode (return types, `let` annotations, fields,
+payloads, tuples, type arguments, a reference under a mode) are refused at the
+parse front door (`lib/v1_surface.ml`, run by `Parse_driver` on every program
+and expression). So `check`, `eval`, `compile` to every backend, the REPL, the
+LSP, the module loader and every face refuse them, naming v1 and #553.
+`own` / `ref` / `mut` parameter modes and move checking are kept, and a
+parameter is read by its name: `*p` on a `ref` parameter was not an identity
+(core wasm loaded memory at the value, returning 0 for 42) and is withdrawn
+with the rest. This removes the surface. It does not show the checker sound on
+what is left (moves and call-site exclusivity); ADR-028 asks for a probing
+round over parameter modes for that.
+| `removed`
+| `test/test_v1_surface.ml` (each of the 19 is refused through `Parse_driver`
+and through the CLI on `check`, `eval` and `compile` to core wasm, Wasm-GC,
+Bun-ESM and JS, with no output file; each still parses on the internal post-v1
+route, so the refusal is the gate's; the K-8 use-after-move control is still a
+borrow error; a borrow-free control runs on interp, Bun-ESM, JS and core wasm;
+switching the gate off fails 65 of its tests); `tests/v1-withdrawn/*.affine`
+
 | #559 (concrete)
 | Overlapping trait impls whose self types unify are rejected as a coherence
 violation, before the check pass, so an ambiguous instance base is reported up
@@ -192,7 +220,11 @@ was previously, wrongly, marked "not yet detected".
 | The Polonius extractor (ADR-022) is implemented through M3 but is
 TEST-ONLY / unwired — it gates no production verdict. The lexical `lib/borrow.ml`
 is the production checker; the extractor is diffed against it over the fixture
-corpus with a shrinking allowlist (7 known divergences).
+corpus with a shrinking allowlist (7 known divergences). Under
+ADR-028 option E (v1) no user path reaches a reference: the checker's
+reference paths and the extractor run only on the internal post-v1 test route
+(`V1_surface.with_post_v1_references`). #553 is re-scoped to restoring
+references after v1, second-class first (option D), then first-class (ADR-022).
 | `partial`
 | `test/test_borrow_polonius.ml` (parallel-run diff gate + `known_divergences`,
 count pinned at 7)
@@ -304,6 +336,8 @@ closure `mut` parameter, and any `&mut` expression fail loud
 that calls a function reassigning a `mut` parameter, or uses `&mut`, fails loud;
 only defining one, as `stdlib/option.affine`'s `take` does, still compiles.
 Other text backends are not yet covered (ADR-028's every-backend gate).
+Since ADR-028 option E (v1), `&mut` and `*e` are refused at parse on every
+path; the backend fences stay as defence in depth.
 | `fixed` (core wasm); `loud-fail` (Bun-ESM)
 | `test/test_mut_param_848.ml`; `tests/codegen/mut_param_writeback.affine`
 (+ `test_mut_param_writeback.mjs`: `early()` is 5 on `28d949f`, 100 now)
@@ -362,6 +396,10 @@ row in the table above, restated for the hurried reader — not a separate list:
 Why3 reject an early `return` instead of silently dropping it — so it is no longer
 a "still open" residual. Treat all non-reference backends as experimental anyway,
 see `docs/CAPABILITY-MATRIX.adoc`.)
+* *References* (#847 / #857, `removed` by ADR-028 option E) — the 19 known
+programs cannot be written in v1. That is a removal, not a soundness result for
+what is left: moves and call-site exclusivity through parameter modes have not
+yet had the probing round ADR-028 asks for.
 
 If you are deciding whether AffineScript is "sound enough" for a use, the
 interpreter non-tail resume row above is the one remaining residual, and the
