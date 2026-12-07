@@ -304,6 +304,7 @@ and JS `Number` (exact below 2^53).
 ** JS: `String.prototype.charCodeAt` and `String.fromCodePoint`.
 ** Wasm: the hand-written decode and encode loops in `lib/codegen.ml`.
 ** Everything else (`stdlib/utf8.affine`) is AffineScript over these.
+** The repo-wide trusted base is in link:SOUNDNESS.adoc[SOUNDNESS.adoc].
 
 == Tests
 

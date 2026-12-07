@@ -5734,8 +5734,17 @@ let tw_interface_tests = [
    checker is isolated from typecheck (mirrors the quantity tests).
    ============================================================================ *)
 
+(* ADR-028 option E (#553): `&`, `&mut`, reference types outside parameter
+   modes and `*` of a non-parameter are refused at the parse front door in
+   v1. These fixtures test lib/borrow.ml itself, the checker that option D /
+   ADR-022 restore references on after v1, so they parse on the internal
+   post-v1 route (no CLI or user path reaches it). That the default front door
+   refuses each of them is pinned in the "V1 reference surface" suite. *)
+let parse_fixture_post_v1 path =
+  V1_surface.with_post_v1_references (fun () -> parse_fixture path)
+
 let borrow_result path =
-  match parse_fixture path with
+  match parse_fixture_post_v1 path with
   | Error m -> Alcotest.fail ("parse: " ^ m)
   | Ok prog ->
     match resolve_program prog with

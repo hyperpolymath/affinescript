@@ -96,6 +96,7 @@
   typecheck
   types
   unify
+  v1_surface
   value
   version
   wasm

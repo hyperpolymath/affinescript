@@ -7,6 +7,7 @@ Jonathan D.A. Jewell <j.d.a.jewell@open.ac.uk>
 :icons: font
 
 Status:: Accepted (architecture ratified in PR #407 thread, 2026-05-27; staged implementation tracked in #553)
+v1 scope:: ADR-028 option E withdraws reference expressions for v1 (owner decision on #553, 2026-12-07): `&e`, `&mut e`, `*e` and `ref T` / `mut T` outside parameter modes are refused at parse. This ADR is the post-v1 route that restores first-class references, after option D (second-class) if that is pursued.
 Date:: 2026-05-26
 Issue:: https://github.com/hyperpolymath/affinescript/issues/177[CORE-01 #177]
 Series:: Settled-decisions ledger; companion entry in `.machine_readable/descriptiles/META.a2ml`.
