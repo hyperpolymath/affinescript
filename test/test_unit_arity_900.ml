@@ -140,4 +140,11 @@ let tests = [
   Alcotest.test_case "control: imported f(()) and a zero-parameter z()" `Quick (fun () ->
     import_passed "explicit" "module P;\nuse unitm::{f};\nfn main() -> Int { f(()) }\n";
     import_passed "zero" "module P;\nuse unitm::{z};\nfn main() -> Int { z() }\n");
+  Alcotest.test_case "a partial application still moves an own argument" `Quick (fun () ->
+    match check
+            "module P;\nfn f(own a: String, b: Int) -> Int { 0 }\n\
+             fn main() -> Int {\n  let s = \"x\";\n  let g = f(s);\n  let t = s;\n  0\n}\n"
+    with
+    | Test_let_move_880.Borrow_error (Borrow.UseAfterMove _) -> ()
+    | v -> Alcotest.failf "partial: expected use-after-move, got %s" (show v));
 ]
