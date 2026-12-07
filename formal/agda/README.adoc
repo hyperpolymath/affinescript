@@ -34,6 +34,16 @@ file, checked from this directory.
   2.6.3); imports into a `--safe --cubical` module. A toy model, not
   `lib/borrow.ml`. No Rocq or Lean leg, no receipt: `ungraded`. Record:
   `BORROW-PROVENANCE-EXPERIMENT.adoc`.
+
+| `CnoSharedRead.agda`
+| *Experiment* (owner hypothesis 2026-12-07): a read through a `ref`
+  parameter is null on its place (a weakened absolute-zero CNO); grade 0 for
+  certified `ref` uses is safe given count, certificate and liveness, each
+  shown necessary
+| Checks clean under the canonical flags on the pinned Agda 2.7.0.1 (and on
+  2.6.3); imports into a `--safe --cubical` module. A toy model. Cross-repo
+  bridges in `../agda-xrepo/` (`check.sh`). `ungraded`. Record:
+  `CNO-SHARED-READ-EXPERIMENT.adoc`.
 |===
 
 == Checking

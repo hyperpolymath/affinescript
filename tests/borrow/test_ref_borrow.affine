@@ -1,8 +1,16 @@
-// Test reference creation and borrowing
+// Test a shared borrow through a `ref` parameter mode.
+//
+// v1 (ADR-028 option E, #553): `&e` and `*e` are withdrawn, so a shared
+// borrow is a `ref` parameter, read by its name. The original (`let ptr = &x;
+// *ptr`) is kept as a must-refuse fixture in tests/v1-withdrawn/ref_borrow.affine.
+
+fn read(ref ptr: Int) -> Int {
+  let y = ptr;     // Reading through the borrow is OK
+  return y;
+}
 
 fn main() -> Int {
   let x = 42;
-  let ptr = &x;    // Creates a shared borrow of x
-  let y = *ptr;    // Dereference is OK
-  return y;        // Returns 42
+  let y = read(x); // Borrows x for the call only
+  return x + y - 42; // x is still usable: returns 42
 }

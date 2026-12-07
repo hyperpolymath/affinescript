@@ -1,0 +1,270 @@
+// SPDX-License-Identifier: MPL-2.0
+// SPDX-FileCopyrightText: 2026 Jonathan D.A. Jewell (hyperpolymath)
+= Experiment: is a shared read a Certified Null Effect on its place?
+:toc:
+
+Owner hypothesis of 2026-12-07, relayed by the estate hub. This record tests
+it; it does not adopt it. Grade: *ungraded* (a toy model; no Rocq or Lean leg;
+the run logs below are a session record, not a PWG receipt).
+
+== Verdict
+
+*ADOPT-for-v1-peek, as a specification only* (owner decision needed before
+any code changes), and *KEEP-for-post-v1-D* for `&` borrows.
+
+[cols="1,4",options="header"]
+|===
+| Question | Answer
+
+| Is a shared read a CNO under absolute-zero's definition, unchanged?
+| *No.* absolute-zero's own `load-not-cno` already proves it: a read writes
+  its result to a register, and `IsCNO` compares registers. A read is also
+  not total (it is stuck on a moved place), and `IsCNO` demands termination
+  from every state.
+
+| Is it null on its place under a weakened definition?
+| *Yes*, for the tiny read (`field-read-null`). The weakening drops two
+  clauses: termination, and identity outside the place (result register,
+  effects). Reversibility is no longer a clause in absolute-zero (it is
+  derived there), and its place-restricted form is derived here too
+  (`null-left-inverse`).
+
+| Kill criterion: does it add anything Polonius's shared-loan rule does not?
+| *Yes, so it is not vocabulary only.* It is a callee-side obligation on the
+  code that holds the place. A loan rule says nothing about that code. Testing
+  it found two programs accepted today inside the v1 surface (no `&` at
+  all): a move out of a `ref` parameter (p14), and an extern writer behind a
+  `ref` parameter (p03). The syntactic rules that discharge it are the
+  classical ones ("no write through, no move out of, a borrow"), so what is
+  new is the specification those rules are proved sound against, plus the
+  bug it found. It is not a new checking mechanism.
+
+| v1 use without borrows?
+| *Yes, and this is the most useful outcome.* A `ref`-mode argument to a
+  certified callee can count at grade 0 in QTT. That is the missing
+  non-consuming read for `@linear` values (`peek-safe`). Today `lib/quantity.ml`
+  counts it as a use, so `peek(q); consume(q)` on a `@linear q` is rejected
+  (p06) although it is safe.
+
+| Does it close the guest-region `KindSound` clause (standards #1778)?
+| *Partly.* In the model, certificates for shared borrows imply `KindSound`,
+  so the borrowed arm goes through (`borrowed-nonaliased-by-cno`). But CE-5,
+  the program that breaks `KindSound`, writes through an extern that takes
+  `ref`. An extern has no body to certify (`ext-not-certifiable`), and
+  AffineScript accepts that shape today (p03). The clause closes only with an
+  extern rule as well.
+|===
+
+== Context
+
+* #553 is ruled option E for v1: `&` and `&mut` are withdrawn; `own`, `ref`
+  and `mut` parameter modes stay. So the v1 analogue of a shared borrow is a
+  `ref`-mode parameter, and the model uses that. The borrow framing is
+  post-v1 (option D).
+* ADR-028 §4.8 (option G) notes that occupancy-types has no non-consuming
+  read (`Peek` consumes its handle), and §4.9 (option H) lists "a grade for
+  read without consuming on `ref` and `mut` parameters" as condition 1 for
+  QTT-only checking. Section 6 of the model is a candidate for both.
+* `lib/borrow.ml` and `lib/typecheck.ml` were not edited (ISO-1 is being
+  fixed in another session).
+
+== The model (`formal/agda/CnoSharedRead.agda`)
+
+A callee body receives one place `x` in `ref` mode. State: the fields of
+`x`, its ownership status (`live` / `moved`), a result register, an effect
+trace. A run ends `done`, `stuck` (use after move, double consume: the error a
+checker must prevent) or `loops`. Commands: `rd f` (the tiny read,
+`fn get(ref p: T) -> Int = p.f`), `wr`, `mv` (pass `p` on to an `own`
+parameter), `lit`, `fx` (println), `spin`, `ext g` (an extern with unknown
+body), and sequencing.
+
+`IsCNOₗ` mirrors absolute-zero's `IsCNO` field for field over this state.
+`NullOn c` is the weakening: every normal stop leaves every field of `x` and
+its ownership status as they were.
+
+[cols="2,4",options="header"]
+|===
+| Theorem | Statement
+
+| `cno→null` | every CNO is null on the place (a true weakening)
+| `rd-not-cno`, `rd-not-total` | the tiny read is not a CNO: it changes the result register, and it is stuck on a moved place
+| `field-read-null` | *main positive:* field access through a `ref` parameter is null on the place
+| `null-seq` | `NullOn` is closed under sequencing, with no closedness side condition (absolute-zero needs one: `closedness-needed`)
+| `null-left-inverse` | reversibility on the place, derived
+| `readOnly-sound`, `readOnly?-sound` | a decidable syntactic certificate (no write, no move, no extern on the parameter) implies `NullOn`
+| `readOnly-live` | a certified body never gets stuck on a live place
+| `peek-safe` | grade 0 for certified `ref` uses, with the QTT count ≤ 1 and no `ref` use after the move, never gets stuck
+| `need-certificate`, `need-count`, `need-liveness` | each of the three conditions is necessary: drop one and a stuck run satisfies the other two
+| `today-rejects`, `peek-accepts-safely` | the program today's grading rejects (p06) is accepted at grade 0, and is safe
+| `stable-read` | two reads under one loan agree if what runs between them is null on the place
+| `interleaved-writer-breaks` | each read is null, yet a writer between them changes what the second read sees. Ruling that writer out is the borrow checker's job, not the certificate's
+|===
+
+=== The division of labour, as proved
+
+The owner's split holds, with one change: in v1 there is no Polonius, and the
+third leg is move tracking.
+
+[horizontal]
+QTT (count):: how many consuming uses. `need-count`: two `own` uses get stuck.
+CNO (certificate):: this callee changes nothing about the place. `need-certificate`: an uncertified callee that moves out gets stuck.
+Liveness (move tracking in v1; Polonius for `&` post-v1):: nothing else touches the place while it is lent, and nothing reads it after it moves. `need-liveness`, `interleaved-writer-breaks`.
+
+== Cross-repository bridges (`formal/agda-xrepo/`)
+
+Both import the other repository's Agda *unchanged*. They are outside the
+in-repo gate, because that gate allows no external imports, and are checked by
+`formal/agda-xrepo/check.sh`, which pins every dependency by commit.
+
+`CnoAbsoluteZeroBridge.agda` imports `absolute-zero` `proofs/agda/CNO.agda`
+at `00ae6fb`:
+
+* `read-is-not-cno` is absolute-zero's own `load-not-cno`;
+* `NullOnMem a p`: the weakening on the original machine;
+  `cno→null-on-mem` (it is a weakening), `load-null` (a read is null on every
+  cell), `read-null-not-cno`, `store-not-null`;
+* `loop-null-not-terminating`: a divergent program is null on every cell and
+  is not a CNO, so the termination clause must go for reads.
+
+Which clauses `NullOnMem` drops relative to `IsCNO`, and why:
+
+[cols="1,1,3",options="header"]
+|===
+| `IsCNO` clause | Kept? | Reason
+| memory identity | yes, restricted to the place | the content of the hypothesis
+| register identity | *dropped* | a read returns a value; `load-not-cno`
+| I/O identity | *dropped* for AffineScript | a read may print (p04); effects are AffineScript's effect rows' job
+| termination | *dropped* | `while true {}` in a `ref` callee type-checks (p09); nullity is a safety property
+| purity, reversibility | not clauses in absolute-zero since 2026-11-09 | both derived; the place-restricted reversibility is derived here
+|===
+
+`CnoGuestRegionBridge.agda` imports `GuestRegion.agda` and
+`GuestRegionLinear.agda` from standards PR #1778 at head `e7224d5`:
+`shrnull→kindsound`, `borrowed-nonaliased-by-cno`, `ce5-uncertifiable`.
+
+== Adversarial step: reads that type-check today
+
+Run on `affinescript check` at `4c9ab4a` (this branch's base), from the
+repository root. "Accepted" means `Type checking passed`.
+
+[cols="1,4,2,3",options="header"]
+|===
+| Id | Program | Today | Reading
+
+| p01 | `fn read_x(ref p: Point) -> Int = p.x;` read twice, then `q.x` | accepted; `eval` prints 15 | null on the place (as the model says)
+| p02 | `fn bump(ref p: Point) { p.x = p.x + 1; }` | rejected ("not declared with `let mut`") | correct, but the reason given is mutability of the binder, not the `ref` mode
+| p03 | `extern fn region_write(ref r: Region, v: Int)` called from a `ref` callee | *accepted* | *scope boundary*: an extern behind `ref` is uncertifiable. This is CE-5's writer
+| p04 | `fn f(ref p: Point) -> Int { println("reading"); p.x }` | accepted | null on the place, not pure; drop the I/O clause
+| p05 / p06 | `@linear let q`; `read_x(q)` then `consume(q)` | *rejected* ("used multiple times") | the missing non-consuming read; `peek-safe` says it is safe
+| p09 | `fn spin(ref p: Point) -> Int { while true { } p.x }` | accepted | drop termination
+| p13 | `fn bump(ref p: Point) -> Int { let mut c = p; c.x = c.x + 100; c.x }` | accepted; `eval` leaves `q.x` = 1 | null on the place in the interpreter (copy). Not checked on compiled backends
+| *p14* | `fn steal(ref p: Point) -> Int = consume(p);` then `steal(q); consume(q)` | *accepted*; `eval` runs | *refutes nullity of the `ref` mode as enforced today*: `q` is consumed twice
+| p14c | `steal` alone | accepted | moving out of a `ref` parameter is not rejected
+| p14d | `steal` then `p.x` in the callee | rejected (use of moved value) | the move is tracked inside the callee; only moving it is allowed
+| k14 | `consume(q); consume(q)` | rejected | control: a direct double move is caught
+| k14b | `consume(q); peek(q)` | rejected | control: liveness is caught
+| r16 | `mut` parameter written | type-checks; `eval` runtime error | already known (ADR-028 §2.3, #563 ledger row); not counted here
+|===
+
+No interior mutability was found to test: there is no `Cell`-like type in
+`stdlib/` and no lazy or forcing value. Both should be re-probed if either is
+added.
+
+*p14 matters beyond this experiment.* ADR-028 §4.6 says that under option E,
+"what remains is move tracking and call-site exclusivity, which the checker
+handles". p14 is a use-after-move laundered through a `ref` parameter, inside
+option E's surface, and it is accepted. The direct form (k14) is rejected.
+Severity, stated carefully: an accepts-wrong-program defect of the
+use-after-move class. No run-time harm is demonstrated for plain data, and
+harm needs a resource type whose consumption is observable. It has no row in
+`docs/SOUNDNESS.adoc` and no test. This record does not add one; that belongs
+with whoever fixes it in `lib/borrow.ml`. The ISO-1 session (`let b = a`
+records no move) should check p15 (`fn steal(ref p: Point) { @linear let k = p; consume(k) }`, accepted) because it routes through `let`.
+
+== Owner-only decisions
+
+. Whether to adopt grade 0 for `ref`-mode arguments in `lib/quantity.ml`.
+  It is sound in the model only with all three conditions in force. Doing so
+  needs (2) and (3) below first.
+. Fix p14: reject a move out of a `ref` parameter in `lib/borrow.ml`. This is
+  needed whatever is decided about (1), and it should get a
+  `docs/SOUNDNESS.adoc` row.
+. An extern policy for `ref` parameters: either declare them read-only by
+  contract (a trusted assumption, to be listed), or refuse `ref` on extern
+  parameters. This also decides the #1778 AffineScript row for borrowed
+  handles.
+. Whether to file p14 as T0 under the v1 ledger #563.
+. Whether `NullOnMem` should be offered upstream to absolute-zero as a framed
+  CNO. absolute-zero's `load-not-cno` shows the current class excludes every
+  read.
+
+== Further places this applies (not built)
+
+* *occupancy-types `Peek`*: a borrowed `Peek` at multiplicity 0 would be the same construction. Its plan forbids cross-kernel imports, so it would have to be restated there.
+* *typed-wasm read-only imports*: an imported function taking a memory view is the p03 problem. A "null on region" attribute on imports is the extern contract of decision 3.
+* *absolute-zero*: `NullOnMem` is a candidate first-class notion (decision 5).
+* *mathesis `resource-algebra`*: a certified read is grade 0 (equivalently the HWM reading: peak 1, drift 0). ADR-028 §4.9 calls the HWM reading a guess; this model supports it, but only with the three conditions.
+* *valence-shell reversible (RMR) ops*: a certified read is trivially reversible on its place, so nothing new is needed there.
+* *metadatastician/standards #1778*: the bridge result for the borrowed-handle row (partly; decision 3).
+* *nextgen-typing `docs/TYPE-CONNECTIONS.adoc`*: the home for recording the CNO ↔ QTT ↔ liveness connection, per ADR-028.
+* *ephapax*: not AffineScript. Nothing here applies to it or was taken from it.
+
+== Receipts (session record, not PWG)
+
+[cols="2,5",options="header"]
+|===
+| Check | Result
+
+| In-repo gate, pinned Agda 2.7.0.1 (official static binary, sha256 `975b515a…db8a` verified) | `just -f formal/justfile check-agda` exit 0: `OK: 3 Agda module(s) …; no postulates.`
+| Gate controls | `check-agda-controls` exit 0: all 5 planted controls fail
+| `--cubical` usability, agda/cubical v0.8 `3291fc1` | `check-agda-cubical` exit 0 (CnoSharedRead imported); its 5 controls fail as they must
+| Same module on Agda 2.6.3 (Ubuntu `agda 2.6.3-1build1`) | `agda --safe --without-K --cubical-compatible CnoSharedRead.agda` exit 0, only `Checking` lines
+| Cross-repo bridges, Agda 2.6.3, agda-stdlib v1.7.3 `0817da6`, fetched fresh by commit | `bash formal/agda-xrepo/check.sh` exit 0, postulates 0 in each. Diagnostics appear only in unchanged dependencies (agda-stdlib and absolute-zero `CNO.agda`, `UnsupportedIndexedMatch`; absolute-zero's own CI silences them with `-W noUnsupportedIndexedMatch`). None appear in a bridge module, and the script fails if one does
+| Guest-region bridge on Agda 2.7.0.1 | exit 0
+| Bridge controls | a planted `postulate` fails `check.sh`; a wrong pin fails `check.sh`
+|===
+
+sha256 of the files checked:
+
+----
+af483a1e77f31863db3c4c77543f14f53835f00c5e376aa32ac3e4a9c48f7730  formal/agda/CnoSharedRead.agda
+9d7f4fb712ef1cfc5951bb2f6b12d07499e26f5f23c836b744b22b8244b7b160  formal/agda-xrepo/CnoAbsoluteZeroBridge.agda
+b3da48a8f48204d5067ae2d067929d4c29f68e4e0971bdaeda548540b8b10939  formal/agda-xrepo/CnoGuestRegionBridge.agda
+8f6f1dd9e4c34de0fc4705f633d2a52f9f69fe6336e4df8a27223584e53d2d5f  absolute-zero proofs/agda/CNO.agda @ 00ae6fb
+b581e5d36a0d483dff45e1b400345e7ac10279a72c0bdae31b38809f79a0790d  standards GuestRegion.agda @ e7224d5
+043c85d31df56ba77f7e42edce6049984e2f670540e60b037ae2c0f135f389f0  standards GuestRegionLinear.agda @ e7224d5
+----
+
+Deviations (standards PROOF-POLICY §6):
+
+* Agda was installed from Ubuntu packages (2.6.3) and from the official static
+  release binary (2.7.0.1, sha256-verified), not through Guix.
+* The bridges run on Agda 2.6.3, not on the pinned 2.7.0.1, because
+  agda-stdlib v1.7.3 (absolute-zero's pin) targets 2.6.3.
+* No Rocq or Lean leg. Agda only.
+
+== Limits
+
+* A toy model. `ReadOnly` is not what `lib/borrow.ml` checks, and no
+  correspondence is proved. The probes are the only link to the compiler.
+* One place, one parameter; no aggregates, no closures, no concurrency. Under
+  option E a closure passed into a `ref` callee is how an environment write
+  could happen between two reads. That case is `interleaved-writer-breaks`,
+  and it falls to the borrow checker.
+* p13 was checked only on the interpreter. Compiled backends were not
+  checked, and ADR-028 §2.3 shows backends disagree on reference semantics.
+* `NullOn` is partial correctness, so it says nothing about a read that never
+  returns.
+
+== Reproduce
+
+[source,sh]
+----
+just -f formal/justfile check-agda            # pinned Agda 2.7.0.1
+just -f formal/justfile check-agda-controls
+CUBICAL_DIR=/path/to/cubical just -f formal/justfile check-agda-cubical
+bash formal/agda-xrepo/check.sh               # Agda 2.6.3; fetches the pins
+dune build bin/main.exe
+# probes: write each program in the table to a file and run, from the repo root,
+#   ./_build/default/bin/main.exe check FILE   (and `eval` where shown)
+----

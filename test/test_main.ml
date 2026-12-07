@@ -45,6 +45,8 @@ let () =
       ("let of a non-Copy value is a move (#880 ISO-1)", Test_let_move_880.tests);
       ("no move out of a ref parameter (#888)", Test_ref_param_move_888.tests);
       ("Unicode strings / UTF-8 octets, cross-backend", Test_unicode_octets.tests);
+      ("V1 reference surface withdrawn (ADR-028 option E, #553)", Test_v1_surface.tests);
+      ("Extern ref-parameter contract (assumed, #884 p03)", Test_extern_ref_contract.tests);
       ("Same cube: faces compile alike (#601)", Test_same_cube.tests);
       ("float_to_string format (#643)", Test_float_format.tests);
       ("Wasm call resolution", Test_wasm_call_resolution.tests);

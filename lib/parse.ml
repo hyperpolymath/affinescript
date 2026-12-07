@@ -160,7 +160,8 @@ let parse_string ~file content : (Ast.program, string * Span.t) result =
   try
     let checkpoint = Parser.Incremental.program
       (make_lexing_position file { Span.line = 1; col = 1; offset = 0 }) in
-    Ok (I.loop supplier checkpoint)
+    let prog = I.loop supplier checkpoint in
+    Result.map (fun () -> prog) (V1_surface.check_program prog)
   with
   | Lexer.Lexer_error (msg, pos) ->
     let span = Span.make ~file ~start_pos:pos ~end_pos:pos in
@@ -177,7 +178,8 @@ let parse_channel ~file chan : (Ast.program, string * Span.t) result =
   try
     let checkpoint = Parser.Incremental.program
       (make_lexing_position file { Span.line = 1; col = 1; offset = 0 }) in
-    Ok (I.loop supplier checkpoint)
+    let prog = I.loop supplier checkpoint in
+    Result.map (fun () -> prog) (V1_surface.check_program prog)
   with
   | Lexer.Lexer_error (msg, pos) ->
     let span = Span.make ~file ~start_pos:pos ~end_pos:pos in
@@ -208,7 +210,8 @@ let parse_expr ~file content : (Ast.expr, string * Span.t) result =
   try
     let checkpoint = Parser.Incremental.expr_only
       (make_lexing_position file { Span.line = 1; col = 1; offset = 0 }) in
-    Ok (I.loop supplier checkpoint)
+    let e = I.loop supplier checkpoint in
+    Result.map (fun () -> e) (V1_surface.check_expr_only e)
   with
   | Lexer.Lexer_error (msg, pos) ->
     let span = Span.make ~file ~start_pos:pos ~end_pos:pos in

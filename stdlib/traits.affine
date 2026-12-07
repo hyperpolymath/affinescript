@@ -135,15 +135,15 @@ pub trait Iterator {
 
 impl Eq for Int {
   pub fn eq(ref self, ref other: Int) -> Bool {
-    return *self == *other;
+    return self == other;
   }
 }
 
 impl Ord for Int {
   pub fn cmp(ref self, ref other: Int) -> Ordering {
-    if *self < *other {
+    if self < other {
       return Ordering::Less;
-    } else if *self > *other {
+    } else if self > other {
       return Ordering::Greater;
     } else {
       return Ordering::Equal;
@@ -153,25 +153,25 @@ impl Ord for Int {
 
 impl Hash for Int {
   pub fn hash(ref self) -> Int {
-    return *self;
+    return self;
   }
 }
 
 impl Display for Int {
   pub fn to_string(ref self) -> String {
-    return int_to_string(*self);
+    return int_to_string(self);
   }
 }
 
 impl Eq for Bool {
   pub fn eq(ref self, ref other: Bool) -> Bool {
-    return *self == *other;
+    return self == other;
   }
 }
 
 impl Display for Bool {
   pub fn to_string(ref self) -> Bool {
-    if *self {
+    if self {
       return "true";
     } else {
       return "false";

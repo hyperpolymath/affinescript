@@ -102,6 +102,12 @@ message — the day the hole is fixed.
 | A known gap with no fix yet, tracked by an issue. Stated here so it cannot be
 mistaken for a guarantee. Pinned the same way as `residual (pinned)`.
 
+| `assumed`
+| A contract the compiler relies on but cannot check, so it is part of the
+trusted base (see _Trusted base_ below). A pin test asserts the checker still
+accepts the shape the contract covers, so the day a check lands the pin fails
+and the row is revisited. An `assumed` row is not a guarantee.
+
 | `partial`
 | Implemented and load-bearing for common cases; the named residual is the gap.
 |===
@@ -171,6 +177,34 @@ predicate.
 | `removed`
 | `test/e2e/fixtures/assume_rejected.affine` + `test_parse_assume_rejected`
 
+| #847 / #857 (references, option E)
+| References are withdrawn in v1: ADR-028 option E, the owner's decision on
+#553 (2026-12-07). The lexical checker accepted 19 known unsound programs:
+#847's 15 (a borrow copied into a tuple or array, a reference binder
+reassigned in a loop / `if` / `match`, a closure capturing a reference, an
+aggregate-wrapped returned borrow, and `&*r` / `&mut *r` recording no loan),
+`U-G1` (an exclusive reference copied, not moved; ADR-028 §2.4) and #857's
+`D-01` / `D-06` / `D-19`. Every one needs a reference expression or a
+reference-returning function. `&e`, `&mut e`, `*e`, and `ref T` / `mut T`
+anywhere but a parameter's own mode (return types, `let` annotations, fields,
+payloads, tuples, type arguments, a reference under a mode) are refused at the
+parse front door (`lib/v1_surface.ml`, run by `Parse_driver` on every program
+and expression). So `check`, `eval`, `compile` to every backend, the REPL, the
+LSP, the module loader and every face refuse them, naming v1 and #553.
+`own` / `ref` / `mut` parameter modes and move checking are kept, and a
+parameter is read by its name: `*p` on a `ref` parameter was not an identity
+(core wasm loaded memory at the value, returning 0 for 42) and is withdrawn
+with the rest. This removes the surface. It does not show the checker sound on
+what is left (moves and call-site exclusivity); ADR-028 asks for a probing
+round over parameter modes for that.
+| `removed`
+| `test/test_v1_surface.ml` (each of the 19 is refused through `Parse_driver`
+and through the CLI on `check`, `eval` and `compile` to core wasm, Wasm-GC,
+Bun-ESM and JS, with no output file; each still parses on the internal post-v1
+route, so the refusal is the gate's; the K-8 use-after-move control is still a
+borrow error; a borrow-free control runs on interp, Bun-ESM, JS and core wasm;
+switching the gate off fails 65 of its tests); `tests/v1-withdrawn/*.affine`
+
 | #559 (concrete)
 | Overlapping trait impls whose self types unify are rejected as a coherence
 violation, before the check pass, so an ambiguous instance base is reported up
@@ -192,10 +226,32 @@ was previously, wrongly, marked "not yet detected".
 | The Polonius extractor (ADR-022) is implemented through M3 but is
 TEST-ONLY / unwired — it gates no production verdict. The lexical `lib/borrow.ml`
 is the production checker; the extractor is diffed against it over the fixture
-corpus with a shrinking allowlist (7 known divergences).
+corpus with a shrinking allowlist (7 known divergences). Under
+ADR-028 option E (v1) no user path reaches a reference: the checker's
+reference paths and the extractor run only on the internal post-v1 test route
+(`V1_surface.with_post_v1_references`). #553 is re-scoped to restoring
+references after v1, second-class first (option D), then first-class (ADR-022).
 | `partial`
 | `test/test_borrow_polonius.ml` (parallel-run diff gate + `known_divergences`,
 count pinned at 7)
+
+| #884 p03 (extern `ref`)
+| An extern's `ref` parameter is read-only *by contract* (owner ruling,
+2026-12-07). An extern that writes its argument must take `own` (or `mut`,
+after v1). The compiler cannot check this, because an extern has no body:
+`extern fn region_write(ref r: Region, v: Int)` called from a `ref` callee is
+accepted (probe p03 of the CNO experiment, draft #884,
+`formal/agda/CNO-SHARED-READ-EXPERIMENT.adoc`), and a host that writes `r`
+breaks the guarantee a `ref` caller relies on. This is the writer in CE-5,
+the program that breaks the guest-region `KindSound` clause
+(metadatastician/standards#1778). Listed in the trusted base. No extern in
+`stdlib/` or `examples/` declares a `ref` or `mut` parameter today.
+| `assumed`
+| `test/test_extern_ref_contract.ml`: `test_extern_ref_contract_assumed`
+(pin: p03 passes the whole frontend; fails the day a check lands) and
+`test_extern_ref_inventory` (every extern `ref`/`mut` parameter in `stdlib/`
+and `examples/` must be on a reviewed list, empty today, so a new one cannot
+be added without review)
 
 | #555-stub / #624
 | The Lean and Why3 experimental backends now FAIL LOUD on an early `return`
@@ -304,6 +360,8 @@ closure `mut` parameter, and any `&mut` expression fail loud
 that calls a function reassigning a `mut` parameter, or uses `&mut`, fails loud;
 only defining one, as `stdlib/option.affine`'s `take` does, still compiles.
 Other text backends are not yet covered (ADR-028's every-backend gate).
+Since ADR-028 option E (v1), `&mut` and `*e` are refused at parse on every
+path; the backend fences stay as defence in depth.
 | `fixed` (core wasm); `loud-fail` (Bun-ESM)
 | `test/test_mut_param_848.ml`; `tests/codegen/mut_param_writeback.affine`
 (+ `test_mut_param_writeback.mjs`: `early()` is 5 on `28d949f`, 100 now)
@@ -393,6 +451,12 @@ row in the table above, restated for the hurried reader — not a separate list:
 Why3 reject an early `return` instead of silently dropping it — so it is no longer
 a "still open" residual. Treat all non-reference backends as experimental anyway,
 see `docs/CAPABILITY-MATRIX.adoc`.)
+* *References* (#847 / #857, `removed` by ADR-028 option E) — the 19 known
+programs cannot be written in v1. That is a removal, not a soundness result for
+what is left: moves and call-site exclusivity through parameter modes have not
+yet had the probing round ADR-028 asks for.
+* *Extern `ref` parameters* (#884 p03, `assumed`) — read-only by contract, not
+checked; see _Trusted base_.
 
 * *Owned-value duplication outside `let`* (#880, `partial`) — a by-value
 argument to a non-`own` parameter, aggregate construction, and a field or index
@@ -422,6 +486,23 @@ it". The gate cannot tell those apart. So: *when an `*_xfail` pin reports `XPASS
 the correct first move is to open this ledger, not to silence the test.* This is
 the one place the anti-drift machinery hands off to a human, and it is named here
 so the hand-off is deliberate.
+
+== Trusted base (assumed, not checked)
+
+What the guarantees above rest on without the compiler checking it. Each entry
+is `assumed`: stated so it cannot be mistaken for a checked property, and
+pinned where a test can pin it. This list is repo-wide; component-local trusted
+bases (for example the UTF-8 primitives in
+link:UNICODE-STRINGS.adoc[UNICODE-STRINGS.adoc]) are listed with their
+component.
+
+[horizontal]
+Extern `ref` parameters (ASSUMED):: An `extern fn` never writes through a
+parameter it declares `ref`. A host function that writes takes `own` (or
+`mut`, after v1). The compiler cannot see the host's body, so a `ref` caller's
+"my value is unchanged" holds only if every host honours this. Pinned by
+`test/test_extern_ref_contract.ml` (the ledger row "#884 p03"). Applies to
+every host of every target: wasm imports, Bun-ESM and JS globals.
 
 == Closed holes are not proofs
 

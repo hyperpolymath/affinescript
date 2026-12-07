@@ -235,6 +235,14 @@ Three things this example does not show, in increasing order of effort:
   to arity. A complete dispatcher is in
   `tests/codegen/test_closure_indirect_dispatch.mjs`, and the same code
   appears in `packages/affine-vscode/mod.js`.
+* *Parameter modes on an extern.* A `ref` parameter on an `extern fn` is
+  read-only *by contract*: the host must not write through it, and the
+  compiler cannot check that it does not (it never sees the host's body).
+  A host function that writes its argument takes `own` (or `mut`, after v1).
+  This is part of the trusted base in
+  link:SOUNDNESS.adoc[SOUNDNESS.adoc]; a new `ref` or `mut` extern parameter
+  in `stdlib/` or `examples/` must be added to the reviewed list in
+  `test/test_extern_ref_contract.ml`.
 * *The ESM target.* There, a declared `extern fn` the compiler has no
   built-in lowering for becomes a plain call to that name — so the host must
   put it in scope (a `globalThis.<name> = …` before importing the generated
