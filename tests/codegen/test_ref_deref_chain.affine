@@ -1,10 +1,19 @@
-// Test chained references and dereferences
+// Test a `ref` parameter passed on to another `ref` parameter.
+//
+// v1 (ADR-028 option E, #553): `&e`, `*e` and references to references are
+// withdrawn. This fixture used to build `&&x` and dereference twice in
+// `main`; the original is kept as a must-refuse fixture in
+// tests/v1-withdrawn/ref_deref_chain.affine.
+
+fn inner(ref q: Int) -> Int {
+  return q;         // Get x
+}
+
+fn outer(ref p: Int) -> Int {
+  return inner(p);  // Pass the borrow on
+}
 
 fn main() -> Int {
   let x = 42;
-  let p1 = &x;
-  let p2 = &p1;     // Pointer to pointer
-  let v1 = *p2;     // Get p1
-  let v2 = *v1;     // Get x
-  return v2;        // Should return 42
+  return outer(x);  // Should return 42
 }

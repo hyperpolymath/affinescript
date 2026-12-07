@@ -1,8 +1,16 @@
-// Test reference and dereference operators
+// Test reading a `ref` parameter.
+//
+// v1 (ADR-028 option E, #553): `&e` and `*e` are withdrawn, so a reference
+// exists only as a parameter mode and is read by its name. This fixture used
+// to take `&x` and dereference it in `main`; the original is kept as a
+// must-refuse fixture in tests/v1-withdrawn/ref_deref_simple.affine.
+
+fn read(ref p: Int) -> Int {
+  let y = p;        // Read the ref parameter
+  return y;
+}
 
 fn main() -> Int {
   let x = 42;
-  let ptr = &x;     // Take reference to x
-  let y = *ptr;     // Dereference to get value
-  return y;         // Should return 42
+  return read(x);   // Should return 42
 }

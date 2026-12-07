@@ -93,6 +93,11 @@ Full status + test anchors: link:SOUNDNESS.adoc[SOUNDNESS.adoc].
 |Borrow checker |*partial — full CORE-01 slice stack landed, #177
 CLOSED 2026-05-30; the #554 soundness hole is now FIXED; Polonius
 residual (#553) is M1–M3, test-only/unwired — see link:SOUNDNESS.adoc[SOUNDNESS.adoc]* |
+*v1: reference expressions are withdrawn (ADR-028 option E, #553).* `&e`,
+`&mut e`, `*e` and `ref T` / `mut T` outside a parameter's mode are refused at
+parse on every path (`lib/v1_surface.ml`); `own` / `ref` / `mut` parameter modes
+and move checking remain. The history below describes the checker, which the
+post-v1 work (option D, then ADR-022) builds on.
 Place/borrow/move infra + use-after-move, conflicting-borrow,
 move-while-borrowed, lambda-capture. *CORE-01 part 1* (PR #240, Refs #177,
 gate 263/263): borrow-graph validation wired — `BorrowOutlivesOwner` now
@@ -297,7 +302,8 @@ their own ledger (link:SOUNDNESS.adoc[SOUNDNESS.adoc]), gated by
   base-language soundness holes tracked through 2026-06 are now fixed, fenced,
   or removed — #554 (use-after-move via a callee-returned borrow) is rejected,
   #555 (effect handlers) fail loud on every compiled backend, #556 (async
-  fallback) fails loud, #558 (refinements) were removed — with one pinned
+  fallback) fails loud, #558 (refinements) were removed, references (#847,
+  #857) were withdrawn for v1 (ADR-028 option E) — with one pinned
   interpreter residual. The per-issue, test-anchored ledger is
   link:SOUNDNESS.adoc[SOUNDNESS.adoc]. Closing these *implementation* holes is
   not the same as *proving* soundness: the metatheory remains prose
