@@ -330,3 +330,18 @@ and free_tyvars_row (row : row) : TyVarSet.t =
 let occurs (v : tyvar) (ty : ty) : bool =
   TyVarSet.mem v (free_tyvars ty)
 
+
+(** {1 Copy bounds (owner ruling A1)}
+
+    Type-parameter tyvars bounded [where T: Copy]. Kept here, not in
+    [Typecheck], so that [Unify] can carry the bound across a var-to-var
+    link: when a bounded var is linked to another unbound var, that var is
+    bounded too (otherwise [repr] would lose the bound). *)
+let copy_bounded_tyvars : (tyvar, unit) Hashtbl.t = Hashtbl.create 16
+
+(** Called by [Unify] just before [var] is linked to [t]. *)
+let propagate_copy_bound (var : tyvar) (t : ty) : unit =
+  if Hashtbl.mem copy_bounded_tyvars var then
+    match repr t with
+    | TVar { contents = Unbound (v2, _) } -> Hashtbl.replace copy_bounded_tyvars v2 ()
+    | _ -> ()

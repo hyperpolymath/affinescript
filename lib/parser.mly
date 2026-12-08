@@ -227,15 +227,26 @@ extern_fn_decl:
         fd_where = [];
         fd_body = FnExtern } }
 
-/* `extern type Name[T..];` — opaque host-supplied type. */
+/* `extern type Name[T..];` — opaque host-supplied type.
+   `extern type Name[T..]: copy;` — the host promises the handle may be
+   duplicated freely (Copy); an ASSUMED trusted-base contract. */
 extern_type_decl:
   | vis = visibility? EXTERN TYPE name = ident
     type_params = type_params?
+    copy = extern_copy_marker?
     SEMICOLON
     { { td_vis = Option.value vis ~default:Private;
         td_name = name;
         td_type_params = Option.value type_params ~default:[];
-        td_body = TyExtern } }
+        td_body = TyExtern (Option.is_some copy) } }
+
+extern_copy_marker:
+  | COLON m = ident
+    { if m.name <> "copy" then
+        raise (Parser_errors.Parse_action_error
+          ("expected `copy` after `:` in an extern type declaration, got `"
+           ^ m.name ^ "`", $startpos, $endpos))
+      else () }
 
 const_decl:
   | vis = visibility? CONST name = ident COLON ty = type_expr EQ value = expr SEMICOLON

@@ -153,6 +153,7 @@ let rec unify (t1 : ty) (t2 : ty) : unit result =
           Error (OccursCheck (var, t))
         else begin
           lower_ty level t;
+          propagate_copy_bound var t;
           r := Link t;
           Ok ()
         end
@@ -167,6 +168,7 @@ let rec unify (t1 : ty) (t2 : ty) : unit result =
           Error (OccursCheck (var, t))
         else begin
           lower_ty level t;
+          propagate_copy_bound var t;
           r := Link t;
           Ok ()
         end

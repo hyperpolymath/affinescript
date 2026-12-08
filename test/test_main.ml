@@ -45,6 +45,7 @@ let () =
       ("let of a non-Copy value is a move (#880 ISO-1)", Test_let_move_880.tests);
       ("unify lowers type-variable levels (#898)", Test_unify_levels_898.tests);
       ("forward calls are checked against the signature (#893)", Test_fwd_call_893.tests);
+      ("Copy: structural, extern copy marker, where T: Copy (A1)", Test_copy_marker.tests);
       ("f() calls only zero-parameter functions (#900)", Test_unit_arity_900.tests);
       ("no move out of a ref parameter (#888)", Test_ref_param_move_888.tests);
       ("Unicode strings / UTF-8 octets, cross-backend", Test_unicode_octets.tests);

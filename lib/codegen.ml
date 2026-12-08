@@ -4333,7 +4333,7 @@ let gen_decl (ctx : context) (decl : top_level) : context result =
          func_indices = (fd.fd_name.name, import_func_idx) :: ctx.func_indices;
        }
 
-  | TopType td when td.td_body = TyExtern ->
+  | TopType { td_body = TyExtern _; _ } ->
     (* Opaque host-supplied type — no Wasm artifact. *)
     Ok ctx
 

@@ -1280,7 +1280,7 @@ let gen_type_decl ctx (td : type_decl) : unit =
                  name (String.concat ", " ps)
                  (js_string_lit vd.vd_name.name) (String.concat ", " ps))
           end) variants
-  | TyStruct _ | TyAlias _ | TyExtern ->
+  | TyStruct _ | TyAlias _ | TyExtern _ ->
     emit_line ctx (Printf.sprintf "// type %s (erased at runtime)" td.td_name.name)
 
 let gen_top_level ctx (top : top_level) : unit =
