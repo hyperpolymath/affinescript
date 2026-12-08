@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: CC-BY-SA-4.0
+= Handover, 2026-12-08: Unicode strings, v1 borrow cut, CI repair
+:toc: macro
+
+The parent session that coordinated the work below (Claude Code session
+`session_01J4QvDfgDTxx9Bumfa2XXcQ`) handed over on 2026-12-08, on the owner's
+instruction, with no new feature work under way. Soundness status is
+authoritative in `docs/SOUNDNESS.adoc`, and capability status in
+`docs/CAPABILITY-MATRIX.adoc`; this note only lists what changed and what is
+left. It does not restate any status those documents own.
+
+toc::[]
+
+== Merged
+
+[cols="1,4",options="header"]
+|===
+| PR | What it did
+
+| #829
+| Additive UTF-8 API: `utf8_byte_length`, `code_points`,
+  `string_from_code_points` on interp, Bun-ESM, JS and wasm, loud on
+  ill-formed input. Soundness-ledger property 4 fixed (base-relative stamp
+  rule). Ground truth in `docs/UNICODE-STRINGS.adoc`.
+
+| #887 (thread)
+| #831, owner ruling of 2026-12-07: a String index counts Unicode scalar
+  values on every backend (`len`, `string_get`, `string_sub` and the rest of
+  the index family). ADR-0029 accepted. `Char` is one scalar at run time.
+  Also fixes #849 (Bun base64 on non-ASCII).
+
+| #886 (thread)
+| #553, owner decision of 2026-12-07: ADR-028 option E. `&`, `&mut`, `*e`
+  and reference types (other than parameter modes) are refused at the parser
+  (`lib/v1_surface.ml`) on every path. All 19 known unsound programs (#847's
+  15, U-G1, #857's D-01/D-06/D-19) are rejection tests.
+
+| #890 (thread)
+| An extern's `ref` parameter is read-only by contract: `assumed`, listed in
+  the new "Trusted base" section of `docs/SOUNDNESS.adoc`, pinned by
+  `test/test_extern_ref_contract.ml`. Not checked.
+
+| #861, #879
+| Agda proofs rechecked on the pinned 2.7.0.1 and used from a `--cubical`
+  module against agda/cubical v0.8. The binary's SHA-256 is confirmed by two
+  independent downloads, not by a digest published by the Agda project.
+
+| #885
+| `main` had been red since #865 at the userscript fixture. Three harness
+  faults: Bun auto-installed an unpinned Playwright, the page environment got
+  the wrong argument, and the listener spy counted Playwright's own
+  listeners. Mutation-checked.
+
+| #892
+| `main` red after #882 (ISO-1) and #886 merged six minutes apart: one ISO-1
+  control used `&`. It now runs on the post-v1 route.
+|===
+
+`main` at `0813905` had all CI jobs green (`build`, `coverage-visibility`,
+`lint`, `CI/gate`), after one re-run of `lint`, which had timed out in the
+opam install before any repository code ran.
+
+== Owner actions
+
+. Re-sign the commits that sessions signed with their own keys.
+. Post the #831 ruling on the issue (it reached the sessions only by relay).
+. Make `CI/gate` a required check, or use a merge queue. #865, #886, and
+  #882 with #886 each reached `main` red or untested against it.
+. Raise the `lint` timeout, or cache the opam switch.
+. Triage the workflows that fail on `main` and were not investigated:
+  `spark-theatre-gate`, `mirror`, `hypatia-scan`. The SonarCloud new-code
+  gate is red from #865's findings: three `jssecurity:S8707` flags on
+  `test/e2e/userscript/harness.mjs` (a CLI path in a test harness, close to
+  false positives) and one `shell:S6506` in
+  `tools/bootstrap-ocaml-toolchain.sh` (one-flag fix:
+  `--proto =https --proto-redir =https`).
+
+== Open work
+
+* #848 is closed: core wasm writes a `mut` parameter back, and Bun-ESM
+  refuses such a program by name. The `docs/SOUNDNESS.adoc` row says the
+  other text backends are not yet covered by ADR-028's every-backend gate.
+* Not filed: on the JS-text backend a trailing `return e;` in a function body
+  is emitted so that the function returns `undefined` (found by the #886
+  thread).
+* #831 residuals, listed in `docs/UNICODE-STRINGS.adoc` Findings: the wasm-GC
+  backend is not converted; `"\xHH"` above `0x7F` becomes a Latin-1 scalar on
+  the JS backends at compile time, silently; estate Bun-ESM consumers that
+  index non-ASCII text (the DEED printer, kyX) change meaning and need a
+  search outside this repository.
+* ADR-028 follow-ups: the probing round over parameter modes alone; README
+  ownership wording.
+* #858: the two `lib/quantity.ml` holes (`@linear` across loops and
+  branches).
+
+== Not done in this handover
+
+README, ROADMAP, PROOF-STATUS, `CLAUDE.md`, the deed and the wikis were not
+edited. The deed has no `(status)` or `(maturity)` clause; it points to
+`docs/CAPABILITY-MATRIX.adoc`. `CLAUDE.md` asks that per-issue status not be
+restated there. No wiki repository was attached to the session.
