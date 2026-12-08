@@ -101,6 +101,7 @@ let rec unify (t1 : ty) (t2 : ty) : unit result =
         if occurs_in_ty var t then
           Error (OccursCheck (var, t))
         else begin
+          propagate_copy_bound var t;
           r := Link t;
           Ok ()
         end
@@ -114,6 +115,7 @@ let rec unify (t1 : ty) (t2 : ty) : unit result =
         if occurs_in_ty var t then
           Error (OccursCheck (var, t))
         else begin
+          propagate_copy_bound var t;
           r := Link t;
           Ok ()
         end

@@ -365,7 +365,11 @@ and type_body =
   | TyAlias of type_expr
   | TyStruct of struct_field list
   | TyEnum of variant_decl list
-  | TyExtern  (** Opaque host-supplied type: `extern type Name;` *)
+  | TyExtern of bool
+      (** Opaque host-supplied type: `extern type Name;`. [true] for
+          `extern type Name: copy;`, a handle the host promises may be
+          duplicated freely (a GC reference such as a DOM node): Copy, an
+          ASSUMED trusted-base contract (docs/SOUNDNESS.adoc). *)
 
 and struct_field = {
   sf_vis : visibility;

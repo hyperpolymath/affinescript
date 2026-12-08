@@ -210,6 +210,11 @@ and of_type_error_body (e : Typecheck.type_error) : diagnostic =
   let code, message, help = match e with
     | Typecheck.Located (inner, _) ->
       let d = of_type_error inner in d.code, d.message, d.help
+    | Typecheck.NotCopy ty ->
+      "E0111",
+      Printf.sprintf "type %s is not Copy, but a `where T: Copy` parameter requires it"
+        (Types.show_ty ty),
+      Some "Pass a Copy value (a scalar, or a record or enum of Copy fields), or use a version that does not duplicate it"
     | Typecheck.StatementContinued { kind; ty } ->
       "E0104",
       Printf.sprintf "Expected a function, got %s: the `%s` statement before `(` was read as a call on its value"
