@@ -98,6 +98,13 @@ type scheme = {
 
 (** Fresh variable generation *)
 let next_tyvar = ref 0
+
+(** #898: the level of a unification variable that is fresh at each use and is
+    not in any environment (an operator's operand type, an impl's type
+    parameter instantiated for one match). [Unify] lowers a variable's level
+    to the level of whatever it is bound into; a variable at [fresh_level]
+    never lowers another one, and is itself lowered when bound. *)
+let fresh_level = max_int
 let next_rowvar = ref 0
 let next_effvar = ref 0
 

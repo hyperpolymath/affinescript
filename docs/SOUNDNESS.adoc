@@ -4,7 +4,7 @@
 // Freshness stamp — a real main-ancestor commit (survives squash-merge); advance
 // it (and --reseal) in any change that touches a soundness path. See "Keeping
 // this honest" and tools/check-soundness-ledger.sh (property 4).
-:ground-truth-sha: 2bd1843
+:ground-truth-sha: 4d7fdf9
 :ground-truth-date: 2026-12-08
 :stamp-verified-by: tools/check-soundness-ledger.sh
 :toc: macro
@@ -480,6 +480,26 @@ callee (no body) and a call through a local are not certified.
 on `4c9ab4a`); `test/test_ref_grade0.ml` (7 cases: grade 0, and the count,
 certificate and liveness conditions)
 
+| #898
+| Let-generalisation does not quantify over a type variable that a binder in
+scope still constrains. `Unify.unify` linked a variable without lowering the
+levels of the variables it was bound to, so one created inside a `let` and
+unified with a lambda parameter's type kept its deep level and
+`Typecheck.generalize` quantified it: `let g = \|z\| { if true { y } else { z } }`
+made `g` polymorphic in `y`'s type, and `g(1) : Int` returned a Bool (`check`
+passed; `eval` failed with a runtime type mismatch). Binding now lowers
+every variable in the bound type to the binder's level (Rémy). Operator
+operand variables take the checker's current level, and trait-impl
+instantiation variables a level that never lowers another variable
+(`Types.fresh_level`), so generic functions stay generic. With #893's
+dependency ordering, a function without a return annotation that calls a
+later one sees its generalised scheme; only mutually recursive unannotated
+functions are monomorphic within their group, as in HM (over-rejection,
+not a hole).
+| `fixed`
+| `test/test_unify_levels_898.ml` (9 cases; the 3 hole cases are accepted on
+`0813905`)
+
 | #893
 | A call to a function declared later in the module is checked against that
 function's signature. `check_program` binds each function to a monomorphic
@@ -491,10 +511,11 @@ a function with one is pre-registered with its declared scheme, so forward
 calls to it are checked and instantiate generically. An unannotated
 function is checked before any declaration that names it, in dependency
 order (as HM checks a let-rec group), so its callers see its generalised
-scheme. Residual: mutually recursive functions without return annotations
-still share a monomorphic placeholder, reconciled against each one's
-inferred scheme after its body is checked; that is sound only once #898
-(unify does not lower type-variable levels) is fixed.
+scheme. Mutually recursive functions without return annotations share a
+monomorphic placeholder within their group, reconciled against each one's
+inferred scheme; with #898's level adjustment the group is not generalised
+over the placeholder's variables, so this is sound (a generic group used at
+two types is rejected, as in HM).
 | `fixed`
 | `test/test_fwd_call_893.ml` (16 cases; the 5 hole cases are accepted, or
 crash the compiler, on `0813905`)
