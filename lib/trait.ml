@@ -382,7 +382,7 @@ let find_impl (registry : trait_registry) (trait_name : string) (self_ty : ty) :
   let fresh_var () =
     let id = !Types.next_tyvar in
     Types.next_tyvar := id + 1;
-    TVar (ref (Unbound (id, 0)))
+    TVar (ref (Unbound (id, Types.fresh_level)))
   in
   find_impl_with_unify registry trait_name self_ty fresh_var
 
@@ -396,7 +396,7 @@ let find_impls_for_type (registry : trait_registry) (self_ty : ty) : trait_impl 
   let fresh_var () =
     let id = !Types.next_tyvar in
     Types.next_tyvar := id + 1;
-    TVar (ref (Unbound (id, 0)))
+    TVar (ref (Unbound (id, Types.fresh_level)))
   in
   Hashtbl.fold (fun _trait_name impls acc ->
     let matching = List.filter (fun impl ->
@@ -447,7 +447,7 @@ let check_coherence (registry : trait_registry) (trait_name : string) : unit res
     let fresh_var () =
       let id = !Types.next_tyvar in
       Types.next_tyvar := id + 1;
-      TVar (ref (Unbound (id, 0)))
+      TVar (ref (Unbound (id, Types.fresh_level)))
     in
     let rec check_pairs = function
       | [] -> Ok ()
