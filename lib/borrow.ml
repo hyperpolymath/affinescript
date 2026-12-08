@@ -1218,6 +1218,19 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
         end
       | _ -> List.map (fun _ -> None) args  (* Higher-order call, assume no ownership *)
     in
+    (* #900: pair each supplied argument with the parameter at its position.
+       The type checker accepts a partial application (fewer arguments) and
+       an over-application of a function that returns a function (more
+       arguments), so the argument count need not match. The first arguments
+       get the named function's ownership, so an `own` argument is moved
+       either way; arguments past its parameters go to the function it
+       returns, whose ownership is unknown, as for any higher-order call.
+       ([fn_sigs] is keyed by name, so a local shadowing a top-level function
+       is still checked against that function's ownership; pre-existing.) *)
+    let param_ownerships =
+      List.mapi (fun i _ ->
+        match List.nth_opt param_ownerships i with Some o -> o | None -> None) args
+    in
     (* The callee's return-borrow summary: argument indices whose borrow
        flows out through the result.  Empty for value-returning and for
        higher-order/unknown callees — so nothing below changes for them,

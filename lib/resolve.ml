@@ -605,8 +605,20 @@ let lookup_source_scheme
     type's structure — e.g. read an imported struct's fields. The destination
     key uses [bound_name], which may be an alias, and replaces any existing
     definition. Non-type symbols and missing definitions leave it unchanged. *)
+(** #900: a function's declared arity (recorded by the source module under
+    [Typecheck.arity_def_key]) travels with it, so an importer holds `f()` to
+    it. Non-function symbols leave [dest_name_types] unchanged. *)
+let import_arity_def ~dest_name_types ~source_name_types
+    (sym : Symbol.symbol) (bound_name : string) : unit =
+  if sym.Symbol.sym_kind = Symbol.SKFunction then
+    Option.iter (fun sc ->
+      Hashtbl.replace dest_name_types (Typecheck.arity_def_key bound_name) sc)
+      (Hashtbl.find_opt source_name_types
+         (Typecheck.arity_def_key sym.Symbol.sym_name))
+
 let import_type_def ~dest_name_types ~source_name_types
     (sym : Symbol.symbol) (bound_name : string) : unit =
+  import_arity_def ~dest_name_types ~source_name_types sym bound_name;
   if sym.Symbol.sym_kind = Symbol.SKType then
     Option.iter (fun sc ->
       Hashtbl.replace dest_name_types (Typecheck.type_def_key bound_name) sc)
@@ -861,7 +873,11 @@ and resolve_imports_with_loader
                        ) (lookup_source_scheme
                             mod_type_ctx.Typecheck.var_types
                             mod_type_ctx.Typecheck.name_types
-                            sym)
+                            sym);
+                       import_arity_def
+                         ~dest_name_types:type_ctx.Typecheck.name_types
+                         ~source_name_types:mod_type_ctx.Typecheck.name_types
+                         sym sym.Symbol.sym_name
                      | _ -> ()
                    ) mod_symbols.all_symbols;
                    Ok ())

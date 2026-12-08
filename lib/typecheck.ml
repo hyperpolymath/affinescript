@@ -269,6 +269,14 @@ let rec strip_spans = function ExprSpan (e, _) -> strip_spans e | e -> e
     by [check_program]. *)
 let let_var_rhs_types : (Span.t, ty) Hashtbl.t = Hashtbl.create 64
 
+(** #900: the scheme each top-level function name is bound to, with its
+    declared parameter count. A zero-argument call [f()] whose callee is still
+    bound to that scheme (not shadowed by a local) calls the declared
+    function, so it must declare no parameters: a declared [()] parameter is
+    passed explicitly, [f(())]. Every later pass (borrow, interpreter,
+    codegen) pairs arguments with the declared parameters. *)
+let top_fn_arity : (string, scheme * int) Hashtbl.t = Hashtbl.create 64
+
 let note_let_var_rhs (rhs : expr) (ty : ty) : unit =
   match strip_spans rhs with
   | ExprVar id -> Hashtbl.replace let_var_rhs_types id.span ty
@@ -1212,10 +1220,25 @@ let rec synth (ctx : context) (expr : expr) : ty result =
            yield [T]. Curried/partial application never reaches this branch
            with [args = []] (it always carries a non-empty arg list at the
            [ExprApp] site), so peeling a single unit arrow here is sound. *)
-        begin match repr fn_ty with
-          | TArrow (param_ty, _q, ret_ty, _eff)
-            when repr param_ty = ty_unit -> Ok ret_ty
-          | _ -> locate_call (apply_args ctx fn_ty args)
+        (* #900: a declared function with parameters is not called with none;
+           its unit parameter is passed explicitly. *)
+        let declared_arity = match fn_expr with
+          | ExprVar { name; _ } ->
+            (match Hashtbl.find_opt top_fn_arity name,
+                   Hashtbl.find_opt ctx.name_types name with
+             | Some (sc, n), Some cur when sc == cur -> Some (name, n)
+             | _ -> None)
+          | _ -> None
+        in
+        begin match declared_arity with
+        | Some (name, n) when n > 0 ->
+          Error (ArityMismatch { name; expected = n; got = 0 })
+        | _ ->
+          begin match repr fn_ty with
+            | TArrow (param_ty, _q, ret_ty, _eff)
+              when repr param_ty = ty_unit -> Ok ret_ty
+            | _ -> locate_call (apply_args ctx fn_ty args)
+          end
         end
       | _ -> locate_call (apply_args ctx fn_ty args)
     end
@@ -2382,7 +2405,7 @@ let register_builtins (ctx : context) : unit =
     an explicit effect row return [EffectNotDeclared]. Annotation lowering
     can raise [Module_resolution_error] or [Effect_validation_error].
     An error may leave partially updated context state. *)
-let check_fn_decl ?(owner = false) (ctx : context) (fd : fn_decl) : unit result =
+let check_fn_decl ?(owner = false) ?(top = false) (ctx : context) (fd : fn_decl) : unit result =
   (* #135 slice 7: register the explicit `<T>` type parameters as fresh,
      generalizable unification variables before lowering param/return
      types.  Without this, an uppercase param like `x: T` lowered to a
@@ -2436,6 +2459,8 @@ let check_fn_decl ?(owner = false) (ctx : context) (fd : fn_decl) : unit result 
     exit_level ctx;
     let sc = generalize ctx fn_ty in
     bind_scheme ctx fd.fd_name.name sc;
+    if top then
+      Hashtbl.replace top_fn_arity fd.fd_name.name (sc, List.length fd.fd_params);
     restore_tp ();
     Ok ()
   end
@@ -2471,6 +2496,11 @@ let check_fn_decl ?(owner = false) (ctx : context) (fd : fn_decl) : unit result 
   ) param_tys fd.fd_params ret_ty in
   (* Bind the function name (allows recursion) *)
   bind_var ctx fd.fd_name.name fn_ty;
+  (* #900: the body sees this binding, so a recursive [f()] is held to the
+     declared arity too. *)
+  (if top then match Hashtbl.find_opt ctx.name_types fd.fd_name.name with
+     | Some sc -> Hashtbl.replace top_fn_arity fd.fd_name.name (sc, List.length fd.fd_params)
+     | None -> ());
   (* Everything the body binds — parameters and block-local `let`s — is
      scoped to it. Only parameters used to be restored, so a local
      `let node = ...` overwrote the module-level `node` in [name_types],
@@ -2537,6 +2567,8 @@ let check_fn_decl ?(owner = false) (ctx : context) (fd : fn_decl) : unit result 
     | None -> Ok ()
   in
   bind_scheme ctx fd.fd_name.name sc;
+  if top then
+    Hashtbl.replace top_fn_arity fd.fd_name.name (sc, List.length fd.fd_params);
   restore_tp ();
   Ok ()
 
@@ -2544,6 +2576,20 @@ let check_fn_decl ?(owner = false) (ctx : context) (fd : fn_decl) : unit result 
     of its type [name], so importers can name the type with its structure
     (an imported struct's fields; imports otherwise carry only value
     schemes). The NUL byte keeps it disjoint from every identifier. *)
+(** #900: reserved [name_types] key under which a module exports the declared
+    parameter count of its top-level function [name], so an importer holds
+    [f()] to the same arity rule (see [top_fn_arity]). The count is the
+    scheme body [TCon "<n>"]; arity cannot be read off the arrows, since a
+    zero-parameter function may return a function. *)
+let arity_def_key (name : string) : string = "\000arity:" ^ name
+
+let name_of_arity_key (key : string) : string option =
+  let pfx = "\000arity:" in
+  let n = String.length pfx in
+  if String.length key > n && String.sub key 0 n = pfx
+  then Some (String.sub key n (String.length key - n))
+  else None
+
 let type_def_key (name : string) : string = "\000type:" ^ name
 
 (** Extract the non-empty type name from a [type_def_key] key, or [None]
@@ -2663,7 +2709,7 @@ let register_effect_decl (ctx : context) (ed : effect_decl) : unit result =
 let check_decl (ctx : context) (decl : top_level) : (unit, type_error) Result.t =
   match decl with
   | TopFn fd ->
-    check_fn_decl ~owner:true ctx fd
+    check_fn_decl ~owner:true ~top:true ctx fd
   | TopType td ->
     register_type_decl ctx td
   | TopEffect ed ->
@@ -2877,6 +2923,7 @@ let check_program ?(import_types : (string, scheme) Hashtbl.t option)
   statement_calls := [];
   Hashtbl.reset forward_placeholders;
   Hashtbl.reset let_var_rhs_types;
+  Hashtbl.reset top_fn_arity;
   let ctx = create_context symbols in
   register_builtins ctx;
   (* ADR-014 / #228: record `use Mod;` qualifiers so qualified type/effect
@@ -2901,9 +2948,22 @@ let check_program ?(import_types : (string, scheme) Hashtbl.t option)
            the forward pass below, replace it. *)
         Hashtbl.replace ctx.type_env ty_name sc.sc_body
       | None ->
-        Hashtbl.replace ctx.name_types name sc;
-        record_type_arities ctx sc.sc_body) tbl
+        if name_of_arity_key name <> None then
+          Hashtbl.replace ctx.name_types name sc  (* re-exported as is *)
+        else begin
+          Hashtbl.replace ctx.name_types name sc;
+          record_type_arities ctx sc.sc_body
+        end) tbl
   ) import_types;
+  (* #900: an imported function keeps its declared arity, tied to the scheme
+     just installed under its name (an alias imports both under the alias). *)
+  Hashtbl.iter (fun key sc ->
+    match name_of_arity_key key, sc.sc_body with
+    | Some fname, TCon n ->
+      (match int_of_string_opt n, Hashtbl.find_opt ctx.name_types fname with
+       | Some n, Some fsc -> Hashtbl.replace top_fn_arity fname (fsc, n)
+       | _ -> ())
+    | _ -> ()) ctx.name_types;
   (* Forward pass: register all types, effects, traits, impls, and
      function signatures so that mutually recursive declarations resolve. *)
   let* () = List.fold_left (fun acc decl ->
@@ -2919,6 +2979,9 @@ let check_program ?(import_types : (string, scheme) Hashtbl.t option)
          in the second pass below; only one without gets reconciled later. *)
       if fd.fd_ret_ty = None && fd.fd_body <> FnExtern then
         Hashtbl.replace forward_placeholders fd.fd_name.name fn_ty;
+      (match Hashtbl.find_opt ctx.name_types fd.fd_name.name with
+       | Some sc -> Hashtbl.replace top_fn_arity fd.fd_name.name (sc, List.length fd.fd_params)
+       | None -> ());
       Ok ()
     | TopTrait td ->
       (* Register trait definition in the trait registry so that
@@ -2941,14 +3004,14 @@ let check_program ?(import_types : (string, scheme) Hashtbl.t option)
   let* () = List.fold_left (fun acc decl ->
     let* () = acc in
     match decl with
-    | TopFn fd when fd.fd_body = FnExtern -> check_fn_decl ctx fd
+    | TopFn fd when fd.fd_body = FnExtern -> check_fn_decl ~top:true ctx fd
     | TopFn fd when fd.fd_ret_ty <> None ->
       (* #893: a function whose signature is fully annotated is registered
          with its real, generalised scheme before any body is checked, as an
          extern is: a forward call instantiates it like a backward call
          (polymorphic, with its parameter quantities). The body is checked
          in the check pass and rebinds the same scheme. *)
-      check_fn_decl ctx { fd with fd_body = FnExtern }
+      check_fn_decl ~top:true ctx { fd with fd_body = FnExtern }
     | _ -> Ok ()
   ) (Ok ()) prog.prog_decls in
   (* #559: trait coherence — now that every impl is registered, reject
@@ -3026,6 +3089,11 @@ let check_program ?(import_types : (string, scheme) Hashtbl.t option)
       (* ADR-016 / #234 S2b: build the per-call-site effect side-table
          on the fully-checked program. Built, not yet consumed. *)
       populate_call_effects ctx prog;
+      (* #900: export each top-level function's declared arity. *)
+      Hashtbl.iter (fun name (_, n) ->
+        Hashtbl.replace ctx.name_types (arity_def_key name)
+          { sc_tyvars = []; sc_effvars = []; sc_rowvars = [];
+            sc_body = TCon (string_of_int n) }) top_fn_arity;
       Ok ctx
     | Error (qerr, span) ->
       Error (QuantityError (qerr, span))
