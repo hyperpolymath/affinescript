@@ -4,7 +4,7 @@
 // Freshness stamp — a real main-ancestor commit (survives squash-merge); advance
 // it (and --reseal) in any change that touches a soundness path. See "Keeping
 // this honest" and tools/check-soundness-ledger.sh (property 4).
-:ground-truth-sha: 4d7fdf9
+:ground-truth-sha: 4c8b10b
 :ground-truth-date: 2026-12-08
 :stamp-verified-by: tools/check-soundness-ledger.sh
 :toc: macro
@@ -473,12 +473,13 @@ A (row #880). Not covered: extern `ref` parameters (read-only by contract,
 trusted base); a move through a pattern match. Because such a callee cannot
 consume its `ref` parameter, a bare variable passed to one is a certified
 non-consuming read: `lib/quantity.ml` counts it as zero uses (grade 0, #884's
-peek-safe), so a `@linear` value can be read and then consumed. An extern
+peek-safe), so a `@linear` value can be read and then consumed. A runtime
+read of an erased parameter still fails the quantity check. An extern
 callee (no body) and a call through a local are not certified.
 | `partial`
 | `test/test_ref_param_move_888.ml` (12 cases; the 6 hole cases are accepted
-on `4c9ab4a`); `test/test_ref_grade0.ml` (7 cases: grade 0, and the count,
-certificate and liveness conditions)
+on `4c9ab4a`); `test/test_ref_grade0.ml` (10 cases covering grade 0,
+quantity constraints, lexical scope and callee certification)
 
 | #898
 | Let-generalisation does not quantify over a type variable that a binder in

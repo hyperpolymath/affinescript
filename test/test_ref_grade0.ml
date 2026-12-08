@@ -60,6 +60,15 @@ let tests = [
     expect_passed "peek twice"
       (prog ("fn main() -> Int { " ^ q
              ^ " let a = read_x(q); let b = read_x(q); a + b + consume(q) }")));
+  Alcotest.test_case "a let initializer can call the reader it shadows" `Quick (fun () ->
+    expect_passed "initializer"
+      (prog ("fn main() -> Int { " ^ q ^ " let read_x = read_x(q); read_x + consume(q) }")));
+  Alcotest.test_case "a nested block does not shadow a later reader call" `Quick (fun () ->
+    expect_quantity "read only after block"
+      (prog ("fn main() -> Int { " ^ q ^ " let k = { let read_x = 0; read_x }; k + read_x(q) }")));
+  Alcotest.test_case "reading through ref still uses an erased parameter at runtime" `Quick
+    (fun () -> expect_quantity "erased read"
+      (prog "fn erased_read(@erased p: Point) -> Int { read_x(p) }"));
   (* ---- the three conditions still hold ---- *)
   Alcotest.test_case "QTT count: a value only read is unused" `Quick (fun () ->
     expect_quantity "peek only"
