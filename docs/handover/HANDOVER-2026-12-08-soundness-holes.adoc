@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: MPL-2.0
+// SPDX-FileCopyrightText: 2026 Jonathan D.A. Jewell (hyperpolymath)
+= Handover 2026-12-08: soundness holes (ISO-1, #880/#888, #893, #898, #900, #903)
+:toc: macro
+
+Session `session_01J4QvDhCactFdCNXcG9XYE4`, on the owner's "holes first" ruling. The
+authoritative hole status is link:../SOUNDNESS.adoc[SOUNDNESS.adoc]. This note says what
+landed, what is open and what the next session needs to know.
+
+toc::[]
+
+== Merged
+
+[cols="1,1,4",options="header"]
+|===
+| PR | Issue | What changed
+
+| #902 | #900 | `f()` calls only zero-parameter functions (arity rule, owner option A). Borrow pairs arguments with ownership by position (partial and over-application included).
+| #894 | #893 | Forward calls are checked against the callee's signature. Annotated functions are pre-registered with their declared scheme; unannotated callees are checked in dependency order.
+| #895 | #880 | Copy marker: `extern type X: copy`, structural Copy, `where T: Copy` (A1).
+| #905 | #903 | A thunk `() -> T` (`Types.TNullary`) is distinct from a unit-argument function `(()) -> T`. Builtins keep their unit parameter (variant A): `time_now(())` and so on.
+| #899 | #898 | Unify lowers type-variable levels on bind (Rémy); let-generalisation no longer quantifies over variables still in scope.
+| #896 | #880/#888 | Option A: a "consumes parameter i" summary (least fixpoint); by-value, aggregate and field moves.
+|===
+
+== Open
+
+* *#897*: grade 0 for certified `ref` arguments (#884 peek-safe). CI green, mergeable, awaiting review.
+* *#901*: core-WASM cannot compile a call to a later-declared function (`UnboundVariable`). It fails loudly; no fix yet.
+* Residuals named in SOUNDNESS.adoc: the borrow checker resolves callees by name (`fn_sigs`), so local closures get no ownership enforcement, and a local that shadows a top-level function inherits that function's ownership. Cross-module calls are treated as externs.
+
+== Owner actions
+
+. Review and merge #897.
+. Delete the stray branch `claude/consumes-summary-a`. It was re-created by a redundant push just after #896 merged. The session's proxy refused the delete.
+. Consider a CI check that builds `lib/` with warning 8 enabled, at least for matches over `Types.ty`. `lib/dune` demotes warning 8, so a new type constructor merges cleanly and fails at runtime with `Match_failure`. This happened when #905's `TNullary` met #899's `lower_ty`; it was caught and fixed before push.
+
+== Working notes for the next session
+
+* Validation used for every change:
+** `dune test --force`;
+** `tools/run_codegen_{wasm,deno,bun}_tests.sh`;
+** a full-output `affinescript check` sweep over the 591 tracked `.affine` files, compared with main;
+** `tools/check-soundness-ledger.sh` and `tools/ci/governance-standalone.sh`.
+* After any merge to main, advance `:ground-truth-sha:` in SOUNDNESS.adoc and run `--reseal`. The ledger gate fails a branch when main moves a soundness path under it.
+* The res-to-affine walker suite needs the git-ignored tree-sitter grammar (`just install-grammar`). A fresh worktree fails those 32 tests until it is built.
+* The `CI/gate` job reports `failure` whenever a superseded run's jobs are cancelled by a newer push. Read its `CI job results:` line before treating it as a real failure.
