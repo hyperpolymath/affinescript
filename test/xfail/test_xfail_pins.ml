@@ -76,25 +76,6 @@ let test_resume_nontail_xfail () =
     raise
       (Xfail ("non-tail resume returned " ^ Value.show_value other ^ ", not 105"))
 
-(* ---- xfail pin: #903 — a unit-parameter function passes as a thunk ------
-   `fn f(u: ()) -> Int` has the same type as a `() -> Int` thunk, so `g(f)`
-   type-checks and `k()` then calls `f` with no argument. Desired: `g(f)` is a
-   type error (owner ruling: `(()) -> T` is distinct from `() -> T`). *)
-let test_unit_param_as_thunk_xfail () =
-  let path = fixture "unit_param_as_thunk.affine" in
-  let prog = parse path in
-  let loader = Module_loader.create (Module_loader.default_config ()) in
-  match Resolve.resolve_program_with_loader prog loader with
-  | Error (e, _) -> failwith ("resolve: " ^ Resolve.show_resolve_error e)
-  | Ok (rctx, tctx) -> (
-    match
-      Typecheck.check_program ~import_types:tctx.Typecheck.name_types
-        rctx.symbols prog
-    with
-    | Error _ -> () (* desired: rejected -> XPASS, the hole is fixed *)
-    | Ok _ ->
-      raise (Xfail "g(f) type-checks: a unit-parameter fn passes as a thunk"))
-
 (* ---- fence: #555-stub / #624 — Lean backend fails loud on `return` ---------
    Fixed: `codegen_lean` now returns Error on an early `return` (the
    fn_body_contains_return fence) instead of silently lowering to `:= ()`. This
@@ -113,9 +94,7 @@ let test_stub_backend_return_fenced () =
 
 let pins =
   [ ("test_resume_nontail_xfail",
-     "#555/#623 interp non-tail resume -> 5 not 105", test_resume_nontail_xfail);
-    ("test_unit_param_as_thunk_xfail",
-     "#903 unit-parameter fn passes as a () -> T thunk", test_unit_param_as_thunk_xfail) ]
+     "#555/#623 interp non-tail resume -> 5 not 105", test_resume_nontail_xfail) ]
 
 let fences =
   [ ("test_stub_backend_return_fenced",

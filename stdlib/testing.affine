@@ -292,9 +292,9 @@ type BenchResult = {
 }
 
 /// Benchmark a function by running it for the given number of iterations.
-/// Returns timing statistics using the time_now() builtin.
+/// Returns timing statistics using the time_now(()) builtin.
 pub fn bench(f: () -> (), iterations: Int) -> BenchResult {
-  let start = time_now();
+  let start = time_now(());
 
   let mut i = 0;
   while i < iterations {
@@ -302,7 +302,7 @@ pub fn bench(f: () -> (), iterations: Int) -> BenchResult {
     i = i + 1;
   }
 
-  let tot = time_now() - start;
+  let tot = time_now(()) - start;
   #{
     iterations: iterations,
     total_time: tot,

@@ -48,6 +48,7 @@ let () =
       ("option A: the consumes-parameter summary (#880)", Test_consumes_summary.tests);
       ("grade 0 for certified ref arguments (#884 peek-safe)", Test_ref_grade0.tests);
       ("f() calls only zero-parameter functions (#900)", Test_unit_arity_900.tests);
+      ("a thunk is not a unit-argument function (#903)", Test_thunk_split_903.tests);
       ("no move out of a ref parameter (#888)", Test_ref_param_move_888.tests);
       ("Unicode strings / UTF-8 octets, cross-backend", Test_unicode_octets.tests);
       ("V1 reference surface withdrawn (ADR-028 option E, #553)", Test_v1_surface.tests);
