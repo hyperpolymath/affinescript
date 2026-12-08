@@ -46,6 +46,7 @@ let () =
       ("forward calls are checked against the signature (#893)", Test_fwd_call_893.tests);
       ("Copy: structural, extern copy marker, where T: Copy (A1)", Test_copy_marker.tests);
       ("f() calls only zero-parameter functions (#900)", Test_unit_arity_900.tests);
+      ("a thunk is not a unit-argument function (#903)", Test_thunk_split_903.tests);
       ("no move out of a ref parameter (#888)", Test_ref_param_move_888.tests);
       ("Unicode strings / UTF-8 octets, cross-backend", Test_unicode_octets.tests);
       ("V1 reference surface withdrawn (ADR-028 option E, #553)", Test_v1_surface.tests);

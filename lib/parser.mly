@@ -20,6 +20,13 @@ let mk_span startpos endpos =
 let mk_ident name startpos endpos =
   { name; span = mk_span startpos endpos }
 
+(* #903: in a function type, a `()` parameter is one unit argument, `Unit`;
+   only an empty parameter list, `fn() -> T` or `() -> T`, is a thunk. *)
+let unit_params startpos endpos params =
+  List.map (function
+    | TyTuple [] -> TyCon (mk_ident "Unit" startpos endpos)
+    | p -> p) params
+
 (* issue #122 v2: inherent-impl support. The old grammar pre-committed to
    `impl_trait_ref? self_ty` where both alternatives start with an ident,
    so `impl Counter {` (inherent) was a parse error at `{`. The rule now
@@ -555,7 +562,12 @@ type_expr_arrow:
 
 type_expr_primary:
   | LPAREN RPAREN { TyTuple [] }
-  | LPAREN ty = type_expr RPAREN { ty }
+  /* Experiment (#900 residual ruling): `(())` is the unit type written so
+     that `(()) -> T` (one unit argument) differs from `() -> T` (a thunk). */
+  | LPAREN ty = type_expr RPAREN
+    { match ty with
+      | TyTuple [] -> TyCon (mk_ident "Unit" $startpos $endpos)
+      | _ -> ty }
   | LPAREN ty = type_expr COMMA tys = separated_nonempty_list(COMMA, type_expr) RPAREN
     { TyTuple (ty :: tys) }
   | UNDERSCORE { TyHole }
@@ -604,7 +616,7 @@ type_expr_primary:
     ret = type_expr_arrow
     { match params with
       | [] -> TyArrow (TyTuple [], None, ret, None)
-      | _  -> List.fold_right (fun p acc -> TyArrow (p, None, acc, None)) params ret }
+      | _  -> List.fold_right (fun p acc -> TyArrow (p, None, acc, None)) (unit_params $startpos $endpos params) ret }
   /* #547: slash-effect-row form for fn-type, single + braced. Mirrors
      the `MINUS LBRACE ... ARROW` variant immediately below it. The
      effect attaches to the innermost arrow (the one whose result is
@@ -615,7 +627,7 @@ type_expr_primary:
       match params with
       | [] -> TyArrow (TyTuple [], None, ret, Some eff)
       | _ ->
-        let rev_params = List.rev params in
+        let rev_params = List.rev (unit_params $startpos $endpos params) in
         (match rev_params with
          | [] -> assert false
          | last :: earlier_rev ->
@@ -629,7 +641,7 @@ type_expr_primary:
     { match params with
       | [] -> TyArrow (TyTuple [], None, ret, Some single)
       | _ ->
-        let rev_params = List.rev params in
+        let rev_params = List.rev (unit_params $startpos $endpos params) in
         (match rev_params with
          | [] -> assert false
          | last :: earlier_rev ->
@@ -657,7 +669,7 @@ type_expr_primary:
       | [] -> TyArrow (TyTuple [], None, ret, Some eff)
       | _ ->
         (* Attach eff to the innermost arrow (the one whose result is ret). *)
-        let rev_params = List.rev params in
+        let rev_params = List.rev (unit_params $startpos $endpos params) in
         (match rev_params with
          | [] -> assert false
          | last :: earlier_rev ->

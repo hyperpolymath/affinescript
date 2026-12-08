@@ -96,6 +96,9 @@ let register_trait (registry : trait_registry) (trait_decl : trait_decl) : unit 
               ) args in
               TApp (TCon name, arg_tys)
             | TyTuple tes -> TTuple (List.map lower_simple tes)
+            | TyArrow (TyTuple [], _q, b, _eff) ->
+              (* #903: `() -> T` is a thunk, not a unit argument. *)
+              TArrow (TNullary, QOmega, lower_simple b, EPure)
             | TyArrow (a, _q, b, _eff) ->
               TArrow (lower_simple a, QOmega, lower_simple b, EPure)
             | TyOwn te' -> TOwn (lower_simple te')
@@ -141,6 +144,9 @@ let register_trait (registry : trait_registry) (trait_decl : trait_decl) : unit 
               ) args in
               TApp (TCon name, arg_tys)
             | TyTuple tes -> TTuple (List.map lower_simple tes)
+            | TyArrow (TyTuple [], _q, b, _eff) ->
+              (* #903: `() -> T` is a thunk, not a unit argument. *)
+              TArrow (TNullary, QOmega, lower_simple b, EPure)
             | TyArrow (a, _q, b, _eff) ->
               TArrow (lower_simple a, QOmega, lower_simple b, EPure)
             | TyOwn te' -> TOwn (lower_simple te')
@@ -293,7 +299,7 @@ let check_impl_satisfies_trait (registry : trait_registry) (impl : trait_impl) :
     wherever a type parameter of that name exists. *)
 let rec subst_ty (subst : (string, ty) Hashtbl.t) (ty : ty) : ty =
   match Types.repr ty with
-  | TVar _ -> ty
+  | TVar _ | TNullary -> ty
   | TCon name ->
     begin match Hashtbl.find_opt subst name with
     | Some replacement -> replacement

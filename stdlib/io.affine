@@ -14,11 +14,11 @@
 //   file_exists(path)       -> Bool
 //   is_directory(path)      -> Bool
 //   getenv(name)            -> Option<String>
-//   getcwd()                -> Result<String, String>
-//   read_line()             -> Result<String, String>
+//   getcwd(())                -> Result<String, String>
+//   read_line(())             -> Result<String, String>
 //   exit(code)              -> Never
 //   show(value)             -> String
-//   time_now()              -> Float              (CPU time in seconds)
+//   time_now(())              -> Float              (CPU time in seconds)
 
 // Cross-module imports (ADR-011: explicit `use module::{...}`)
 use prelude::{ Option, Result, Some, None, Ok, Err };
@@ -243,7 +243,7 @@ pub fn read_stdin() -> Result<String, String> {
   let mut parts = [];
   let mut done = false;
   while !done {
-    match read_line() {
+    match read_line(()) {
       Ok(line) => {
         parts = parts ++ [line];
       },
@@ -258,7 +258,7 @@ pub fn read_stdin() -> Result<String, String> {
 /// Prompt user for input and return their response
 pub fn prompt(message: String) -> Result<String, String> {
   print(message);
-  read_line()
+  read_line(())
 }
 
 // ============================================================================
@@ -269,8 +269,8 @@ pub fn prompt(message: String) -> Result<String, String> {
 
 /// Measure the wall-clock time of a function call (in seconds)
 pub fn timed<T>(f: () -> T) -> (T, Float) {
-  let start = time_now();
+  let start = time_now(());
   let result = f();
-  let elapsed = time_now() - start;
+  let elapsed = time_now(()) - start;
   (result, elapsed)
 }
