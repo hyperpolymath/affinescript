@@ -4,8 +4,8 @@
 // Freshness stamp — a real main-ancestor commit (survives squash-merge); advance
 // it (and --reseal) in any change that touches a soundness path. See "Keeping
 // this honest" and tools/check-soundness-ledger.sh (property 4).
-:ground-truth-sha: 0813905
-:ground-truth-date: 2026-12-07
+:ground-truth-sha: 9d1dfcb
+:ground-truth-date: 2026-12-08
 :stamp-verified-by: tools/check-soundness-ledger.sh
 :toc: macro
 :toclevels: 2
@@ -459,6 +459,25 @@ pattern match.
 | `partial`
 | `test/test_ref_param_move_888.ml` (12 cases; the 6 hole cases are accepted
 on `4c9ab4a`)
+
+| #893
+| A call to a function declared later in the module is checked against that
+function's signature. `check_program` binds each function to a monomorphic
+placeholder for forward and mutual references; a forward call unified only
+with it, and the real scheme replaced it unchecked, so `f(1)` against a later
+`fn f(x: String)` passed `check` (a wrong arity crashed the compiler). The
+placeholder is now bound only for functions without a return annotation;
+a function with one is pre-registered with its declared scheme, so forward
+calls to it are checked and instantiate generically. An unannotated
+function is checked before any declaration that names it, in dependency
+order (as HM checks a let-rec group), so its callers see its generalised
+scheme. Residual: mutually recursive functions without return annotations
+still share a monomorphic placeholder, reconciled against each one's
+inferred scheme after its body is checked; that is sound only once #898
+(unify does not lower type-variable levels) is fixed.
+| `fixed`
+| `test/test_fwd_call_893.ml` (16 cases; the 5 hole cases are accepted, or
+crash the compiler, on `0813905`)
 
 | #903
 | A function declared with a unit parameter, `fn f(u: ()) -> Int`, has the same
