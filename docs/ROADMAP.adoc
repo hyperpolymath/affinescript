@@ -54,6 +54,8 @@ where any two disagree, CAPABILITY-MATRIX wins.
 
 == Current Status (January 2026 Baseline)
 
+NOTE: Soundness-hole status is not tracked here. See link:SOUNDNESS.adoc[SOUNDNESS.adoc]. The 2026-12-08 hole-closing round (#893, #898, #900, #903, #880/#888 option A, the Copy marker) is summarised in link:handover/HANDOVER-2026-12-08-soundness-holes.adoc[the handover note].
+
 **Overall Completion (historical baseline): 85%**
 
 === ✅ Completed Components
