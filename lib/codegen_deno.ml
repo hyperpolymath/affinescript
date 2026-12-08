@@ -2905,7 +2905,7 @@ let gen_type_decl ctx (td : type_decl) : unit =
         end
       ) variants;
       emit ctx "\n"
-  | TyStruct _ | TyAlias _ | TyExtern ->
+  | TyStruct _ | TyAlias _ | TyExtern _ ->
       (* Struct shape surfaces via {!gen_class} when an impl block exists;
          a bare struct/alias/extern type carries no runtime value. *)
       emit_line ctx (Printf.sprintf "// type %s" td.td_name.name)

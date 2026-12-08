@@ -3773,7 +3773,7 @@ let test_extern_fn_parses () =
     | _ -> None
   ) prog.prog_decls in
   let extern_types = List.filter_map (function
-    | Ast.TopType td when td.td_body = Ast.TyExtern -> Some td.td_name.name
+    | Ast.TopType ({ Ast.td_body = Ast.TyExtern _; _ } as td) -> Some td.td_name.name
     | _ -> None
   ) prog.prog_decls in
   Alcotest.(check (list string)) "extern fn parsed" ["createApplication"] extern_fns;
