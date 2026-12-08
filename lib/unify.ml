@@ -34,7 +34,7 @@ let rec occurs_in_ty (var : tyvar) (ty : ty) : bool =
       | Unbound (v, _) -> v = var
       | Link _ -> failwith "occurs_in_ty: unexpected Link after repr"
     end
-  | TCon _ -> false
+  | TCon _ | TNullary -> false
   | TApp (t, args) ->
     occurs_in_ty var t || List.exists (occurs_in_ty var) args
   | TArrow (a, _, b, eff) ->
@@ -99,7 +99,7 @@ let rec lower_ty (lev : int) (ty : ty) : unit =
       | Unbound (v, l) when l > lev -> r := Unbound (v, lev)
       | _ -> ()
     end
-  | TCon _ -> ()
+  | TCon _ | TNullary -> ()
   | TApp (t, args) -> lower_ty lev t; List.iter (lower_ty lev) args
   | TArrow (a, _, b, e) -> lower_ty lev a; lower_ty lev b; lower_eff lev e
   | TTuple tys -> List.iter (lower_ty lev) tys
@@ -178,6 +178,9 @@ let rec unify (t1 : ty) (t2 : ty) : unit result =
   (* Same constructor *)
   | (TCon c1, TCon c2) when c1 = c2 ->
     Ok ()
+
+  (* #903: thunk parameters *)
+  | (TNullary, TNullary) -> Ok ()
 
   (* Type application *)
   | (TApp (t1, args1), TApp (t2, args2))

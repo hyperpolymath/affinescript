@@ -66,4 +66,9 @@ let tests = [
     expect_passed "one type"
       "module P;\nfn main() -> Int {\n  let f = |y| {\n\
        \    let g = |z| { if true { y } else { z } };\n    g(1)\n  };\n  f(5)\n}\n");
+  Alcotest.test_case "control: a thunk passed through a generic function" `Quick (fun () ->
+    (* level lowering walks the thunk's parameter type (#903 TNullary) *)
+    expect_passed "generic thunk"
+      "module P;\nfn id<T>(x: T) -> T { x }\n\
+       fn main() -> Int { let k = id(fn() => 5); k() }\n");
 ]
