@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MPL-2.0
+// #900: a declared `()` parameter is passed explicitly, `f(())`; a
+// `() -> T` thunk (a zero-parameter lambda) is invoked as `k()`. Before the
+// arity rule, `f()` against `fn f(u: ())` compiled to a module that does not
+// validate (the call pushed no argument for the declared parameter).
+fn f(u: ()) -> Int { 7 }
+fn g(k: () -> Int) -> Int { k() }
+pub fn main() -> Int {
+  f(()) + g(fn() => 5)
+}
