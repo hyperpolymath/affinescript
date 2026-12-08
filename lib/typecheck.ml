@@ -825,7 +825,7 @@ and lower_effect_expr (ctx : context) (ee : effect_expr) : eff =
 (** {1 Binary/unary operator typing} *)
 
 (** Return the type of a binary operator given its operand types. *)
-let type_of_binop (op : binary_op) : ty * ty * ty =
+let type_of_binop ?(level = Types.fresh_level) (op : binary_op) : ty * ty * ty =
   match op with
   (* Arithmetic: Int -> Int -> Int *)
   | OpAdd | OpSub | OpMul | OpDiv | OpMod ->
@@ -835,7 +835,7 @@ let type_of_binop (op : binary_op) : ty * ty * ty =
     (ty_int, ty_int, ty_bool)
   (* Equality: polymorphic, but we approximate as 'a -> 'a -> Bool *)
   | OpEq | OpNe ->
-    let tv = fresh_tyvar 0 in
+    let tv = fresh_tyvar level in
     (tv, tv, ty_bool)
   (* Logical: Bool -> Bool -> Bool *)
   | OpAnd | OpOr ->
@@ -846,7 +846,7 @@ let type_of_binop (op : binary_op) : ty * ty * ty =
   | OpConcat ->
     (ty_string, ty_string, ty_string)
 
-let type_of_unop (op : unary_op) : ty * ty =
+let type_of_unop ?(level = Types.fresh_level) (op : unary_op) : ty * ty =
   match op with
   | OpNeg -> (ty_int, ty_int)
   | OpNot -> (ty_bool, ty_bool)
@@ -854,10 +854,10 @@ let type_of_unop (op : unary_op) : ty * ty =
   | OpRef | OpMutRef ->
     (* `&mut e` types exactly like `&e` — a reference. Exclusivity is a
        static borrow-checker property only (CORE-01 pt2 / #177). *)
-    let tv = fresh_tyvar 0 in
+    let tv = fresh_tyvar level in
     (tv, TRef tv)
   | OpDeref ->
-    let tv = fresh_tyvar 0 in
+    let tv = fresh_tyvar level in
     (TRef tv, tv)
 
 (** {1 Pattern typing} *)
@@ -1563,7 +1563,7 @@ let rec synth (ctx : context) (expr : expr) : ty result =
         float_binop_sites := concat_node :: !float_binop_sites;
         Ok ty_float
       | _ ->
-        let (lhs_ty', rhs_ty, result_ty) = type_of_binop op in
+        let (lhs_ty', rhs_ty, result_ty) = type_of_binop ~level:ctx.level op in
         let* () = unify_or_err lhs_ty lhs_ty' in
         let* () = check ctx rhs rhs_ty in
         Ok result_ty
@@ -1588,7 +1588,7 @@ let rec synth (ctx : context) (expr : expr) : ty result =
         string_rel_sites := concat_node :: !string_rel_sites;
         Ok ty_bool
       | _ ->
-        let (lhs_ty', rhs_ty, result_ty) = type_of_binop op in
+        let (lhs_ty', rhs_ty, result_ty) = type_of_binop ~level:ctx.level op in
         let* () = unify_or_err lhs_ty lhs_ty' in
         let* () = check ctx rhs rhs_ty in
         Ok result_ty
@@ -1624,7 +1624,7 @@ let rec synth (ctx : context) (expr : expr) : ty result =
             string_concat_sites := concat_node :: !string_concat_sites;
             Ok ty_string))
     end else begin
-      let (lhs_ty, rhs_ty, result_ty) = type_of_binop op in
+      let (lhs_ty, rhs_ty, result_ty) = type_of_binop ~level:ctx.level op in
       let* () = check ctx lhs lhs_ty in
       let* () = check ctx rhs rhs_ty in
       (* String-wall slice 9: `==`/`!=` are polymorphic ('a -> 'a -> Bool),
@@ -1665,7 +1665,7 @@ let rec synth (ctx : context) (expr : expr) : ty result =
         | TRef t | TMut t | TOwn t -> Ok t
         | t -> Ok t)
      | _ ->
-       let (operand_ty, result_ty) = type_of_unop op in
+       let (operand_ty, result_ty) = type_of_unop ~level:ctx.level op in
        let* () = check ctx operand operand_ty in
        Ok result_ty)
 
