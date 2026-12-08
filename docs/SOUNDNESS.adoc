@@ -4,8 +4,8 @@
 // Freshness stamp — a real main-ancestor commit (survives squash-merge); advance
 // it (and --reseal) in any change that touches a soundness path. See "Keeping
 // this honest" and tools/check-soundness-ledger.sh (property 4).
-:ground-truth-sha: 0813905
-:ground-truth-date: 2026-12-07
+:ground-truth-sha: 9d1dfcb
+:ground-truth-date: 2026-12-08
 :stamp-verified-by: tools/check-soundness-ledger.sh
 :toc: macro
 :toclevels: 2
@@ -475,7 +475,7 @@ function is `(()) -> T`, `fn(()) -> T` (also with an effect row) or
 (`time_now(())`, `read_line(())`, `getcwd(())`, `env_count(())`,
 `arg_count(())`).
 | `fixed`
-| `test/test_thunk_split_903.ml` (10 cases; the 7 non-control cases fail with
+| `test/test_thunk_split_903.ml` (11 cases; the 8 non-control cases fail with
 the #902 library)
 |===
 

@@ -104,6 +104,14 @@ let tests = [
     expect_type_error "slash single, thunk"
       "module P;\nfn h(k: fn(()) -> Int / IO) -> Int / IO { k(()) }\n\
        fn main() -> Int / IO { h(fn() => 5) }\n");
+  Alcotest.test_case "fn(()) -{E}-> T takes a unit argument" `Quick (fun () ->
+    expect_passed "effect arrow"
+      ("module P;\n" ^ f_decl ^
+       "fn h(k: fn(()) -{IO}-> Int) -> Int / {IO} { k(()) }\n\
+        fn main() -> Int / {IO} { h(f) }\n");
+    expect_type_error "effect arrow, thunk"
+      "module P;\nfn h(k: fn(()) -{IO}-> Int) -> Int / {IO} { k(()) }\n\
+       fn main() -> Int / {IO} { h(fn() => 5) }\n");
   (* ---- trait method signatures ---- *)
   Alcotest.test_case "trait method types keep () -> T and (()) -> T apart" `Quick
     (fun () ->
