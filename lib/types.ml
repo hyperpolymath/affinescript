@@ -50,6 +50,10 @@ type ty =
   | TRef of ty                       (** Immutable reference *)
   | TMut of ty                       (** Mutable reference *)
   | TOwn of ty                       (** Owned type *)
+  | TNullary                         (** The parameter of a thunk: `() -> T`,
+                                         `fn() -> T`, `fn() => e` take no
+                                         argument. Distinct from [TCon "Unit"],
+                                         the parameter of `fn f(u: ())`. (#903) *)
 [@@deriving show]
 
 (** Type variable state (for unification) *)
@@ -120,6 +124,13 @@ let reset () =
 
 (** Primitive types *)
 let ty_unit = TCon "Unit"
+
+(** Experiment (owner ruling on the #900 residual): the parameter of a thunk.
+    `() -> T`, `fn() -> T` and a zero-parameter lambda `fn() => e` take no
+    argument; their arrow's parameter is [ty_nullary], which never unifies
+    with [ty_unit]. A function declared `fn f(u: ())` takes one unit argument:
+    its type is `(()) -> T`, a [ty_unit] parameter. *)
+let ty_nullary = TNullary
 let ty_bool = TCon "Bool"
 let ty_int = TCon "Int"
 let ty_float = TCon "Float"
@@ -184,6 +195,7 @@ let rec pp_ty (fmt : Format.formatter) (ty : ty) : unit =
       | Link t -> pp_ty fmt t
     end
   | TCon c -> Format.fprintf fmt "%s" c
+  | TNullary -> Format.fprintf fmt "()"
   | TApp (t, args) ->
     Format.fprintf fmt "%a[%a]" pp_ty t pp_ty_list args
   | TArrow (a, q, b, EPure) ->
@@ -257,7 +269,7 @@ let rec subst_ty (v : tyvar) (replacement : ty) (ty : ty) : ty =
       | Unbound _ -> ty
       | Link t -> subst_ty v replacement t
     end
-  | TCon _ -> ty
+  | TCon _ | TNullary -> ty
   | TApp (t, args) ->
     TApp (subst_ty v replacement t, List.map (subst_ty v replacement) args)
   | TArrow (a, q, b, eff) ->
@@ -297,7 +309,7 @@ let rec free_tyvars (ty : ty) : TyVarSet.t =
       | Unbound (v, _) -> TyVarSet.singleton v
       | Link t -> free_tyvars t
     end
-  | TCon _ -> TyVarSet.empty
+  | TCon _ | TNullary -> TyVarSet.empty
   | TApp (t, args) ->
     List.fold_left TyVarSet.union (free_tyvars t)
       (List.map free_tyvars args)

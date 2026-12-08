@@ -502,7 +502,7 @@ let instantiate (level : int) (sc : scheme) : ty =
           end
         | Link t -> apply_subst t
       end
-    | TCon _ -> ty
+    | TCon _ | TNullary -> ty
     | TApp (t, args) ->
       TApp (apply_subst t, List.map apply_subst args)
     | TArrow (a, q, b, e) ->
@@ -544,7 +544,7 @@ let generalize (ctx : context) (ty : ty) : scheme =
         | Unbound _ -> ()
         | Link t -> collect t
       end
-    | TCon _ -> ()
+    | TCon _ | TNullary -> ()
     | TApp (t, args) ->
       collect t; List.iter collect args
     | TArrow (a, _, b, _) ->
@@ -587,6 +587,7 @@ let rec infer_kind (ctx : context) (ty : ty) : kind result =
       | Unbound (_, _) -> Ok KType
       | Link t -> infer_kind ctx t
     end
+  | TNullary -> Ok KType
   | TCon name ->
     begin match name with
       | "Array" | "Option" | "List" | "Vec" | "Cmd" | "Ref" -> Ok (KArrow (KType, KType))
@@ -676,7 +677,10 @@ let rec lower_type_expr (ctx : context) (te : type_expr) : ty =
     ) args in
     TApp (head, arg_tys)
   | TyArrow (a, q_opt, b, eff_opt) ->
-    let a' = lower_type_expr ctx a in
+    (* Experiment: `() -> T` is a thunk; `(()) -> T` takes a unit argument. *)
+    let a' = match a with
+      | TyTuple [] -> Types.ty_nullary
+      | _ -> lower_type_expr ctx a in
     let b' = lower_type_expr ctx b in
     let q = match q_opt with
       | Some q -> lower_quantity q
@@ -1181,7 +1185,7 @@ let rec synth (ctx : context) (expr : expr) : ty result =
        form). Typing it as the bare `T` made it impossible to pass a thunk
        to a `() -> T` parameter. *)
     let param_qty_pairs =
-      if elam_params = [] then [ (Types.QOmega, ty_unit) ] else param_qty_pairs in
+      if elam_params = [] then [ (Types.QOmega, Types.ty_nullary) ] else param_qty_pairs in
     let ty = List.fold_right (fun (q, param_ty) acc ->
       TArrow (param_ty, q, acc, eff)
     ) param_qty_pairs body_ty in
@@ -1231,7 +1235,7 @@ let rec synth (ctx : context) (expr : expr) : ty result =
         | _ ->
           begin match repr fn_ty with
             | TArrow (param_ty, _q, ret_ty, _eff)
-              when repr param_ty = ty_unit -> Ok ret_ty
+              when repr param_ty = Types.ty_nullary -> Ok ret_ty
             | _ -> locate_call (apply_args ctx fn_ty args)
           end
         end
@@ -1900,7 +1904,7 @@ and check (ctx : context) (expr : expr) (expected : ty) : unit result =
       if elam_params = [] then
         match repr expected with
         | TArrow (param_ty, _, ret, _) ->
-          let* () = unify_or_err param_ty ty_unit in
+          let* () = unify_or_err param_ty Types.ty_nullary in
           Ok ret
         | _ -> Ok expected
       else
@@ -2388,7 +2392,7 @@ let register_builtins (ctx : context) : unit =
   bind_var ctx "cmd_none"
     (TApp (TCon "Cmd", [cmd_tv]));
   bind_var ctx "cmd_perform"
-    (TArrow (TArrow (ty_unit, QOmega, ty_unit, ESingleton "IO"),
+    (TArrow (TArrow (Types.ty_nullary, QOmega, ty_unit, ESingleton "IO"),
              QOmega,
              TApp (TCon "Cmd", [cmd_tv2]),
              EPure))
@@ -2878,7 +2882,7 @@ let rec record_type_arities (ctx : context) (ty : ty) : unit =
   | TRecord row | TVariant row -> go_row row
   | TForall (_, _, body) | TExists (_, _, body) -> go body
   | TRef t | TMut t | TOwn t -> go t
-  | TVar _ | TCon _ -> ()
+  | TVar _ | TCon _ | TNullary -> ()
 
 (** Check declarations, trait coherence and quantities in a fresh context.
     [import_types] supplies value schemes and definitions keyed by
