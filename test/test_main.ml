@@ -43,6 +43,7 @@ let () =
       ("Bun integer block scope", Test_int_scope_bun.tests);
       ("mut parameter write-through or loud failure (#848)", Test_mut_param_848.tests);
       ("let of a non-Copy value is a move (#880 ISO-1)", Test_let_move_880.tests);
+      ("f() calls only zero-parameter functions (#900)", Test_unit_arity_900.tests);
       ("no move out of a ref parameter (#888)", Test_ref_param_move_888.tests);
       ("Unicode strings / UTF-8 octets, cross-backend", Test_unicode_octets.tests);
       ("V1 reference surface withdrawn (ADR-028 option E, #553)", Test_v1_surface.tests);

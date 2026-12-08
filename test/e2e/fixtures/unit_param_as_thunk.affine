@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: MPL-2.0
+// #903: a function declared with a unit parameter must not pass as a
+// `() -> T` thunk. `g(f)` should be a type error; today it type-checks and
+// `k()` then calls `f` with no argument (interpreter: "Argument count
+// mismatch"). Pinned by test_unit_param_as_thunk_xfail.
+module P;
+fn f(u: ()) -> Int { 7 }
+fn g(k: () -> Int) -> Int { k() }
+fn main() -> Int { g(f) }
