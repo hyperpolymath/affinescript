@@ -4,8 +4,8 @@
 // Freshness stamp — a real main-ancestor commit (survives squash-merge); advance
 // it (and --reseal) in any change that touches a soundness path. See "Keeping
 // this honest" and tools/check-soundness-ledger.sh (property 4).
-:ground-truth-sha: 0813905
-:ground-truth-date: 2026-12-07
+:ground-truth-sha: 9d1dfcb
+:ground-truth-date: 2026-12-08
 :stamp-verified-by: tools/check-soundness-ledger.sh
 :toc: macro
 :toclevels: 2
@@ -493,6 +493,19 @@ inferred scheme after its body is checked; that is sound only once #898
 | `fixed`
 | `test/test_fwd_call_893.ml` (16 cases; the 5 hole cases are accepted, or
 crash the compiler, on `0813905`)
+
+| #903
+| A function declared with a unit parameter, `fn f(u: ()) -> Int`, has the same
+type as a `() -> Int` thunk, so `g(f)` with `fn g(k: () -> Int) -> Int { k() }`
+type-checks and `k()` then calls `f` with no argument: the interpreter fails
+with "Argument count mismatch" (core wasm refuses at compile time,
+`UnboundVariable f`). The #900 arity rule rejects `f()` against a declared `()`
+parameter but not this indirect call. Owner ruling: `(()) -> T` is a distinct
+type from `() -> T`; the type-split change closes it.
+| `open (tracked)`
+| `test/e2e/fixtures/unit_param_as_thunk.affine` + `test_unit_param_as_thunk_xfail`
+(xfail: asserts `g(f)` is a type error; currently fails-as-expected; flips to
+an unexpected pass when the type split lands)
 |===
 
 == Still open — read before claiming "sound"
@@ -524,9 +537,15 @@ and an index right-hand side.
 * *Move out of a borrowed parameter* (#888, `partial`) — an extern `ref`
 parameter and a move through a pattern match are not covered. (A `ref`
 parameter passed by value to a consumer is closed by option A.)
+* *Unit-parameter function as a thunk* (#903, `open (tracked)`) — `g(f)` passes
+a `fn f(u: ())` where a `() -> T` thunk is expected, and `k()` then calls it
+with no argument (interpreter: "Argument count mismatch"). Pinned by
+`test_unit_param_as_thunk_xfail`; closed by the `(()) -> T` vs `() -> T` type
+split.
 
 If you are deciding whether AffineScript is "sound enough" for a use, the
-interpreter non-tail resume row and the #880 and #888 residuals above
+interpreter non-tail resume row, the #880 and #888 residuals and the #903 gap
+above
 are the remaining residuals in this table, and the metatheory caveat below applies to them.
 
 === Pinned-residual discipline
