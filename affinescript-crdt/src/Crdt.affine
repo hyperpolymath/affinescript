@@ -42,7 +42,8 @@ pub fn clock(replica: String) -> Clock = Clock #{ counter: 0, replica: replica }
 /// write's stamp.
 pub fn tick(c: Clock) -> (Clock, Stamp) {
   let next = c.counter + 1;
-  (Clock #{ counter: next, replica: c.replica }, Stamp #{ counter: next, replica: c.replica })
+  // A String moves, so the clock and the stamp each get their own copy.
+  (Clock #{ counter: next, replica: c.replica ++ "" }, Stamp #{ counter: next, replica: c.replica })
 }
 
 /// Account for a stamp seen from another replica, so later local writes are
@@ -73,11 +74,19 @@ pub fn lww_stamp<T>(r: Lww<T>) -> Stamp = match r { Lww::Reg(_, s) => s };
 
 /// Write `value` at stamp `s` (ignored if the register holds a later write).
 pub fn lww_set<T>(r: Lww<T>, value: T, s: Stamp) -> Lww<T> =
-  if after(s, lww_stamp(r)) { Reg(value, s) } else { r };
+  // Match once: a Stamp holds a String, so `lww_stamp(r)` would take it out of
+  // `r`, and `r` could not be returned afterwards.
+  match r { Lww::Reg(v, s0) => if after(s, s0) { Reg(value, s) } else { Reg(v, s0) } };
 
 /// Merge two registers: the later write wins.
 pub fn lww_merge<T>(a: Lww<T>, b: Lww<T>) -> Lww<T> =
-  if after(lww_stamp(b), lww_stamp(a)) { b } else { a };
+  // Match once each: taking a Stamp out with `lww_stamp` would consume the
+  // register (a Stamp holds a String).
+  match a {
+    Lww::Reg(va, sa) => match b {
+      Lww::Reg(vb, sb) => if after(sb, sa) { Reg(vb, sb) } else { Reg(va, sa) }
+    }
+  };
 
 // ── LWW map ─────────────────────────────────────────────────────────────────
 
@@ -91,26 +100,28 @@ fn map_entries<V>(m: LwwMap<V>) -> [(String, Option<V>, Stamp)] = match m { LwwM
 /// Put an entry for `key` (a value or a tombstone) at stamp `s`, keeping key
 /// order; an older write than the stored one is ignored.
 fn map_put<V>(m: LwwMap<V>, key: String, v: Option<V>, s: Stamp) -> LwwMap<V> {
+  // Split the key-ordered entries around `key`, decide the entry for `key`
+  // once, and reassemble. `(key, v, s)` is placed on exactly one path: `v` is
+  // generic and `key`/`s` hold Strings, so none of them can be duplicated.
   let es = map_entries(m);
-  let mut out = [];
-  let mut placed = false;
+  let mut before = [];
+  let mut later = [];
+  let mut found = None;
   for e in es {
     let (k, old, os) = e;
-    if !placed && key < k {
-      out = out ++ [(key, v, s)];
-      placed = true;
-    }
-    if k == key {
-      out = out ++ [if after(s, os) { (key, v, s) } else { (k, old, os) }];
-      placed = true;
+    if k < key {
+      before = before ++ [(k, old, os)];
+    } else if k == key {
+      found = Some((k, old, os));
     } else {
-      out = out ++ [(k, old, os)];
+      later = later ++ [(k, old, os)];
     }
   }
-  if !placed {
-    out = out ++ [(key, v, s)];
-  }
-  Entries(out)
+  let mid = match found {
+    Some((k, old, os)) => if after(s, os) { (key, v, s) } else { (k, old, os) },
+    None => (key, v, s)
+  };
+  Entries(before ++ [mid] ++ later)
 }
 
 /// Set `key` to `value` at stamp `s`.
@@ -308,7 +319,8 @@ fn bump(xs: [(String, Int)], replica: String, amount: Int) -> [(String, Int)] {
   for p in xs {
     let (r, n) = p;
     if !placed && replica < r {
-      out = out ++ [(replica, amount)];
+      // An explicit copy: `replica` is still compared on later iterations.
+      out = out ++ [(replica ++ "", amount)];
       placed = true;
     }
     if r == replica {

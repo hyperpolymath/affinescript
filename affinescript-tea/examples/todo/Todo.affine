@@ -48,13 +48,23 @@ pub fn update(msg: Msg, m: Model) -> (Model, Cmd<Msg>) {
         return (m, none());
       }
       let item = Item #{ id: m.next_id, title: m.draft, done: false };
+      // `item` moves into the list; the notice reads a copy of its title.
+      let title = item.title ++ "";
       (Model #{ items: m.items ++ [item], draft: "", next_id: m.next_id + 1, ticking: m.ticking,
                 ticks: m.ticks, notice: m.notice },
        // A command that dispatches asynchronously, after this update.
-       run_cmd(fn(dispatch) => tea_defer(fn() => dispatch(Msg::Notice("added " ++ item.title)))))
+       run_cmd(fn(dispatch) => tea_defer(fn() => dispatch(Msg::Notice("added " ++ title)))))
     },
-    Msg::Toggle(target) => (with_items(m, tea_map(m.items, fn(it) => toggled(it, target))), none()),
-    Msg::Remove(target) => (with_items(m, tea_filter(m.items, fn(it) => it.id != target)), none()),
+    // Compute the new list before `m` moves into `with_items` (arguments are
+    // evaluated left to right, so `m.items` would be read after the move).
+    Msg::Toggle(target) => {
+      let items = tea_map(m.items, fn(it) => toggled(it, target));
+      (with_items(m, items), none())
+    },
+    Msg::Remove(target) => {
+      let items = tea_filter(m.items, fn(it) => it.id != target);
+      (with_items(m, items), none())
+    },
     Msg::ToTop(target) => {
       let picked = tea_filter(m.items, fn(it) => it.id == target);
       let rest = tea_filter(m.items, fn(it) => it.id != target);

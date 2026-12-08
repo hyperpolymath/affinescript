@@ -36,7 +36,9 @@ use prelude::*;
 
 /// A DOM node (element or text node). Opaque: only this module's operations
 /// may touch it.
-pub extern type Node;
+// A DOM node is a garbage-collected reference the host shares freely: Copy
+// (an ASSUMED trusted-base contract, docs/SOUNDNESS.adoc).
+pub extern type Node: copy;
 
 // ── Errors ──────────────────────────────────────────────────────────────────
 

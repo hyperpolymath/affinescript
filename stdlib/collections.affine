@@ -10,7 +10,7 @@ module collections;
 // `any` and `range` are defined locally below with a (pred, list)
 // signature that differs from prelude's, so they are NOT imported
 // (importing would conflict with the local definitions).
-use prelude::{Option, Some, None, filter, map};
+use prelude::{Option, Some, None, filter, map, contains};
 
 // ============================================================================
 // List Operations
@@ -128,7 +128,9 @@ pub fn unique<T>(list: [T]) -> [T] {
   } else {
     let first = list[0];
     let rest = list[1:];
-    let filtered = filter(rest, fn(x) => x != first);
+    // The closure only reads `first`; scoping it in its own block ends that
+    // borrow before `first` is moved into the result.
+    let filtered = { filter(rest, fn(x) => x != first) };
     [first] ++ unique(filtered)
   }
 }
@@ -162,7 +164,8 @@ pub fn flat_map<A, B>(f: A -> [B], list: [A]) -> [B] {
 // ============================================================================
 
 /// Fill array with value
-pub fn array_fill<T>(size: Int, value: T) -> [T] {
+/// `value` is placed in the result `size` times, so it must be Copy.
+pub fn array_fill<T>(size: Int, value: T) -> [T] where T: Copy {
   let mut arr = [];
   let mut i = 0;
   while i < size {
@@ -237,14 +240,24 @@ pub fn set_union<T>(a: [T], b: [T]) -> [T] {
   unique(a ++ b)
 }
 
-/// Intersection of two sets
+/// Intersection of two sets (the elements of `a` that are in `b`, in order).
+/// A loop, not a closure over `b`: `contains` only reads `b`, so `b` stays
+/// usable on every iteration.
 pub fn set_intersection<T>(a: [T], b: [T]) -> [T] {
-  filter(a, fn(x) => any(fn(y) => x == y, b))
+  let mut out = [];
+  for x in a {
+    if contains(b, x) { out = out ++ [x]; }
+  }
+  out
 }
 
-/// Difference of two sets
+/// Difference of two sets (the elements of `a` that are not in `b`, in order).
 pub fn set_difference<T>(a: [T], b: [T]) -> [T] {
-  filter(a, fn(x) => !any(fn(y) => x == y, b))
+  let mut out = [];
+  for x in a {
+    if !contains(b, x) { out = out ++ [x]; }
+  }
+  out
 }
 
 /// Check if element is in set
