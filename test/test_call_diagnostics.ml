@@ -4,15 +4,15 @@
 
     E0104 used to carry no location, even with [check --json] (start line
     0, file "<dummy>"), so a program with one bad call gave no clue which
-    line it was on. Its commonest cause is the documented #644 rule: a
-    statement [if] or [match] followed on the next line by [(] continues
-    the expression, so [if c { .. }] then [(a, b)] is a call on Unit.
+    line it was on.
 
-    These tests pin three things: the error now carries the callee's
-    location ([Typecheck.Located]); a continued [if]/[match] is reported
-    as [StatementContinued], naming the rule and the remedy; and the
-    remedy, a [;] after the [}], type-checks. They also pin the
-    [char_to_string] builtin. *)
+    These tests pin that the error carries the callee's location
+    ([Typecheck.Located]) and stays a plain [NotAFunction]. Its commonest
+    old cause, the #644 continuation of a statement [if]/[match], is gone
+    since #863 (a statement ends at its closing brace), and the
+    [StatementContinued] variant that named that rule was removed with
+    it: it could only mislead. They also pin the [char_to_string]
+    builtin. *)
 
 open Affinescript
 
@@ -40,11 +40,10 @@ let line_of (e : Typecheck.type_error) =
   | Typecheck.Located (_, s) -> s.Span.start_pos.line
   | _ -> Alcotest.failf "error has no location: %s" (Typecheck.format_type_error e)
 
-(* Since #863 a statement `if`/`match` ends at its closing brace, so the #644
-   shape (`if c { .. }` then `(u, 2)` on the next line, or the same line)
-   type-checks. A statement whose head is a parenthesised `if`/`match` that
-   is then called still reaches [StatementContinued]. *)
-let continued_if_is_named_and_located () =
+(* A statement whose head is a parenthesised `if`/`match` that is then
+   called is a plain located NotAFunction: there is no continuation rule to
+   blame, and no `;` would help. *)
+let parenthesised_if_call_is_located () =
   let e = expect_error
       "pub fn f(c: Bool) -> Int {\n\
       \  (if c { () } else { () })(3);\n\
@@ -52,10 +51,10 @@ let continued_if_is_named_and_located () =
        }\n" in
   Alcotest.(check int) "line of the if" 2 (line_of e);
   match e with
-  | Typecheck.Located (Typecheck.StatementContinued { kind = "if"; _ }, _) -> ()
-  | _ -> Alcotest.failf "expected StatementContinued if, got %s" (Typecheck.format_type_error e)
+  | Typecheck.Located (Typecheck.NotAFunction _, _) -> ()
+  | _ -> Alcotest.failf "expected located NotAFunction, got %s" (Typecheck.format_type_error e)
 
-let continued_match_is_named_and_located () =
+let parenthesised_match_call_is_located () =
   let e = expect_error
       "pub fn f(n: Int) -> Int {\n\
       \  (match n { 0 => (), _ => () })(3);\n\
@@ -63,8 +62,8 @@ let continued_match_is_named_and_located () =
        }\n" in
   Alcotest.(check int) "line of the match" 2 (line_of e);
   match e with
-  | Typecheck.Located (Typecheck.StatementContinued { kind = "match"; _ }, _) -> ()
-  | _ -> Alcotest.failf "expected StatementContinued match, got %s" (Typecheck.format_type_error e)
+  | Typecheck.Located (Typecheck.NotAFunction _, _) -> ()
+  | _ -> Alcotest.failf "expected located NotAFunction, got %s" (Typecheck.format_type_error e)
 
 (* #863: the old #644 shapes are no longer calls. *)
 let statement_if_then_tuple_typechecks () =
@@ -139,9 +138,9 @@ let char_to_string_rejects_a_string () =
   ignore (expect_error "pub fn g(s: String) -> String {\n  char_to_string(s)\n}\n")
 
 let tests = [
-  Alcotest.test_case "continued if: named and located" `Quick continued_if_is_named_and_located;
+  Alcotest.test_case "parenthesised if call: located NotAFunction" `Quick parenthesised_if_call_is_located;
   Alcotest.test_case "#863: statement if/match then tuple type-checks" `Quick statement_if_then_tuple_typechecks;
-  Alcotest.test_case "continued match: named and located" `Quick continued_match_is_named_and_located;
+  Alcotest.test_case "parenthesised match call: located NotAFunction" `Quick parenthesised_match_call_is_located;
   Alcotest.test_case "the ; remedy type-checks" `Quick the_documented_remedy_typechecks;
   Alcotest.test_case "value-position if keeps NotAFunction" `Quick value_position_if_keeps_not_a_function;
   Alcotest.test_case "Unit-valued value-position if/match keep NotAFunction" `Quick unit_valued_value_position_keeps_not_a_function;
