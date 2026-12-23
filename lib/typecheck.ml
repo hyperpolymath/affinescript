@@ -130,19 +130,12 @@ type type_error =
       (** Two impls of the same trait have overlapping (unifiable) self
           types, so method resolution would be ambiguous (#559). The string
           is the human-readable overlap description. *)
-  | StatementContinued of { kind : string; ty : ty }
-      (** An `if` or `match` statement whose closing `}` is followed by `(`
-          was read as a call on the statement's value (#644: a statement
-          `if`/`match` followed by `(`, `[`, `*`, `-`, `&` or `|` continues
-          the expression). [kind] is "if" or "match"; [ty] is the value
-          that was called. Reported in place of [NotAFunction] so the
-          message names the rule and its remedy. *)
   | Located of type_error * Span.t
       (** An error with the source location it was found at. Phase B of
           the span threading (json_output.ml): renderers print the
           location, then the inner error. Raised first at calls
-          ([NotAFunction], [StatementContinued]); other errors gain it as
-          their sites learn a span. *)
+          ([NotAFunction]); other errors gain it as their sites learn a
+          span. *)
 
 (* Known exports of stdlib/prelude.affine. Mirrors the same list in
    lib/face.ml — when an UnboundVariable fires at type-check time with
@@ -168,14 +161,6 @@ let prelude_hint (name : string) : string =
 let rec show_type_error = function
   | Located (e, span) ->
     Format.asprintf "%a: %s" Span.pp_short span (show_type_error e)
-  | StatementContinued { kind; ty } ->
-    Printf.sprintf
-      "Expected a function type, got %s: the `%s` statement before `(` was \
-       read as a call on its value. A statement `if` or `match` followed by \
-       `(`, `[`, `*`, `-`, `&` or `|` continues the expression \
-       (docs/ON-RAMP.adoc, \"Statements and `;`\"). Put `;` after its \
-       closing `}`."
-      (ty_to_string ty) kind
   | NotCopy ty ->
     Printf.sprintf
       "Type %s is not Copy, but a `where T: Copy` parameter requires it (the \
@@ -259,12 +244,6 @@ let rec expr_start_span (e : expr) : Span.t option =
   | ExprIndex (f, _) | ExprBinary (f, _, _) | ExprUnary (_, f) -> expr_start_span f
   | ExprTuple (f :: _) | ExprArray (f :: _) -> expr_start_span f
   | _ -> None
-
-(** Calls that stand as a whole statement, or as a block's final
-    expression, with an `if`/`match` callee: the only places a #644
-    continuation can produce. Recorded by [synth_block_body], compared by
-    physical identity. *)
-let statement_calls : expr list ref = ref []
 
 let rec strip_spans = function ExprSpan (e, _) -> strip_spans e | e -> e
 
@@ -395,36 +374,14 @@ let occurrence_elem_is_copy (span : Span.t) : bool option =
   | Some (TApp (TCon "Array", [t])) -> Some (is_copy_ty t)
   | _ -> None
 
-let note_statement_call (e : expr) : unit =
-  match strip_spans e with
-  | ExprApp (f, _) as app ->
-    (match strip_spans f with
-     | ExprIf _ | ExprMatch _ -> statement_calls := app :: !statement_calls
-     | _ -> ())
-  | _ -> ()
+(** The error for calling [callee] whose type [ty] is not a function,
+    located at the callee's start when the AST knows it.
 
-(** The error for calling [callee] whose type [ty] is not a function:
-    [StatementContinued] when the callee is a statement `if`/`match`
-    continued by `(` (#644), else [NotAFunction]; located when the
-    callee's start is known.
-
-    The evidence for "a statement was continued" is twofold: the call
-    stands as a statement or as a block's final expression
-    ([statement_calls]), and the callee's value is Unit, as a statement
-    `if`/`match` has. A value-position call such as
-    `let y = (if c { () } else { () })(3);` keeps [NotAFunction], so it is
-    not told to add a `;` it does not need. (A parenthesised callee is not
-    visible in the AST, so `(if c { () } else { () })(3);` standing alone
-    as a statement is still read as a continuation.) *)
-let not_a_function_error (app : expr) (callee : expr) (ty : ty) : type_error =
-  let continued =
-    List.memq app !statement_calls
-    && (match ty with TCon "Unit" -> true | TTuple [] -> true | _ -> false) in
-  let err = match strip_spans callee with
-    | ExprIf _ when continued -> StatementContinued { kind = "if"; ty }
-    | ExprMatch _ when continued -> StatementContinued { kind = "match"; ty }
-    | _ -> NotAFunction ty
-  in
+    (A [StatementContinued] variant used to name the #644 continuation
+    rule here. Since #863 a statement `if`/`match` ends at its closing
+    brace, so that rule is gone and the variant could only mislead.) *)
+let not_a_function_error (callee : expr) (ty : ty) : type_error =
+  let err = NotAFunction ty in
   match expr_start_span callee with
   | Some s -> Located (err, s)
   | None -> err
@@ -1299,7 +1256,7 @@ let rec synth (ctx : context) (expr : expr) : ty result =
   | ExprApp (fn_expr, args) as app_node ->
     let* fn_ty = synth ctx fn_expr in
     let locate_call r = match r with
-      | Error (NotAFunction t) -> Error (not_a_function_error app_node fn_expr t)
+      | Error (NotAFunction t) -> Error (not_a_function_error fn_expr t)
       | r -> r
     in
     (* #560: remember the instantiated type at `slice`/`show` calls; the
@@ -1887,8 +1844,6 @@ and synth_block (ctx : context) (blk : block) : ty result =
   Fun.protect ~finally:restore (fun () -> synth_block_body ctx blk)
 
 and synth_block_body (ctx : context) (blk : block) : ty result =
-  List.iter (function StmtExpr e -> note_statement_call e | _ -> ()) blk.blk_stmts;
-  Option.iter note_statement_call blk.blk_expr;
   (* Type-check each statement for side effects *)
   let* () = List.fold_left (fun acc stmt ->
     let* () = acc in
@@ -3053,7 +3008,6 @@ let check_program ?(import_types : (string, scheme) Hashtbl.t option)
     (symbols : Symbol.t) (prog : Ast.program)
     : (context, type_error) Result.t =
   try
-  statement_calls := [];
   copy_obligations := [];
   Hashtbl.reset forward_placeholders;
   Hashtbl.reset let_var_rhs_types;

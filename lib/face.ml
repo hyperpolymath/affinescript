@@ -320,7 +320,6 @@ let rec format_type_error (face : face) (err : Typecheck.type_error) : string =
   match err with
   | Typecheck.Located (inner, span) ->
     Format.asprintf "%a: %s" Span.pp_short span (format_type_error face inner)
-  | Typecheck.StatementContinued _ -> Typecheck.format_type_error err
   | _ ->
   match face with
   | Canonical -> Typecheck.format_type_error err
