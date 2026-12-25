@@ -50,6 +50,7 @@ workflows:
     '.github/workflows/release.yml':
         - 'actions/attest-build-provenance@v4.2.2'
         - 'actions/checkout@v7.0.1'
+        - 'actions/upload-artifact@v7.0.2'
         - 'ocaml/setup-ocaml@v3.9.1'
     '.github/workflows/scorecard.yml': []
     '.github/workflows/secret-scanner.yml':

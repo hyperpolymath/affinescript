@@ -1286,6 +1286,10 @@ Staged (ledger #260 / INT-10; each a gated PR):
   checksum-verify + cache + exec) + its tests; publish is owner-gated
   via the existing manual JSR workflow (like INT-04).
 - S4: wire INT-10 `affinescript-lsp` onto the shim.
+
+Amended 2026-12-25: each release also carries
+`affinescript-stdlib.tar.gz` (the binaries do not embed the standard
+library), listed in `SHA256SUMS`. Asset names are unchanged.
 """
 consequences = """
 - One-way: fixes the install contract (Releases artifact name/layout +

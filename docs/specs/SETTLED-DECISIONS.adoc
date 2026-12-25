@@ -459,3 +459,6 @@ This decision is settled; do not reopen without amending the ADR. Full
 ADR in `.machine_readable/descriptiles/META.a2ml` (ADR-019) and the per-file
 decision record link:../decisions/0019-compiler-distribution.adoc[docs/decisions/0019-compiler-distribution.adoc];
 ledger #260 / INT-10 in `docs/TECH-DEBT.adoc`.
+
+Amended 2026-12-25: releases also carry `affinescript-stdlib.tar.gz`, listed in
+`SHA256SUMS`; see the amendment in the per-file record.
