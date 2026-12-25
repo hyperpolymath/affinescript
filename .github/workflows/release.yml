@@ -19,6 +19,10 @@
 # builds, tests and packages everything and publishes nothing. Releases on
 # this repository are immutable once published, so test here, not on a tag.
 #
+# A tag with a hyphen (v0.3.0-rc.1) publishes a pre-release that is never
+# "latest". Use one to rehearse the steps that run only on a tag (attestation
+# and publishing), which a dry run cannot reach.
+#
 # Asset handling uses the runner-native `gh` CLI (GITHUB_TOKEN).
 
 name: Release
@@ -175,10 +179,23 @@ jobs:
           tag="$GITHUB_REF_NAME"
           gh run download "$GITHUB_RUN_ID" --dir assets --name release-assets
           (cd assets && sha256sum -c SHA256SUMS)
+          # A tag with a hyphen (v0.3.0-rc.1) is a rehearsal: publish it as a
+          # pre-release, so that it never becomes "latest".
+          case "$tag" in
+            *-*) kind=(--prerelease --latest=false) ;;
+            *) kind=(--latest) ;;
+          esac
           if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null); then
             [ "$draft" = true ] || { echo "::error::release $tag is already published and cannot change"; exit 1; }
             gh release upload "$tag" assets/* --clobber
           else
-            gh release create "$tag" assets/* --draft --generate-notes --verify-tag --title "$tag"
+            # Write the notes against the last final release. Without this, the
+            # notes of a final release can start at its own release candidate.
+            since=()
+            if prev=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name 2>/dev/null); then
+              since=(--notes-start-tag "$prev")
+            fi
+            gh release create "$tag" assets/* --draft --generate-notes "${since[@]}" \
+              --verify-tag --title "$tag"
           fi
-          gh release edit "$tag" --draft=false --latest
+          gh release edit "$tag" --draft=false "${kind[@]}"
