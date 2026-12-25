@@ -457,9 +457,7 @@ pattern, and an index right-hand side (`let b = xs[i]`). A `match` arm whose
 pattern binds a non-Copy component with a plain variable now moves the
 scrutinee variable in that arm (`match q { Full(p) => consume(p), … }` twice
 is `UseAfterMove`); still accepted through a match: an `x @ p` or
-record-shorthand binder, a tuple scrutinee (`match (a, b)`), and a by-value
-parameter moved only through a pattern, which the option A summary does not
-count as consumed. CE-1 (two constructor calls) is an API
+record-shorthand binder and a tuple scrutinee (`match (a, b)`). CE-1 (two constructor calls) is an API
 issue, not a checker hole: there is no region API in this repo.
 | `partial`
 | `test/test_let_move_880.ml` (15 cases; the 5 ISO-1 programs are accepted
