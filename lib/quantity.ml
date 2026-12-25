@@ -139,6 +139,9 @@ type quantity_error =
       (** A parameter declared as linear (1) was never used. *)
   | LinearVariableUsedMultiple of ident
       (** A parameter declared as linear (1) was used more than once. *)
+  | LinearVariableUnusedOnPath of ident
+      (** A linear (1) binding is used on one execution path and dropped on
+          another (one branch, one match arm, or an early return). #858. *)
   | ErasedVariableUsed of ident
       (** A parameter declared as erased (0) was used at runtime. *)
   | QuantityMismatch of ident * quantity * usage
@@ -178,6 +181,10 @@ let format_quantity_error (err : quantity_error) : string =
     Printf.sprintf
       "@linear binding '%s' must be used exactly once, but was used multiple times"
       id.name
+  | LinearVariableUnusedOnPath id ->
+    Printf.sprintf
+      "@linear binding '%s' must be used exactly once on every path, but one path does not use it"
+      id.name
   | ErasedVariableUsed id ->
     Printf.sprintf
       "@erased binding '%s' must not be used at runtime"
@@ -200,6 +207,9 @@ type env = {
     (** Declared quantity for each tracked variable. *)
   usages : (string, usage) Hashtbl.t;
     (** Current observed usage count for each tracked variable. *)
+  dropped : (string, unit) Hashtbl.t;
+    (** Variables that some path uses and another path leaves unused. Only
+        a @linear binding is rejected for it, by [check_binding] (#858). *)
   errors : (quantity_error * Span.t) list ref;
     (** Quantity errors accumulated by nested constructs (lambda params).
         [infer_usage_expr] returns [unit], so nested violations are
@@ -245,6 +255,7 @@ let create_env ?(readers = NameMap.empty) () : env =
   {
     quantities = Hashtbl.create 16;
     usages = Hashtbl.create 16;
+    dropped = Hashtbl.create 4;
     errors = ref [];
     readers;
   }
@@ -254,7 +265,8 @@ let create_env ?(readers = NameMap.empty) () : env =
     Resets the usage counter to [UZero]. *)
 let env_declare (env : env) (name : string) (q : quantity) : unit =
   Hashtbl.replace env.quantities name q;
-  Hashtbl.replace env.usages name UZero
+  Hashtbl.replace env.usages name UZero;
+  Hashtbl.remove env.dropped name
 
 (** Record one use of a variable.
 
@@ -289,23 +301,70 @@ let env_restore (env : env) (snapshot : (string, usage) Hashtbl.t) : unit =
   Hashtbl.reset env.usages;
   Hashtbl.iter (Hashtbl.replace env.usages) snapshot
 
-(** Join the current usage state with a snapshot (for branching).
+(** Usage of [name] in a snapshot; a variable absent from it is unused. *)
+let usage_in (snapshot : (string, usage) Hashtbl.t) (name : string) : usage =
+  Hashtbl.find_opt snapshot name |> Option.value ~default:UZero
 
-    After analysing branch A, we snapshot, restore, analyse branch B,
-    then join the B-state with the A-snapshot. The result is the
-    upper-bound usage across both branches. *)
-let env_join (env : env) (other : (string, usage) Hashtbl.t) : unit =
-  Hashtbl.iter (fun name other_usage ->
-    let current_usage =
-      Hashtbl.find_opt env.usages name |> Option.value ~default:UZero
-    in
-    Hashtbl.replace env.usages name (join_usage current_usage other_usage)
-  ) other;
-  (* Handle variables present in current but not in other *)
-  Hashtbl.iter (fun name current_usage ->
-    if not (Hashtbl.mem other name) then
-      Hashtbl.replace env.usages name (join_usage current_usage UZero)
-  ) env.usages
+(** One way through a branching construct. A path that [leaves] ends in a
+    [return], so the code after the construct never runs on it. *)
+type path = { usages_after : (string, usage) Hashtbl.t; leaves : bool }
+
+(** Make the usage state after a branching construct, from the state after
+    each of its paths.
+
+    The count is the upper bound over the paths, which is the at-most-once half
+    of [@linear]. The at-least-once half needs the lower bound: a variable that
+    one path uses and another does not is recorded in [env.dropped] (#858).
+
+    A path that leaves does not reach the code after the construct. Only a
+    count that is already too high is kept from it; what it left unused was
+    recorded at its [return]. *)
+let env_merge_paths (env : env) (paths : path list) : unit =
+  let reaching = List.filter (fun p -> not p.leaves) paths in
+  let live = if reaching = [] then paths else reaching in
+  let names = Hashtbl.create 16 in
+  List.iter (fun p ->
+    Hashtbl.iter (fun name _ -> Hashtbl.replace names name ()) p.usages_after
+  ) paths;
+  Hashtbl.reset env.usages;
+  Hashtbl.iter (fun name () ->
+    let on_live = List.map (fun p -> usage_in p.usages_after name) live in
+    let upper = List.fold_left join_usage UZero on_live in
+    if upper <> UZero && List.mem UZero on_live then
+      Hashtbl.replace env.dropped name ();
+    let too_many =
+      List.exists (fun p -> usage_in p.usages_after name = UMany) paths in
+    Hashtbl.replace env.usages name (if too_many then UMany else upper)
+  ) names
+
+(** Add what the walk since [before] used, scaled by [q]. *)
+let env_scale_since (env : env) (before : (string, usage) Hashtbl.t)
+    (q : quantity) : unit =
+  let after = env_snapshot env in
+  env_restore env before;
+  Hashtbl.iter (fun name after_u ->
+    let before_u = usage_in before name in
+    let delta = if equal_usage before_u after_u then UZero else after_u in
+    Hashtbl.replace env.usages name (add_usage before_u (scale_usage q delta))
+  ) after
+
+(** Whether evaluating [e] always ends in a [return]. Syntactic, and [false]
+    when unsure. *)
+let rec always_returns (e : expr) : bool =
+  match e with
+  | ExprReturn _ -> true
+  | ExprSpan (e, _) -> always_returns e
+  | ExprBlock blk -> block_always_returns blk
+  | ExprIf { ei_then; ei_else = Some els; _ } ->
+    always_returns ei_then && always_returns els
+  | ExprMatch { em_arms = (_ :: _ as arms); _ } ->
+    List.for_all (fun arm -> always_returns arm.ma_body) arms
+  | _ -> false
+
+and block_always_returns (blk : block) : bool =
+  List.exists (function StmtExpr e -> always_returns e | _ -> false)
+    blk.blk_stmts
+  || (match blk.blk_expr with Some e -> always_returns e | None -> false)
 
 (* {1 check_quantity — per-variable compatibility} *)
 
@@ -328,13 +387,24 @@ let check_quantity (id : ident) (declared : quantity) (actual : usage)
   (* Unrestricted: any usage is fine *)
   | (QOmega, _) -> Ok ()
 
+(** [check_quantity], plus the path rule for a linear binding: used exactly
+    once on every path, not only on the path that uses it most (#858). *)
+let check_binding (env : env) (id : ident) (declared : quantity) (actual : usage)
+    : unit result =
+  match check_quantity id declared actual with
+  | Ok () when declared = QOne && Hashtbl.mem env.dropped id.name ->
+    Error (LinearVariableUnusedOnPath id, id.span)
+  | r -> r
+
 (* {1 infer_usage — expression/statement walker} *)
 
 (** Walk an expression and record variable usages in the environment.
 
     This is a recursive descent that mirrors the AST structure.
-    For branching constructs (if, match), we snapshot/restore/join so
-    that usage reflects the worst-case across branches. *)
+    Branching constructs walk each path from the same state and merge the
+    results with [env_merge_paths]. A construct that may run any number of
+    times (a loop, a lambda, an operation handler) scales its usage by
+    omega. *)
 let rec infer_usage_expr (env : env) (expr : expr) : unit =
   match expr with
   | ExprVar id ->
@@ -396,6 +466,8 @@ let rec infer_usage_expr (env : env) (expr : expr) : unit =
       let q = Option.value p.p_quantity ~default:QOmega in
       env_declare env p.p_name.name q
     ) lam.elam_params;
+    (* A `return` in the body leaves the lambda, not the function around it. *)
+    let dropped_outside = Hashtbl.copy env.dropped in
     infer_usage_expr (shadow_readers env param_names) lam.elam_body;
     let after_snapshot = env_snapshot env in
     (* Check annotated params against their declared quantities.
@@ -409,10 +481,12 @@ let rec infer_usage_expr (env : env) (expr : expr) : unit =
           Hashtbl.find_opt after_snapshot p.p_name.name
           |> Option.value ~default:UZero
         in
-        (match check_quantity p.p_name declared_q actual with
+        (match check_binding env p.p_name declared_q actual with
          | Ok () -> ()
          | Error e -> env.errors := e :: !(env.errors))
     ) lam.elam_params;
+    Hashtbl.reset env.dropped;
+    Hashtbl.iter (Hashtbl.replace env.dropped) dropped_outside;
     (* Restore outer env, then re-apply QOmega-scaled deltas for captured
        outer variables only (exclude lambda params). *)
     env_restore env before_snapshot;
@@ -457,62 +531,26 @@ let rec infer_usage_expr (env : env) (expr : expr) : unit =
       | Some q -> q
       | None   -> quantity_of_ty_annotation lb.el_ty
     in
-    let before_value = env_snapshot env in
+    let before = env_snapshot env in
     infer_usage_expr env lb.el_value;
-    let after_value = env_snapshot env in
-    env_restore env before_value;
-    (* Re-apply scaled deltas. *)
-    Hashtbl.iter (fun name after_u ->
-      let before_u =
-        Hashtbl.find_opt before_value name |> Option.value ~default:UZero
-      in
-      (* Compute the delta usage added by walking el_value. We model
-         delta as: how many additional uses occurred during the walk.
-         Since usage is a 3-point lattice, the simplest sound rule is
-         "if the walk increased the usage at all, the delta is the
-         after-value's contribution beyond the before-value." We
-         implement this by treating any rise from before to after as
-         the delta usage to scale. *)
-      let delta =
-        if equal_usage before_u after_u then UZero
-        else after_u
-      in
-      let scaled = scale_usage q delta in
-      let merged = add_usage before_u scaled in
-      Hashtbl.replace env.usages name merged
-    ) after_value;
+    env_scale_since env before q;
     Option.iter (infer_usage_expr (bind_pattern env lb.el_pat)) lb.el_body
 
   | ExprIf ei ->
     (* Condition is always evaluated *)
     infer_usage_expr env ei.ei_cond;
-    (* Branches: take the upper-bound usage *)
-    let before_branches = env_snapshot env in
-    infer_usage_expr env ei.ei_then;
-    let then_usages = env_snapshot env in
-    env_restore env before_branches;
-    Option.iter (infer_usage_expr env) ei.ei_else;
-    (* Join: current state has else-branch usages (or pre-branch if no else) *)
-    env_join env then_usages
+    let before = env_snapshot env in
+    let then_path = walk_path env before ei.ei_then in
+    let else_path = match ei.ei_else with
+      | Some e -> walk_path env before e
+      | None -> { usages_after = before; leaves = false }
+    in
+    env_merge_paths env [then_path; else_path]
 
   | ExprMatch em ->
     infer_usage_expr env em.em_scrutinee;
-    (* Each arm is a branch — join all of them *)
-    let before_arms = env_snapshot env in
-    let arm_snapshots = List.map (fun (arm : match_arm) ->
-      env_restore env before_arms;
-      let env = bind_pattern env arm.ma_pat in
-      Option.iter (infer_usage_expr env) arm.ma_guard;
-      infer_usage_expr env arm.ma_body;
-      env_snapshot env
-    ) em.em_arms in
-    (* Join all arm snapshots together *)
-    begin match arm_snapshots with
-    | [] -> env_restore env before_arms
-    | first :: rest ->
-      env_restore env first;
-      List.iter (env_join env) rest
-    end
+    if em.em_arms <> [] then
+      env_merge_paths env (walk_arms env em.em_arms)
 
   | ExprTuple exprs ->
     List.iter (infer_usage_expr env) exprs
@@ -542,6 +580,13 @@ let rec infer_usage_expr (env : env) (expr : expr) : unit =
   | ExprBlock blk ->
     infer_usage_block env blk
 
+  | ExprBinary (left, (OpAnd | OpOr), right) ->
+    (* The right operand runs only if the left one does not decide. *)
+    infer_usage_expr env left;
+    let skipped = env_snapshot env in
+    let evaluated = walk_path env skipped right in
+    env_merge_paths env [{ usages_after = skipped; leaves = false }; evaluated]
+
   | ExprBinary (left, _, right) ->
     infer_usage_expr env left;
     infer_usage_expr env right
@@ -555,25 +600,31 @@ let rec infer_usage_expr (env : env) (expr : expr) : unit =
       match arm with
       | HandlerReturn (pat, body) -> infer_usage_expr (bind_pattern env pat) body
       | HandlerOp (_op, pats, body) ->
-        infer_usage_expr (List.fold_left bind_pattern env pats) body
+        (* An operation may be performed any number of times. *)
+        let before = env_snapshot env in
+        infer_usage_expr (List.fold_left bind_pattern env pats) body;
+        env_scale_since env before QOmega
     ) eh.eh_handlers
 
   | ExprResume e_opt ->
     Option.iter (infer_usage_expr env) e_opt
 
   | ExprReturn e_opt ->
-    Option.iter (infer_usage_expr env) e_opt
+    Option.iter (infer_usage_expr env) e_opt;
+    (* The path ends here: what it has not used yet, it never will. *)
+    Hashtbl.iter (fun name u ->
+      if u = UZero then Hashtbl.replace env.dropped name ()
+    ) env.usages
 
   | ExprBreak _ | ExprContinue _ -> ()
 
   | ExprTry et ->
     infer_usage_block env et.et_body;
     Option.iter (fun arms ->
-      List.iter (fun (arm : match_arm) ->
-        let env = bind_pattern env arm.ma_pat in
-        Option.iter (infer_usage_expr env) arm.ma_guard;
-        infer_usage_expr env arm.ma_body
-      ) arms
+      (* Either nothing was thrown, or one catch arm runs after the body. *)
+      let not_thrown = { usages_after = env_snapshot env;
+                         leaves = block_always_returns et.et_body } in
+      env_merge_paths env (not_thrown :: walk_arms env arms)
     ) et.et_catch;
     Option.iter (infer_usage_block env) et.et_finally
 
@@ -595,6 +646,48 @@ let rec infer_usage_expr (env : env) (expr : expr) : unit =
 
   | ExprSpan (e, _) ->
     infer_usage_expr env e
+
+(** Walk [e] from the state [before]; the live state afterwards is
+    unspecified until [env_merge_paths]. *)
+and walk_path (env : env) (before : (string, usage) Hashtbl.t) (e : expr) : path =
+  env_restore env before;
+  infer_usage_expr env e;
+  { usages_after = env_snapshot env; leaves = always_returns e }
+
+(** Walk the arms of a [match] or [catch], each as one path. A guard that
+    fails falls through, so what it used is already used in the later arms. A
+    name the arm's pattern binds hides the outer one: its uses are not the
+    outer variable's. *)
+and walk_arms (env : env) (arms : match_arm list) : path list =
+  let entry = ref (env_snapshot env) in
+  List.map (fun (arm : match_arm) ->
+    let before = !entry in
+    let arm_env = bind_pattern env arm.ma_pat in
+    let hide_bound () =
+      List.iter (fun name ->
+        match Hashtbl.find_opt before name with
+        | Some u -> Hashtbl.replace env.usages name u
+        | None -> Hashtbl.remove env.usages name
+      ) (pattern_binders arm.ma_pat)
+    in
+    env_restore env before;
+    Option.iter (fun guard ->
+      infer_usage_expr arm_env guard;
+      hide_bound ();
+      (* The guard ran and failed, or the pattern did not match. *)
+      let failed = env_snapshot env in
+      let not_tried = match arm.ma_pat with
+        | PatVar _ | PatWildcard _ -> []
+        | _ -> [{ usages_after = before; leaves = false }]
+      in
+      env_merge_paths env ({ usages_after = failed; leaves = false } :: not_tried);
+      entry := env_snapshot env;
+      env_restore env failed
+    ) arm.ma_guard;
+    infer_usage_expr arm_env arm.ma_body;
+    hide_bound ();
+    { usages_after = env_snapshot env; leaves = always_returns arm.ma_body }
+  ) arms
 
 (** Walk a block and record variable usages. *)
 and infer_usage_block (env : env) (blk : block) : unit =
@@ -629,7 +722,7 @@ and infer_usage_block (env : env) (blk : block) : unit =
     let actual =
       Hashtbl.find_opt env.usages id.name |> Option.value ~default:UZero
     in
-    match check_quantity id QOne actual with
+    match check_binding env id QOne actual with
     | Ok () -> ()
     | Error e -> env.errors := e :: !(env.errors)
   ) !local_linear_vars
@@ -648,49 +741,31 @@ and infer_usage_stmt (env : env) (stmt : stmt) : unit =
       | Some q -> q
       | None   -> quantity_of_ty_annotation sl.sl_ty
     in
-    let before_value = env_snapshot env in
+    let before = env_snapshot env in
     infer_usage_expr env sl.sl_value;
-    let after_value = env_snapshot env in
-    env_restore env before_value;
-    Hashtbl.iter (fun name after_u ->
-      let before_u =
-        Hashtbl.find_opt before_value name |> Option.value ~default:UZero
-      in
-      let delta =
-        if equal_usage before_u after_u then UZero
-        else after_u
-      in
-      let scaled = scale_usage q delta in
-      let merged = add_usage before_u scaled in
-      Hashtbl.replace env.usages name merged
-    ) after_value
+    env_scale_since env before q
   | StmtExpr e ->
     infer_usage_expr env e
   | StmtAssign (lhs, _, rhs) ->
     infer_usage_expr env lhs;
     infer_usage_expr env rhs
   | StmtWhile (cond, body) ->
-    (* Loop body may execute multiple times — usage inside is omega-scaled.
-       We analyse once, then add the usage to itself to model repetition. *)
-    let before_loop = env_snapshot env in
+    (* The condition and the body run any number of times (#858). *)
+    let before = env_snapshot env in
     infer_usage_expr env cond;
     infer_usage_block env body;
-    let after_loop = env_snapshot env in
-    (* Second pass: any variable used in the loop body is used >=2 times *)
-    env_restore env before_loop;
-    infer_usage_expr env cond;
-    infer_usage_block env body;
-    env_join env after_loop
+    env_scale_since env before QOmega
   | StmtFor (pat, iter, body) ->
     infer_usage_expr env iter;
-    let env = bind_pattern env pat in
-    (* Same loop treatment as while *)
-    let before_body = env_snapshot env in
-    infer_usage_block env body;
-    let after_body = env_snapshot env in
-    env_restore env before_body;
-    infer_usage_block env body;
-    env_join env after_body
+    let before = env_snapshot env in
+    infer_usage_block (bind_pattern env pat) body;
+    (* The loop variable hides an outer binding of the same name. *)
+    List.iter (fun name ->
+      match Hashtbl.find_opt before name with
+      | Some u -> Hashtbl.replace env.usages name u
+      | None -> Hashtbl.remove env.usages name
+    ) (pattern_binders pat);
+    env_scale_since env before QOmega
 
 (* {1 check_function_quantities — top-level entry point} *)
 
@@ -731,7 +806,7 @@ let check_function_quantities ?(readers = NameMap.empty) (fd : fn_decl) : unit r
           Hashtbl.find_opt env.usages param.p_name.name
           |> Option.value ~default:UZero
         in
-        check_quantity param.p_name declared actual
+        check_binding env param.p_name declared actual
     ) (Ok ()) fd.fd_params
   in
   (* Step 4: drain errors accumulated by nested lambda param checks.
