@@ -1946,6 +1946,28 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
           let* () = acc in check_expr ctx state symbols e) (Ok ()) es
       | _ -> check_expr ctx state symbols em.em_scrutinee
     in
+    (* #880/#888 residual: an arm whose pattern binds a non-Copy component
+       by value moves it out of the scrutinee (`match q { Full(p) => consume(p) }`).
+       The lexical checker roots the move at the scrutinee's variable, at the
+       start of each arm that binds one, so the usual arm merge decides what
+       is moved after the match; a [ref] parameter is [CannotMoveOutOfBorrow].
+       An arm that binds nothing non-Copy (`Ok(_) => result`) moves nothing.
+       Binders the type checker did not record (`x @ p`, record shorthand)
+       keep the old behaviour. *)
+    let arm_pattern_move arm =
+      let moving =
+        List.find_map (fun (_, sp) ->
+          match Typecheck.pattern_binder_is_copy sp with
+          | Some false -> Some sp
+          | _ -> None) (pat_binders_sp arm.ma_pat)
+      in
+      match moving with
+      | None -> Ok ()
+      | Some sp ->
+        (match expr_to_place symbols em.em_scrutinee with
+         | Some place -> record_move state place sp
+         | None -> Ok ())
+    in
     (* Each arm is independent: run each against the post-scrutinee state,
        then merge.  A place is moved after the match if it is moved in any
        arm (conservative: we require moves to happen in all arms before
@@ -1959,9 +1981,9 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
       state.moved   <- base_moved;
       let r =
         let open Result in
-        bind (match arm.ma_guard with
+        bind (bind (arm_pattern_move arm) (fun () -> match arm.ma_guard with
           | Some g -> check_expr ctx state symbols g
-          | None   -> Ok ())
+          | None   -> Ok ()))
           (fun () -> check_expr ctx state symbols arm.ma_body)
       in
       if always_returns arm.ma_body then begin

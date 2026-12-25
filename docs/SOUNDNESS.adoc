@@ -4,8 +4,8 @@
 // Freshness stamp — a real main-ancestor commit (survives squash-merge); advance
 // it (and --reseal) in any change that touches a soundness path. See "Keeping
 // this honest" and tools/check-soundness-ledger.sh (property 4).
-:ground-truth-sha: 6489501
-:ground-truth-date: 2026-12-23
+:ground-truth-sha: 5b80eda
+:ground-truth-date: 2026-12-25
 :stamp-verified-by: tools/check-soundness-ledger.sh
 :toc: macro
 :toclevels: 2
@@ -452,14 +452,19 @@ non-Copy field right-hand side moves that field, and moves are tracked by path. 
 iteration, so moving one is no longer reported in the second pass. Not covered (still
 accepted): a function imported from another module is treated like an extern
 (no cross-module summaries); a direct call of a local closure does not move
-its argument (function types carry no consumption); a move through a match or
-`let` pattern, and an index right-hand side (`let b = xs[i]`). CE-1 (two constructor calls) is an API
+its argument (function types carry no consumption); a move through a `let`
+pattern, and an index right-hand side (`let b = xs[i]`). A `match` arm whose
+pattern binds a non-Copy component with a plain variable now moves the
+scrutinee variable in that arm (`match q { Full(p) => consume(p), … }` twice
+is `UseAfterMove`); still accepted through a match: an `x @ p` or
+record-shorthand binder and a tuple scrutinee (`match (a, b)`). CE-1 (two constructor calls) is an API
 issue, not a checker hole: there is no region API in this repo.
 | `partial`
 | `test/test_let_move_880.ml` (15 cases; the 5 ISO-1 programs are accepted
 on `4c9ab4a`); `test/test_copy_marker.ml` (16 cases: the Copy set and the
 `where T: Copy` bound); `test/test_consumes_summary.ml` (22 cases;
-the 12 hole cases are accepted on `0813905`)
+the 12 hole cases are accepted on `0813905`); `test/test_match_move_888.ml` (6 cases; the 3 hole
+cases are accepted on `5b80eda`)
 
 | #888
 | A function may not move out of its `ref` parameter, or out of a field or
@@ -470,7 +475,10 @@ in and out (#848), so it may be moved out of only if it is re-assigned before
 every return, as `stdlib/option.affine`'s `take` does. A `ref` parameter
 passed by value to a function that consumes it is rejected too, through option
 A (row #880). Not covered: extern `ref` parameters (read-only by contract,
-trusted base); a move through a pattern match. Because such a callee cannot
+trusted base); the match residuals of row #880 (a plain-variable binder of a
+non-Copy component out of a `ref` parameter is now `CannotMoveOutOfBorrow`;
+`stdlib/option.affine` `get_or_insert` moved out of its `mut` parameter this
+way and now requires `where T: Copy`). Because such a callee cannot
 consume its `ref` parameter, a bare variable passed to one is a certified
 non-consuming read: `lib/quantity.ml` counts it as zero uses (grade 0, #884's
 peek-safe), so a `@linear` value can be read and then consumed. A runtime
@@ -564,10 +572,11 @@ checked; see _Trusted base_.
 argument, aggregate construction and a field
 right-hand side are closed by option A (the "consumes parameter i" summary).
 Still accepted: a call into another module (treated like an extern), a direct
-call of a local closure that consumes its argument, a move through a pattern,
+call of a local closure that consumes its argument, a move through a `let`
+pattern or the match forms named in row #880,
 and an index right-hand side.
 * *Move out of a borrowed parameter* (#888, `partial`) — an extern `ref`
-parameter and a move through a pattern match are not covered. (A `ref`
+parameter and the match forms named in row #880 are not covered. (A `ref`
 parameter passed by value to a consumer is closed by option A.)
 
 If you are deciding whether AffineScript is "sound enough" for a use, the
