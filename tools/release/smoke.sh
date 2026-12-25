@@ -4,7 +4,7 @@
 #   usage: tools/release/smoke.sh BINARY STDLIB_DIR VERSION
 # Runs in an empty directory with an empty HOME, so no other stdlib can be found.
 set -euo pipefail
-[ $# -eq 3 ] || { echo "usage: smoke.sh BINARY STDLIB_DIR VERSION" >&2; exit 2; }
+[[ $# -eq 3 ]] || { echo "usage: smoke.sh BINARY STDLIB_DIR VERSION" >&2; exit 2; }
 die() { echo "FAIL: $1" >&2; exit 1; }
 bin=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 AFFINESCRIPT_STDLIB=$(cd "$2" && pwd)
@@ -16,7 +16,7 @@ cd "$work/run"
 export AFFINESCRIPT_STDLIB HOME="$work/home"
 
 got=$("$bin" --version)
-[ "$got" = "$want" ] || die "--version says '$got', expected '$want'"
+[[ "$got" = "$want" ]] || die "--version says '$got', expected '$want'"
 
 cat >ok.affine <<'PROG'
 use prelude::*;
@@ -28,7 +28,7 @@ fn main() -> Int {
 }
 PROG
 out=$("$bin" eval ok.affine) || die "eval failed on a valid program"
-[ "$out" = 42 ] || die "eval printed '$out', expected 42"
+[[ "$out" = 42 ]] || die "eval printed '$out', expected 42"
 
 # The check must be able to fail: a type error has to be rejected.
 printf 'fn main() -> Int {\n  "not an int"\n}\n' >bad.affine

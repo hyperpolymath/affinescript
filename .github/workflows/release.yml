@@ -57,15 +57,13 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7.0.1
-      # Both routes give OCaml 4.14, the version CI builds and tests with.
+      # Both scripts give OCaml 4.14, the version CI builds and tests with.
       - name: Set up OCaml (Linux, same script as CI)
         if: runner.os == 'Linux'
         run: ./tools/ci/setup-ocaml.sh
       - name: Set up OCaml (macOS)
         if: runner.os == 'macOS'
-        uses: ocaml/setup-ocaml@v3.9.1
-        with:
-          ocaml-compiler: "4.14.2"
+        run: ./tools/release/setup-ocaml-macos.sh
       - name: Install dependencies
         run: opam install . --deps-only --yes
       - name: Bake release version into source (#297)
@@ -82,6 +80,7 @@ jobs:
           fi
           case "$v" in
             ''|*[!0-9A-Za-z.-]*) echo "::error::unusable version '$v'"; exit 1 ;;
+            *) echo "building version $v" ;;
           esac
           # Use `sed -i.bak` (backup-suffix attached): both GNU sed (Linux) and
           # BSD sed (macOS) accept it.
