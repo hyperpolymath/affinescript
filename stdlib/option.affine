@@ -339,7 +339,7 @@ pub fn take<T>(mut opt: Option<T>) -> Option<T> {
 }
 
 /// Insert value into Option if None
-pub fn get_or_insert<T>(mut opt: Option<T>, value: T) -> T {
+pub fn get_or_insert<T>(mut opt: Option<T>, value: T) -> T where T: Copy {
   match opt {
     Some(x) => x,
     None => {

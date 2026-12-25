@@ -264,6 +264,11 @@ let let_var_rhs_types : (Span.t, ty) Hashtbl.t = Hashtbl.create 64
     and aggregate moves read it to tell a Copy value from a moved one. Reset
     by [check_program]. *)
 let occurrence_types : (Span.t, ty) Hashtbl.t = Hashtbl.create 256
+
+(** #880/#888 residual: the type of each variable a pattern binds, keyed by
+    the binder's span, so the borrow checker can tell whether a `match` arm
+    moves a non-Copy component out of its scrutinee. *)
+let pattern_binder_types : (Span.t, ty) Hashtbl.t = Hashtbl.create 64
 (** #900: the scheme each top-level function name is bound to, with its
     declared parameter count. A zero-argument call [f()] whose callee is still
     bound to that scheme (not shadowed by a local) calls the declared
@@ -367,6 +372,11 @@ let forward_placeholders : (string, ty) Hashtbl.t = Hashtbl.create 32
     checker typed, keyed by the identifier's span. *)
 let occurrence_is_copy (span : Span.t) : bool option =
   Option.map is_copy_ty (Hashtbl.find_opt occurrence_types span)
+
+(** [Some copy] for a variable bound by a pattern, keyed by the binder's span;
+    [None] when the type checker did not type it. *)
+let pattern_binder_is_copy (span : Span.t) : bool option =
+  Option.map is_copy_ty (Hashtbl.find_opt pattern_binder_types span)
 
 (** [Some copy] for the element type of an [Array[T]] variable occurrence. *)
 let occurrence_elem_is_copy (span : Span.t) : bool option =
@@ -845,7 +855,8 @@ let rec check_pattern (ctx : context) (pat : pattern) (expected : ty)
   match pat with
   | PatWildcard _ ->
     Ok []
-  | PatVar { name; _ } ->
+  | PatVar { name; span } ->
+    Hashtbl.replace pattern_binder_types span expected;
     Ok [(name, expected)]
   | PatLit lit ->
     let lit_ty = type_of_literal lit in
@@ -3012,6 +3023,7 @@ let check_program ?(import_types : (string, scheme) Hashtbl.t option)
   Hashtbl.reset forward_placeholders;
   Hashtbl.reset let_var_rhs_types;
   Hashtbl.reset occurrence_types;
+  Hashtbl.reset pattern_binder_types;
   Hashtbl.reset top_fn_arity;
   let ctx = create_context symbols in
   register_builtins ctx;
