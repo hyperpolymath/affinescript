@@ -89,6 +89,12 @@ let format_quantity_error (face : face) (err : Quantity.quantity_error) : string
          hint: clone or copy the value before reusing it, \
          or declare '%s' as an unrestricted variable"
         id.name id.name
+    | Quantity.LinearVariableUnusedOnPath id ->
+      Printf.sprintf
+        "Ownership error: single-use variable '%s' must be used exactly once, \
+         but one path through the code does not use it\n\
+         hint: use '%s' in every branch, and before every early return"
+        id.name id.name
     | Quantity.ErasedVariableUsed id ->
       Printf.sprintf
         "Ownership error: erased variable '%s' was declared as compile-time-only \
@@ -116,6 +122,11 @@ let format_quantity_error (face : face) (err : Quantity.quantity_error) : string
         "Use-after-move: '%s' is a single-use (own) value but was used more than once.\n\
          hint: clone the value before the second use, or restructure to consume it once"
         id.name
+    | Quantity.LinearVariableUnusedOnPath id ->
+      Printf.sprintf
+        "Resource leak: '%s' is a single-use (own) value that one path never consumes.\n\
+         hint: consume '%s' in every branch, and before every early return"
+        id.name id.name
     | Quantity.ErasedVariableUsed id ->
       Printf.sprintf
         "Compile-time-only value '%s' cannot appear at runtime (it was declared with \
@@ -141,6 +152,11 @@ let format_quantity_error (face : face) (err : Quantity.quantity_error) : string
         "ERROR: '%s' is a single-use resource — you used it more than once.\n\
          A single-use resource can only appear in one place."
         id.name
+    | Quantity.LinearVariableUnusedOnPath id ->
+      Printf.sprintf
+        "ERROR: '%s' is a single-use resource, but one path does not use it.\n\
+         You must use '%s' in every branch, and before every early return."
+        id.name id.name
     | Quantity.ErasedVariableUsed id ->
       Printf.sprintf
         "ERROR: '%s' only exists at compile time and cannot be used at runtime."
@@ -168,6 +184,12 @@ let format_quantity_error (face : face) (err : Quantity.quantity_error) : string
          produce an independent copy, or refactor so it flows through a \
          single consumer."
         id.name
+    | Quantity.LinearVariableUnusedOnPath id ->
+      Printf.sprintf
+        "Linearity error: linear variable '%s' is not consumed on every path.\n\
+         Every branch, and every path to an early return, must consume it \
+         exactly once."
+        id.name
     | Quantity.ErasedVariableUsed id ->
       Printf.sprintf
         "Erasure error: '%s' has multiplicity 0 and exists only at compile time. \
@@ -193,6 +215,11 @@ let format_quantity_error (face : face) (err : Quantity.quantity_error) : string
       Printf.sprintf
         "Resource error: '%s' is a one-shot value — you used it more than once.\n\
          hint: clone before the second use, or restructure so it's consumed only once."
+        id.name
+    | Quantity.LinearVariableUnusedOnPath id ->
+      Printf.sprintf
+        "Resource leak: '%s' is a one-shot value, but one path never uses it.\n\
+         hint: use it in every branch, and before every early return."
         id.name
     | Quantity.ErasedVariableUsed id ->
       Printf.sprintf

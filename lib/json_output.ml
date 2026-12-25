@@ -258,6 +258,10 @@ and of_type_error_body (e : Typecheck.type_error) : diagnostic =
         Printf.sprintf "Linear variable '%s' must be used exactly once, but was used multiple times"
           id.Ast.name,
         Some "Clone the value or change the quantity to omega"
+      | Quantity.LinearVariableUnusedOnPath _ ->
+        "E0304",
+        Quantity.format_quantity_error qerr,
+        Some "Use the variable in every branch, and before every early return"
       | Quantity.ErasedVariableUsed id ->
         "E0302",
         Printf.sprintf "Erased variable '%s' (quantity 0) must not be used at runtime"
@@ -350,6 +354,10 @@ let of_quantity_error ((err, span) : Quantity.quantity_error * Span.t) : diagnos
       Printf.sprintf "Linear variable '%s' must be used exactly once, but was used multiple times"
         id.name,
       Some "Clone the value or change the quantity to omega"
+    | Quantity.LinearVariableUnusedOnPath _ ->
+      "E0304",
+      Quantity.format_quantity_error err,
+      Some "Use the variable in every branch, and before every early return"
     | Quantity.ErasedVariableUsed id ->
       "E0302",
       Printf.sprintf "Erased variable '%s' (quantity 0) must not be used at runtime"

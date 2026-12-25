@@ -546,6 +546,26 @@ function is `(()) -> T`, `fn(()) -> T` (also with an effect row) or
 | `fixed`
 | `test/test_thunk_split_903.ml` (11 cases; the 8 non-control cases fail with
 the #902 library)
+
+| #858
+| A `@linear` binding is used exactly once on every path. The quantity checker
+took the maximum use over the branches of an `if` or `match`, so
+`if c { consume(x) } else { 0 }` dropped `x` when `c` is false and passed
+`check`; it also walked a loop body twice but joined the walks, so a use in a
+`while` or `for` body, once per iteration, counted as one use. Now a loop body
+or condition and an operation-handler arm scale their use by omega (like a
+lambda capture), and a value that one path uses and another does not is an
+error: `if` / `match` / `catch` arms, the right operand of `&&` / `\|\|`, a
+match guard, and an early `return`. A branch that returns does not count
+against the code after it, so
+`if c { return consume(x); } consume(x)` is accepted. Not covered: a
+`@linear` value bound inside a loop body and dropped by `break` or
+`continue`, a body that throws before its use, and a divergent call
+(`panic(..)`) in place of the use, which is rejected.
+| `partial`
+| `test/test_linear_paths_858.ml` (21 cases; with the `5b80eda`
+checker the 12 hole cases are accepted, and the return-in-a-branch control is
+rejected)
 |===
 
 == Still open — read before claiming "sound"

@@ -47,6 +47,7 @@ let () =
       ("forward calls are checked against the signature (#893)", Test_fwd_call_893.tests);
       ("Copy: structural, extern copy marker, where T: Copy (A1)", Test_copy_marker.tests);
       ("option A: the consumes-parameter summary (#880)", Test_consumes_summary.tests);
+      ("@linear is used once on every path (#858)", Test_linear_paths_858.tests);
       ("grade 0 for certified ref arguments (#884 peek-safe)", Test_ref_grade0.tests);
       ("f() calls only zero-parameter functions (#900)", Test_unit_arity_900.tests);
       ("a thunk is not a unit-argument function (#903)", Test_thunk_split_903.tests);
