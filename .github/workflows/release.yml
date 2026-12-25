@@ -1,136 +1,184 @@
 # This workflow is managed by gh actions-lock.
 # SPDX-License-Identifier: MPL-2.0
-# This workflow is managed by gh actions-lock.
-# This workflow is managed by gh actions-lock.
 #
 # Release (ADR-019 / #260 S2). On a `v*` tag: build the AffineScript
-# compiler for each supported platform, attach the raw per-platform
-# binaries plus a single `SHA256SUMS` manifest to the GitHub Release.
-# Releases are the CANONICAL distribution artifact; the thin Deno/JSR
-# shim `@hyperpolymath/affinescript` (#260 S3) downloads + checksum-
-# verifies the binary named for its host triple against SHA256SUMS.
+# compiler for each supported platform and publish one GitHub Release
+# carrying the binaries, the standard library that belongs to them, and a
+# `SHA256SUMS` manifest. Releases are the CANONICAL distribution artifact;
+# the thin Deno/JSR shim `@hyperpolymath/affinescript` (#260 S3) downloads
+# + checksum-verifies the binary named for its host triple.
 #
 # Asset contract (ADR-019; do not rename without amending the ADR + the
-# shim): `affinescript-<target>` raw executables + `SHA256SUMS`
-# (sha256sum format: "<hex>  affinescript-<target>"). Targets:
-#   linux-x64, macos-x64, macos-arm64.  windows-x64 is a tracked
-#   follow-up (native OCaml Windows CI is flaky; #260 S2 is bounded to
-#   the three POSIX targets).
+# shim): `affinescript-<target>` raw executables, `affinescript-stdlib.tar.gz`
+# and `SHA256SUMS` (sha256sum format: "<hex>  <asset>"). Targets:
+#   linux-x64 (built on 22.04: needs glibc 2.35 or newer), macos-x64,
+#   macos-arm64. windows-x64 is a tracked follow-up (native OCaml Windows CI
+#   is flaky; #260 S2 is bounded to the three POSIX targets).
 #
-# Asset handling uses the runner-native `gh` CLI (GITHUB_TOKEN), so no
-# third-party action needs SHA-pinning beyond checkout + setup-ocaml.
+# A pull request that touches this file or tools/release/ is a DRY RUN: it
+# builds, tests and packages everything and publishes nothing. Releases on
+# this repository are immutable once published, so test here, not on a tag.
+#
+# Asset handling uses the runner-native `gh` CLI (GITHUB_TOKEN).
 
 name: Release
 on:
   push:
     tags:
       - 'v*'
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'tools/release/**'
 permissions:
-  contents: write
+  contents: read
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  prepare:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v7.0.1
-      - name: Create the release as a draft (idempotent)
-        # Immutable releases (enabled on this repo) forbid adding assets to a
-        # *published* release — the v0.2.0 build legs hit "HTTP 422: Cannot
-        # upload assets to an immutable release", so it shipped source-only.
-        # Fix: create the release as a DRAFT (still mutable); the build legs
-        # upload binaries into the draft and the checksums job publishes it
-        # last, sealing it atomically with all assets attached.
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          tag="${GITHUB_REF_NAME}"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            echo "release $tag already exists; reusing"
-          else
-            gh release create "$tag" --draft --generate-notes --verify-tag --title "$tag"
-          fi
   build:
-    needs: prepare
     permissions:
-      contents: write
+      contents: read
       id-token: write
       attestations: write
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: linux-x64
           - os: macos-15-intel
             target: macos-x64
-          - os: macos-14
+          - os: macos-15
             target: macos-arm64
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    # macos-x64 took 12-14 minutes on v0.1.1 and v0.2.0.
+    timeout-minutes: 45
     steps:
       - name: Checkout code
         uses: actions/checkout@v7.0.1
-      - name: Set up OCaml
-        uses: ocaml/setup-ocaml@v3.9.1
-        with:
-          ocaml-compiler: "5.1"
+      # Both scripts give OCaml 4.14, the version CI builds and tests with.
+      - name: Set up OCaml (Linux, same script as CI)
+        if: runner.os == 'Linux'
+        run: ./tools/ci/setup-ocaml.sh
+      - name: Set up OCaml (macOS)
+        if: runner.os == 'macOS'
+        run: ./tools/release/setup-ocaml-macos.sh
       - name: Install dependencies
         run: opam install . --deps-only --yes
       - name: Bake release version into source (#297)
-        # Single source of truth for the compiler version string lives
-        # in `lib/version.ml`; `dune-project` mirrors it for opam.  The
-        # release workflow rewrites both from the tag so every emitted
-        # binary self-reports the right number (--version, REPL banner,
-        # LSP serverInfo, ONNX producer_version).
+        # Single source of truth for the compiler version string lives in
+        # `lib/version.ml`; `dune-project` mirrors it for opam. A tag build
+        # rewrites both from the tag so every emitted binary self-reports the
+        # right number (--version, REPL banner, LSP serverInfo, ONNX
+        # producer_version). A dry run keeps what is committed.
         run: |
-          v="${GITHUB_REF_NAME#v}"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            v="${GITHUB_REF_NAME#v}"
+          else
+            v=$(sed -n 's/^let value = "\(.*\)"$/\1/p' lib/version.ml)
+          fi
+          case "$v" in
+            ''|*[!0-9A-Za-z.-]*) echo "::error::unusable version '$v'"; exit 1 ;;
+            *) echo "building version $v" ;;
+          esac
           # Use `sed -i.bak` (backup-suffix attached): both GNU sed (Linux) and
-          # BSD sed (macOS) accept it. Bare `sed -i "s/..."` makes BSD sed treat
-          # the script as the backup suffix and the filename as a command, dying
-          # with "extra characters at the end of l command" — which is exactly
-          # why the v0.2.0 macOS legs failed before building anything.
+          # BSD sed (macOS) accept it.
           sed -i.bak "s/^let value = .*/let value = \"$v\"/" lib/version.ml
-          sed -i.bak "s/^(version .*)/(version $v)/" .build/dune-project
-          rm -f lib/version.ml.bak .build/dune-project.bak
-          echo "Baked version: $v"
-          grep '^let value' lib/version.ml
-          grep '^(version' .build/dune-project
+          sed -i.bak "s/^(version .*)/(version $v)/" dune-project
+          rm -f lib/version.ml.bak dune-project.bak
+          grep -qxF "let value = \"$v\"" lib/version.ml
+          grep -qxF "(version $v)" dune-project
+          echo "VERSION=$v" >>"$GITHUB_ENV"
       - name: Build release
         run: opam exec -- dune build --release
       - name: Stage the binary
         run: |
           install -m 0755 _build/default/bin/main.exe \
             "affinescript-${{ matrix.target }}"
+      - name: Smoke test the binary
+        run: ./tools/release/smoke.sh "affinescript-${{ matrix.target }}" stdlib "$VERSION"
       - name: Attest build provenance
+        if: github.ref_type == 'tag'
         uses: actions/attest-build-provenance@v4.2.2
         with:
           subject-path: 'affinescript-${{ matrix.target }}'
-      - name: Upload the binary to the release
+      - name: Keep the binary for packaging
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: bin-${{ matrix.target }}
+          path: affinescript-${{ matrix.target }}
+          if-no-files-found: error
+  package:
+    needs: build
+    # The oldest glibc we claim, so the packaged Linux binary is proven on it.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7.0.1
+      - name: Assemble the release assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release upload "${GITHUB_REF_NAME}" \
-            "affinescript-${{ matrix.target }}" --clobber
-  checksums:
-    needs: build
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --dir downloaded --pattern 'bin-*'
+          mkdir assets
+          for t in linux-x64 macos-x64 macos-arm64; do
+            install -m 0755 "downloaded/bin-$t/affinescript-$t" assets/
+          done
+          ./tools/release/pack-stdlib.sh assets/affinescript-stdlib.tar.gz
+          (cd assets && sha256sum affinescript-* >SHA256SUMS && sha256sum -c SHA256SUMS && cat SHA256SUMS)
+      - name: Smoke test the packaged pair
+        run: |
+          mkdir unpacked
+          tar -xzf assets/affinescript-stdlib.tar.gz -C unpacked
+          v=$(assets/affinescript-linux-x64 --version)
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "::error::binary says $v, tag is $GITHUB_REF_NAME"; exit 1; }
+          fi
+          ./tools/release/smoke.sh assets/affinescript-linux-x64 unpacked/stdlib "$v"
+      - name: Attest the standard library
+        if: github.ref_type == 'tag'
+        uses: actions/attest-build-provenance@v4.2.2
+        with:
+          subject-path: 'assets/affinescript-stdlib.tar.gz'
+      - name: Keep the assets
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: release-assets
+          path: assets/
+          if-no-files-found: error
+  publish:
+    needs: package
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
     steps:
-      - name: Collect binaries and publish SHA256SUMS
+      - name: Publish the release with every asset attached
+        # Immutable releases (enabled on this repo) forbid adding assets to a
+        # *published* release, so assets go into a draft and publishing comes
+        # last, sealing them atomically. Nothing exists until every build and
+        # smoke test has passed.
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          tag="${GITHUB_REF_NAME}"
-          mkdir -p dl
-          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir dl --pattern 'affinescript-*'
-          ( cd dl && sha256sum affinescript-* | sort -k2 > SHA256SUMS )
-          cat dl/SHA256SUMS
-          gh release upload "$tag" --repo "$GITHUB_REPOSITORY" dl/SHA256SUMS --clobber
-          # Seal the release last. Under immutable releases assets can only be
-          # added while the release is a draft, so publish only once all four
-          # assets (three binaries + SHA256SUMS) are attached.
-          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          tag="$GITHUB_REF_NAME"
+          gh run download "$GITHUB_RUN_ID" --dir assets --name release-assets
+          (cd assets && sha256sum -c SHA256SUMS)
+          if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null); then
+            [ "$draft" = true ] || { echo "::error::release $tag is already published and cannot change"; exit 1; }
+            gh release upload "$tag" assets/* --clobber
+          else
+            gh release create "$tag" assets/* --draft --generate-notes --verify-tag --title "$tag"
+          fi
+          gh release edit "$tag" --draft=false --latest

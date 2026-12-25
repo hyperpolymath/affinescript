@@ -15,6 +15,15 @@ https://semver.org/spec/v2.0.0.html[Semantic Versioning].
 
 === [Unreleased]
 
+==== Changed
+
+* Release: `v*` releases now carry `affinescript-stdlib.tar.gz` (the standard
+library that belongs to the binaries), covered by `SHA256SUMS`. The Linux
+binary is built on Ubuntu 22.04, `macos-arm64` on `macos-15`, and all builds
+use OCaml 4.14.2 as CI does. Every binary is smoke-tested before anything is
+published, and a pull request touching the release files is a dry run (Refs
+#260)
+
 ==== Removed
 
 * `--deno-esm` / `-o FILE.deno.js` is a hard error (E0826). Bun-ESM

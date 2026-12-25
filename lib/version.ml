@@ -16,4 +16,4 @@
  * release commit, this reflects whatever was last committed to main,
  * matching `dune-project`'s declared version. *)
 
-let value = "0.1.1"
+let value = "0.3.0"
