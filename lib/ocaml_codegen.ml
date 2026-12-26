@@ -95,7 +95,7 @@ let rec gen_expr (e : expr) : string =
       let f = match ei_else with Some e -> gen_expr e | None -> "()" in
       Printf.sprintf "(if %s then %s else %s)" c t f
   | ExprLet { el_pat; el_value; el_body; _ } ->
-      let var = match el_pat with PatVar id -> mangle id.name | _ -> "_" in
+      let var = match el_pat with (PatVar id | PatBind (_, id)) -> mangle id.name | _ -> "_" in
       let v = gen_expr el_value in
       let body = match el_body with Some e -> gen_expr e | None -> "()" in
       Printf.sprintf "(let %s = %s in %s)" var v body
@@ -136,7 +136,7 @@ let rec gen_expr (e : expr) : string =
 and gen_pattern (p : pattern) : string =
   match p with
   | PatWildcard _ -> "_"
-  | PatVar id -> mangle id.name
+  | (PatVar id | PatBind (_, id)) -> mangle id.name
   | PatLit lit -> gen_literal lit
   | PatCon (id, args) ->
       if args = [] then mangle id.name
@@ -186,7 +186,7 @@ and gen_block (blk : block) : string =
   | _  -> "(" ^ String.concat "; " stmts ^ "; " ^ tail ^ ")"
 
 and gen_stmt = function
-  | StmtLet { sl_pat = PatVar id; sl_value; _ } ->
+  | StmtLet { sl_pat = (PatVar id | PatBind (_, id)); sl_value; _ } ->
       Printf.sprintf "let %s = %s in ()" (mangle id.name) (gen_expr sl_value)
       (* Note: this fragment is then sequenced by gen_block. For trivial MVP
          we approximate with `let _ = ... in ()` style sequencing, which

@@ -56,7 +56,7 @@ let rec gen_expr (e : expr) : string =
       let f = match ei_else with Some e -> gen_expr e | None -> "Nil" in
       Printf.sprintf "case %s { True -> %s False -> %s }" c t f
   | ExprLet { el_pat; el_value; el_body; _ } ->
-      let var = match el_pat with PatVar id -> mangle id.name | _ -> "_" in
+      let var = match el_pat with (PatVar id | PatBind (_, id)) -> mangle id.name | _ -> "_" in
       let v = gen_expr el_value in
       let body = match el_body with Some e -> gen_expr e | None -> "Nil" in
       Printf.sprintf "{ let %s = %s\n  %s }" var v body
@@ -83,7 +83,7 @@ let rec gen_expr (e : expr) : string =
 and gen_pattern (p : pattern) : string =
   match p with
   | PatWildcard _ -> "_"
-  | PatVar id -> mangle id.name
+  | (PatVar id | PatBind (_, id)) -> mangle id.name
   | PatLit lit -> gen_lit lit
   | PatCon (id, args) ->
       if args = [] then id.name
@@ -110,7 +110,7 @@ and gen_block (blk : block) : string =
   "{\n  " ^ String.concat "\n  " stmts ^ "\n  " ^ tail ^ "\n}"
 
 and gen_stmt = function
-  | StmtLet { sl_pat = PatVar id; sl_value; sl_ty; _ } ->
+  | StmtLet { sl_pat = (PatVar id | PatBind (_, id)); sl_value; sl_ty; _ } ->
       Printf.sprintf "let %s = %s" (mangle id.name)
         (gen_value_with_hint sl_ty sl_value)
   | StmtLet _ -> ""

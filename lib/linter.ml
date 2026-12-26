@@ -116,7 +116,7 @@ let is_screaming_snake_case (s : string) : bool =
 let rec pattern_vars (pat : pattern) : (string * Span.t) list =
   match pat with
   | PatWildcard _ -> []
-  | PatVar id -> [(id.name, id.span)]
+  | (PatVar id | PatBind (_, id)) -> [(id.name, id.span)]
   | PatLit _ -> []
   | PatTuple pats -> List.concat_map pattern_vars pats
   | PatRecord (fields, _) ->
@@ -234,7 +234,7 @@ and span_of_expr (e : expr) : Span.t =
 
 and span_of_pattern (pat : pattern) : Span.t =
   match pat with
-  | PatVar id -> id.span
+  | (PatVar id | PatBind (_, id)) -> id.span
   | PatWildcard s -> s
   | PatLit lit ->
     (match lit with

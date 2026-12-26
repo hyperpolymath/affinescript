@@ -645,7 +645,7 @@ let rec gen_gc_expr (ctx : gc_ctx) (expr : expr) : (gc_ctx * gc_instr list) cg_r
     let* (ctx1, rhs_code) = gen_gc_expr ctx lb.el_value in
     let vt = gc_valtype_of_expr lb.el_value in
     begin match lb.el_pat with
-      | PatVar id ->
+      | (PatVar id | PatBind (_, id)) ->
         let (ctx2, local_idx) = alloc_local ctx1 id.name vt in
 
         (* Track GC struct type when RHS is a structural value *)
@@ -741,7 +741,7 @@ let rec gen_gc_expr (ctx : gc_ctx) (expr : expr) : (gc_ctx * gc_instr list) cg_r
               let* (c', body_code) = gen_gc_expr c_acc arm.ma_body in
               Ok (c', body_code)  (* Wildcard: ignore default, use body *)
 
-            | PatVar id ->
+            | (PatVar id | PatBind (_, id)) ->
               let (c_with_var, var_idx) = alloc_local c_acc id.name GcAnyref in
               let* (c', body_code) = gen_gc_expr c_with_var arm.ma_body in
               Ok (c',
@@ -839,7 +839,7 @@ let rec gen_gc_expr (ctx : gc_ctx) (expr : expr) : (gc_ctx * gc_instr list) cg_r
                     let* (c, code) = acc in
                     match sp with
                     | PatWildcard _ -> Ok (c, code)
-                    | PatVar id ->
+                    | (PatVar id | PatBind (_, id)) ->
                       (* Construction boxed i32 args via ref.i31. Mirror
                          that here: extract the anyref payload, downcast to
                          i31, unbox to i32, bind as I32 local. Assumes the
@@ -1052,7 +1052,7 @@ and gen_gc_stmt (ctx : gc_ctx) (stmt : stmt) : (gc_ctx * gc_instr list) cg_resul
     let vt = gc_valtype_of_expr sl.sl_value in
     begin match sl.sl_pat with
 
-      | PatVar id ->
+      | (PatVar id | PatBind (_, id)) ->
         let (ctx2, local_idx) = alloc_local ctx1 id.name vt in
 
         (* Track GC struct type index when RHS is a structural allocation *)
@@ -1081,7 +1081,7 @@ and gen_gc_stmt (ctx : gc_ctx) (stmt : stmt) : (gc_ctx * gc_instr list) cg_resul
           List.fold_left (fun acc (i, sub_pat) ->
             let* (c, codes) = acc in
             begin match sub_pat with
-              | PatVar id ->
+              | (PatVar id | PatBind (_, id)) ->
                 let (c', var_idx) = alloc_local c id.name GcAnyref in
                 let load = match type_idx_opt with
                   | Some tidx ->
@@ -1165,7 +1165,7 @@ and gen_gc_stmt (ctx : gc_ctx) (stmt : stmt) : (gc_ctx * gc_instr list) cg_resul
     in
 
     begin match pat with
-      | PatVar item_id ->
+      | (PatVar item_id | PatBind (_, item_id)) ->
         let (ctx5, item_local) = alloc_local ctx4 item_id.name GcAnyref in
         let* (ctx_final, body_code) = gen_gc_block ctx5 body in
         Ok (ctx_final, init_code @ [GcBlock (GcBtEmpty,

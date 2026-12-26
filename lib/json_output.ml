@@ -303,6 +303,15 @@ let of_borrow_error (e : Borrow.borrow_error) : diagnostic =
     | Borrow.CannotBorrowAsMutable _ ->
       "E0506", Borrow.format_borrow_error e,
       Some "Declare the binding with `let mut` to allow mutable borrows"
+    | Borrow.UseWhileExclusivelyBorrowed _ ->
+      "E0507", Borrow.format_borrow_error e,
+      Some "Use the value only after the exclusive borrow's last use"
+    | Borrow.LinearCapturedByClosure _ ->
+      "E0508", Borrow.format_borrow_error e,
+      Some "Inline the use, or move the @linear binding into the closure body"
+    | Borrow.BindingModeOutsideMatch _ ->
+      "E0509", Borrow.format_borrow_error e,
+      Some "Binding modes `ref x` / `own x` belong in match arm patterns"
   in
   { severity = Error; code; message; span = Span.dummy; help; labels = [] }
 

@@ -74,7 +74,7 @@ and gen_lit = function
 
 let rec gen_stmt (s : stmt) : string =
   match s with
-  | StmtLet { sl_pat = PatVar id; sl_value; sl_ty; _ } ->
+  | StmtLet { sl_pat = (PatVar id | PatBind (_, id)); sl_value; sl_ty; _ } ->
       let ty = match sl_ty with Some t -> scalar_of t | None -> "int" in
       Printf.sprintf "%s %s = %s;" ty id.name (gen_expr sl_value)
   | StmtLet _ -> unsupported "destructuring let"

@@ -117,7 +117,7 @@ let rec gen_expr (e : expr) : string =
          a parent expression. We emit it inline so:
            let v = e1 in e2   ↦   (e2) with { v = e1; } *)
       let var = match el_pat with
-        | PatVar id -> mangle id.name
+        | (PatVar id | PatBind (_, id)) -> mangle id.name
         | _ -> unsupported "non-variable let binding not supported in Faust"
       in
       let body = match el_body with
@@ -161,7 +161,7 @@ and gen_block (blk : block) : string =
      earlier bindings are visible to later ones via Faust's scope rules. *)
   let withs = List.filter_map (fun s ->
     match s with
-    | StmtLet { sl_pat = PatVar id; sl_value; _ } ->
+    | StmtLet { sl_pat = (PatVar id | PatBind (_, id)); sl_value; _ } ->
         Some (Printf.sprintf "%s = %s;" (mangle id.name) (gen_expr sl_value))
     | StmtLet _ -> unsupported "destructuring let not supported in Faust"
     | StmtExpr _ -> unsupported "statement-form expression not supported in Faust"

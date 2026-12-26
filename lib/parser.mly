@@ -1366,6 +1366,14 @@ pattern_primary:
      variable here as well (#682). */
   | TOTAL { PatVar (mk_ident "total" $startpos $endpos) }
   | name = lower_ident { PatVar (mk_ident name $startpos $endpos) }
+  /* Explicit binding modes (borrowing match). `ref x` binds a shared borrow of
+     the matched component; `own x` binds it by value, which moves a non-Copy
+     component out of the scrutinee. A plain `x` takes the default mode: a
+     borrow when the scrutinee is a place behind a `ref`, by value otherwise. */
+  | REF name = lower_ident
+    { PatBind (Ref, mk_ident name $startpos(name) $endpos(name)) }
+  | OWN name = lower_ident
+    { PatBind (Own, mk_ident name $startpos(name) $endpos(name)) }
   | n = INT { PatLit (LitInt (n, mk_span $startpos $endpos)) }
   | c = CHAR { PatLit (LitChar (c, mk_span $startpos $endpos)) }
   | s = STRING { PatLit (LitString (s, mk_span $startpos $endpos)) }

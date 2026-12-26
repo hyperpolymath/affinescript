@@ -87,6 +87,11 @@ and effect_expr =
 type pattern =
   | PatWildcard of Span.t                            (** _ *)
   | PatVar of ident                                  (** x *)
+  | PatBind of ownership * ident                     (** ref x / own x: an explicit binding mode.
+                                                          A plain [PatVar] takes the default mode:
+                                                          by value, or by shared borrow when the
+                                                          scrutinee is a place behind a [ref]
+                                                          (borrowing match, see lib/borrow.ml). *)
   | PatLit of literal                                (** 42, "hello" *)
   | PatCon of ident * pattern list                   (** Some(x) *)
   | PatTuple of pattern list                         (** (a, b, c) *)
@@ -568,7 +573,7 @@ let fn_body_contains_return : fn_body -> bool = function
 let rec pattern_binders (pat : pattern) : string list =
   match pat with
   | PatWildcard _ | PatLit _ -> []
-  | PatVar id -> [id.name]
+  | (PatVar id | PatBind (_, id)) -> [id.name]
   | PatTuple pats -> List.concat_map pattern_binders pats
   | PatRecord (fields, _) ->
     List.concat_map (fun (id, pat_opt) ->

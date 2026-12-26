@@ -855,7 +855,7 @@ let rec check_pattern (ctx : context) (pat : pattern) (expected : ty)
   match pat with
   | PatWildcard _ ->
     Ok []
-  | PatVar { name; span } ->
+  | (PatVar { name; span } | PatBind (_, { name; span })) ->
     Hashtbl.replace pattern_binder_types span expected;
     Ok [(name, expected)]
   | PatLit lit ->

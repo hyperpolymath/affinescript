@@ -42,7 +42,7 @@ let rec type_is_int_array : type_expr -> bool = function
 
 (** Simple-variable pattern name, if [pat] binds exactly one name. *)
 let pat_var_name : pattern -> string option = function
-  | PatVar id -> Some id.name
+  | (PatVar id | PatBind (_, id)) -> Some id.name
   | _ -> None
 
 (** Builtins whose return type is unambiguously [Int]. Calls to these

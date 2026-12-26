@@ -456,6 +456,7 @@ ____
 ----
 pattern       = '_'                                (* wildcard *)
               | ident                              (* binding *)
+              | ( 'ref' | 'own' ) ident             (* explicit binding mode; match arms only, see 4.6 *)
               | literal                            (* literal match *)
               | upper_ident [ '(' pattern { ',' pattern } ')' ]   (* variant *)
               | '(' pattern { ',' pattern } ')'    (* tuple *)
@@ -848,6 +849,41 @@ drop(ptr(a), σ) where σ(a) = (v, Owned):
 use(ptr(a), σ) where σ(a) = (_, Moved):
   → ERROR
 ....
+
+== 4.6 Binding Modes in Match (Borrowing Match)
+
+Each binder of a `match` arm pattern binds its component by value or by shared
+borrow. `ref x` binds a shared borrow and `own x` binds by value. A plain `x`
+takes the default mode: a shared borrow when the scrutinee is a place behind a
+`ref` (a `ref` parameter, a field or element of one, or a binder that is itself
+borrowed), and by value otherwise. In `match (a, b)` with a tuple pattern of the
+same length, each element is matched as `match a` would be.
+
+....
+by value, non-Copy component:  the scrutinee place is moved for the arm
+by value, Copy component:      nothing is moved
+shared borrow:                 nothing is moved; the binder is a loan for the arm
+ref x against an owned place:  that place is also borrowed for the arm
+....
+
+A borrowed binder may be read, passed to a `ref` or non-consuming parameter
+and matched again. It may not be moved: a `let` of it, an aggregate holding it,
+a consuming argument and leaving the arm as a value (a tail or a `return`) are
+rejected (`CannotMoveOutOfBorrow`, E0505), and so is `own x` against a borrowed
+place. Copy it to keep it (`s ++ ""` for a `String`). Binding modes are
+rejected in `let`, `for`, catch-arm and handler patterns
+(`BindingModeOutsideMatch`, E0509). A `mut` parameter keeps the by-value
+default. Status and tests: `docs/SOUNDNESS.adoc` rows #880 and #888.
+
+[source,affinescript]
+----
+fn size(ref t: Tree) -> Int {
+  match t {
+    Leaf(s) => len(s),          // s borrows; the caller keeps t
+    Node(kids) => len(kids),
+  }
+}
+----
 
 '''''
 

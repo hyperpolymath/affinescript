@@ -1,0 +1,206 @@
+(* SPDX-License-Identifier: MPL-2.0 *)
+(* SPDX-FileCopyrightText: 2026 Jonathan D.A. Jewell (hyperpolymath) *)
+
+(** Borrowing match: binding modes for [match] arm patterns.
+
+    A binder binds its component by value or by shared borrow. [ref x] and
+    [own x] say which; a plain binder takes the default, which is a borrow
+    when the scrutinee is a place behind a [ref] and by value otherwise.
+
+    The hole this closes is the other side of #888 (see
+    test_match_move_888.ml): a function could not read a non-Copy payload of
+    its own [ref] parameter at all, because any binder moved it. The rules
+    that keep it sound are the #888 ones: a borrowed binder is a loan, so it
+    can be read and lent on but never moved.
+
+    Same pipeline as `affinescript check` (see test_let_move_880.ml). *)
+
+open Affinescript
+
+let check = Test_let_move_880.check
+let show = Test_let_move_880.show
+
+let prelude =
+  "module P;\n\
+   struct Point { x: Int, y: Int, tag: String }\n\
+   enum Box { Full(Point), Empty }\n\
+   struct Wrap { inner: Box, n: Int }\n\
+   enum Tree { Leaf(String), Node(Array[Tree]) }\n\
+   fn consume(own p: Point) -> Int { p.x }\n\
+   fn px(ref p: Point) -> Int { p.x }\n\
+   fn eat(own b: Box) -> Int { 0 }\n"
+
+let mk = "Full(#{ x: 1, y: 2, tag: \"t\" })"
+
+let expect_passed name src =
+  match check src with
+  | Test_let_move_880.Passed -> ()
+  | v -> Alcotest.failf "%s: must be accepted, got %s" name (show v)
+
+let expect_move_out name src =
+  match check src with
+  | Test_let_move_880.Borrow_error (Borrow.CannotMoveOutOfBorrow _) -> ()
+  | v -> Alcotest.failf "%s: expected CannotMoveOutOfBorrow, got %s" name (show v)
+
+let expect_use_after_move name src =
+  match check src with
+  | Test_let_move_880.Borrow_error (Borrow.UseAfterMove _) -> ()
+  | v -> Alcotest.failf "%s: expected UseAfterMove, got %s" name (show v)
+
+let expect_move_while_borrowed name src =
+  match check src with
+  | Test_let_move_880.Borrow_error (Borrow.MoveWhileBorrowed _) -> ()
+  | v -> Alcotest.failf "%s: expected MoveWhileBorrowed, got %s" name (show v)
+
+let expect_mode_outside name src =
+  match check src with
+  | Test_let_move_880.Borrow_error (Borrow.BindingModeOutsideMatch _) -> ()
+  | v -> Alcotest.failf "%s: expected BindingModeOutsideMatch, got %s" name (show v)
+
+let tests = [
+  (* ---- default mode: a place behind a ref is matched by borrow ---- *)
+  Alcotest.test_case "b1: read a non-Copy payload of a ref parameter; caller keeps it"
+    `Quick (fun () ->
+      expect_passed "b1"
+        (prelude
+         ^ "fn tag_x(ref b: Box) -> Int { match b { Full(p) => p.x, Empty => 0 } }\n\
+            fn main() -> Int { let q = " ^ mk ^ "; tag_x(q) + tag_x(q) + eat(q) }\n"));
+  Alcotest.test_case "b2: lend a borrowed binder to a ref parameter" `Quick (fun () ->
+    expect_passed "b2"
+      (prelude
+       ^ "fn f(ref b: Box) -> Int { match b { Full(p) => px(p) + px(p), Empty => 0 } }\n\
+          fn main() -> Int { let q = " ^ mk ^ "; f(q) + f(q) }\n"));
+  Alcotest.test_case "b3: a recursive reader over a borrowed tree (JSON-shaped)"
+    `Quick (fun () ->
+      expect_passed "b3"
+        (prelude
+         ^ "fn size(ref t: Tree) -> Int {\n\
+              match t { Leaf(s) => len(s), Node(kids) => {\n\
+                let mut n = 0; for k in kids { n = n + size(k); } n } } }\n\
+            fn main() -> Int { let t = Node([Leaf(\"a\"), Leaf(\"bc\")]); size(t) + size(t) }\n"));
+  Alcotest.test_case "b4: a field of a ref parameter is matched by borrow" `Quick (fun () ->
+    expect_passed "b4"
+      (prelude
+       ^ "fn g(ref w: Wrap) -> Int { match w.inner { Full(p) => p.x + w.n, Empty => w.n } }\n\
+          fn main() -> Int { let w = #{ inner: " ^ mk ^ ", n: 3 }; g(w) + g(w) }\n"));
+  Alcotest.test_case "b5: a tuple of ref parameters, element by element" `Quick (fun () ->
+    expect_passed "b5"
+      (prelude
+       ^ "fn both(ref a: Box, ref b: Box) -> Int {\n\
+            match (a, b) { (Full(p), Full(r)) => p.x + r.x, _ => 0 } }\n\
+          fn main() -> Int { let q = " ^ mk ^ "; let r = " ^ mk ^ ";\n\
+            both(q, r) + both(q, r) + eat(q) + eat(r) }\n"));
+  Alcotest.test_case "b6: a borrowed binder matched again stays borrowed" `Quick (fun () ->
+    expect_passed "b6"
+      (prelude
+       ^ "enum Two { Pair(Box, Box) }\n\
+          fn h(ref t: Two) -> Int {\n\
+            match t { Pair(a, b) => match a { Full(p) => p.x, Empty => 0 } } }\n\
+          fn main() -> Int { let t = Pair(" ^ mk ^ ", Empty); h(t) + h(t) }\n"));
+  (* ---- explicit modes ---- *)
+  Alcotest.test_case "b7: `ref p` on an owned value leaves it owned" `Quick (fun () ->
+    expect_passed "b7"
+      (prelude
+       ^ "fn main() -> Int { let q = " ^ mk ^ ";\n\
+          let a = match q { Full(ref p) => p.x, Empty => 0 };\n\
+          a + eat(q) }\n"));
+  Alcotest.test_case "b8: `own p` on an owned value moves it, as the default does"
+    `Quick (fun () ->
+      expect_passed "b8"
+        (prelude
+         ^ "fn main() -> Int { let q = " ^ mk ^ ";\n\
+            match q { Full(own p) => consume(p), Empty => 0 } }\n"));
+  Alcotest.test_case "b9: `own p` then reuse of the owned value is rejected" `Quick
+    (fun () ->
+      expect_use_after_move "b9"
+        (prelude
+         ^ "fn main() -> Int { let q = " ^ mk ^ ";\n\
+            let a = match q { Full(own p) => consume(p), Empty => 0 };\n\
+            a + eat(q) }\n"));
+  (* ---- a borrowed binder is never moved ---- *)
+  Alcotest.test_case "n1: returning a borrowed binder by value is rejected" `Quick
+    (fun () ->
+      expect_move_out "n1"
+        (prelude
+         ^ "fn get(ref b: Box) -> Point {\n\
+              match b { Full(p) => p, Empty => #{ x: 0, y: 0, tag: \"\" } } }\n\
+            fn main() -> Int { let q = " ^ mk ^ "; px(get(q)) }\n"));
+  Alcotest.test_case "n2: let-binding a borrowed binder is rejected" `Quick (fun () ->
+    expect_move_out "n2"
+      (prelude
+       ^ "fn f(ref b: Box) -> Int { match b { Full(p) => { let k = p; k.x }, Empty => 0 } }\n\
+          fn main() -> Int { let q = " ^ mk ^ "; f(q) }\n"));
+  Alcotest.test_case "n3: consuming a borrowed binder is rejected" `Quick (fun () ->
+    expect_move_out "n3"
+      (prelude
+       ^ "fn f(ref b: Box) -> Int { match b { Full(p) => consume(p), Empty => 0 } }\n\
+          fn main() -> Int { let q = " ^ mk ^ "; f(q) }\n"));
+  Alcotest.test_case "n4: storing a borrowed binder in an aggregate is rejected" `Quick
+    (fun () ->
+      expect_move_out "n4"
+        (prelude
+         ^ "fn f(ref b: Box) -> Int { match b { Full(p) => len([p]), Empty => 0 } }\n\
+            fn main() -> Int { let q = " ^ mk ^ "; f(q) }\n"));
+  Alcotest.test_case "n5: `own p` against a ref parameter is rejected" `Quick (fun () ->
+    expect_move_out "n5"
+      (prelude
+       ^ "fn f(ref b: Box) -> Int { match b { Full(own p) => consume(p), Empty => 0 } }\n\
+          fn main() -> Int { let q = " ^ mk ^ "; f(q) }\n"));
+  Alcotest.test_case "n6: consuming an explicit `ref p` is rejected" `Quick (fun () ->
+    expect_move_out "n6"
+      (prelude
+       ^ "fn main() -> Int { let q = " ^ mk ^ ";\n\
+          match q { Full(ref p) => consume(p), Empty => 0 } }\n"));
+  Alcotest.test_case "n7: moving the scrutinee while `ref p` is live is rejected" `Quick
+    (fun () ->
+      expect_move_while_borrowed "n7"
+        (prelude
+         ^ "fn main() -> Int { let q = " ^ mk ^ ";\n\
+            match q { Full(ref p) => { let n = eat(q); n + p.x }, Empty => 0 } }\n"));
+  Alcotest.test_case "n9: assigning the scrutinee while `ref p` is live is rejected"
+    `Quick (fun () ->
+      expect_move_while_borrowed "n9"
+        (prelude
+         ^ "fn main() -> Int { let mut q = " ^ mk ^ ";\n\
+            match q { Full(ref p) => { q = Empty; p.x }, Empty => 0 } }\n"));
+  Alcotest.test_case "n8: a move through a tuple pattern is recorded" `Quick (fun () ->
+    expect_use_after_move "n8"
+      (prelude
+       ^ "fn main() -> Int { let q = " ^ mk ^ "; let r = Empty;\n\
+          let a = match (q, r) { (Full(p), _) => consume(p), _ => 0 };\n\
+          a + eat(q) }\n"));
+  (* ---- modes belong to match arms ---- *)
+  Alcotest.test_case "e1: `ref` in a let pattern is rejected" `Quick (fun () ->
+    expect_mode_outside "e1"
+      (prelude
+       ^ "fn main() -> Int { let p = #{ x: 1, y: 2, tag: \"t\" }; let ref k = p; 0 }\n"));
+  Alcotest.test_case "e2: `own` in a for pattern is rejected" `Quick (fun () ->
+    expect_mode_outside "e2"
+      (prelude
+       ^ "fn main() -> Int { let mut n = 0; for own k in [1, 2] { n = n + k; } n }\n"));
+  (* ---- parse: the mode is kept in the tree ---- *)
+  Alcotest.test_case "p1: `ref x` and `own x` parse to PatBind" `Quick (fun () ->
+    let prog =
+      Parse_driver.parse_string ~file:"<p1>"
+        "fn f(own b: Box) -> Int { match b { Full(ref p) => 0, Pair(own a, c) => 1 } }"
+    in
+    let rec pats acc (e : Ast.expr) = match e with
+      | Ast.ExprSpan (e, _) -> pats acc e
+      | Ast.ExprMatch em -> List.map (fun (a : Ast.match_arm) -> a.ma_pat) em.em_arms @ acc
+      | _ -> acc
+    in
+    let arms = List.concat_map (function
+      | Ast.TopFn { fd_body = Ast.FnBlock { blk_expr = Some e; _ }; _ } -> pats [] e
+      | Ast.TopFn { fd_body = Ast.FnExpr e; _ } -> pats [] e
+      | _ -> []) prog.Ast.prog_decls in
+    let rec modes (p : Ast.pattern) = match p with
+      | Ast.PatBind (Ast.Ref, id) -> [ "ref " ^ id.name ]
+      | Ast.PatBind (Ast.Own, id) -> [ "own " ^ id.name ]
+      | Ast.PatBind (Ast.Mut, id) -> [ "mut " ^ id.name ]
+      | Ast.PatVar id -> [ id.name ]
+      | Ast.PatCon (_, ps) -> List.concat_map modes ps
+      | _ -> [ "?" ]
+    in
+    Alcotest.(check (list string)) "binders"
+      [ "ref p"; "own a"; "c" ] (List.concat_map modes arms));
+]

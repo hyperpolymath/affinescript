@@ -131,6 +131,13 @@ type state = {
       [p] a second time. #888. *)
   mutable param_loans : (Symbol.symbol_id * borrow) list;
 
+  (** Borrowing match: the [param_loans] entries that are match binders
+      rather than [ref] parameters. A [ref] parameter may be returned (the
+      result carries the caller's borrow through the return-borrow
+      summary); a borrowed binder has no such summary, so it may not leave
+      its arm as a value. *)
+  mutable borrowed_binders : Symbol.symbol_id list;
+
   (** Sym-ids of bindings declared @linear (`QOne`) in the current
       function — surfaced as explicit `@linear` annotations on lets/params
       and as inferred `QOne` from a [Cmd _] type annotation.  Maintained
@@ -186,6 +193,11 @@ type borrow_error =
           variable at the lambda's span — capturing extends consumption
           beyond what the @linear contract can be checked at borrow time
           (a closure may be called 0..N times). CORE-01 pt3 Slice D / #177. *)
+  | BindingModeOutsideMatch of Span.t
+      (** an explicit binding mode ([ref x] / [own x]) in a [let], [for] or
+          lambda pattern. Binding modes are defined for [match] arms only
+          (borrowing match); elsewhere they are rejected rather than read as
+          a by-value binding that the source says is a borrow. *)
 [@@deriving show]
 
 type 'a result = ('a, borrow_error) Result.t
@@ -302,7 +314,7 @@ let compute_ret_borrow_params (lookup : string -> int list option)
      the parameter it shadows for the rest of the scan. *)
   let record_let (pat : pattern) (value : expr) : unit =
     match pat with
-    | PatVar id -> Hashtbl.replace local_origins id.name (origins_of_ref_source value)
+    | (PatVar id | PatBind (_, id)) -> Hashtbl.replace local_origins id.name (origins_of_ref_source value)
     | _ -> ()
   in
   (* [walk_tail] visits an expression in *return/tail* position: its value, if
@@ -442,6 +454,7 @@ let create () : state =
     block_local_syms = [];
     callee_owned_params = [];
     param_loans = [];
+    borrowed_binders = [];
     linear_bindings = [];
     result_borrows = [];
     next_origin = 1;   (* 0 is reserved as default_origin (the M1 global origin) *)
@@ -500,13 +513,44 @@ let add_fn_signature (ctx : context) (fd : fn_decl) : unit =
 let rec pat_binders_sp (p : pattern) : (string * Span.t) list =
   match p with
   | PatWildcard _ | PatLit _ -> []
-  | PatVar id -> [ (id.name, id.span) ]
+  | (PatVar id | PatBind (_, id)) -> [ (id.name, id.span) ]
   | PatAs (id, q) -> (id.name, id.span) :: pat_binders_sp q
   | PatTuple ps | PatCon (_, ps) -> List.concat_map pat_binders_sp ps
   | PatRecord (fs, _) ->
     List.concat_map (fun ((id : ident), po) ->
       match po with Some q -> pat_binders_sp q | None -> [ (id.name, id.span) ]) fs
   | PatOr (a, b) -> pat_binders_sp a @ pat_binders_sp b
+
+(** Borrowing match: a pattern's binders with their binding sites and their
+    explicit binding mode, [Some Ref] for [ref x] and [Some Own] for [own x].
+    A plain binder ([x], the [x] of [x @ p], a record shorthand field) is
+    [None] and takes the match's default mode. *)
+let rec pat_binders_moded (p : pattern)
+    : (string * Span.t * ownership option) list =
+  match p with
+  | PatWildcard _ | PatLit _ -> []
+  | PatVar id -> [ (id.name, id.span, None) ]
+  | PatBind (m, id) -> [ (id.name, id.span, Some m) ]
+  | PatAs (id, q) -> (id.name, id.span, None) :: pat_binders_moded q
+  | PatTuple ps | PatCon (_, ps) -> List.concat_map pat_binders_moded ps
+  | PatRecord (fs, _) ->
+    List.concat_map (fun ((id : ident), po) ->
+      match po with
+      | Some q -> pat_binders_moded q
+      | None -> [ (id.name, id.span, None) ]) fs
+  | PatOr (a, b) -> pat_binders_moded a @ pat_binders_moded b
+
+(** The first explicit binding mode ([ref x] / [own x]) in a pattern, if any. *)
+let pattern_mode_site (p : pattern) : Span.t option =
+  List.find_map (fun (_, sp, m) -> Option.map (fun _ -> sp) m)
+    (pat_binders_moded p)
+
+(** Binding modes are defined for [match] arms only: reject one in a [let],
+    [for], catch-arm or handler-arm pattern, whose binders are always by value. *)
+let reject_binding_modes (pats : pattern list) : (unit, borrow_error) Result.t =
+  match List.find_map pattern_mode_site pats with
+  | Some sp -> Error (BindingModeOutsideMatch sp)
+  | None -> Ok ()
 
 (** Every name bound anywhere inside a block or expression: [let] patterns,
     match / catch / handler arm patterns, [for] patterns and lambda
@@ -1090,6 +1134,11 @@ let format_borrow_error (e : borrow_error) : string =
        @linear binding makes its consumption count unprovable. \
        Inline the use, or move the binding into the closure body."
       name (format_span lam_span)
+  | BindingModeOutsideMatch span ->
+    Printf.sprintf
+      "binding mode `ref`/`own` is allowed only in a match arm pattern (at %s)\n  \
+       Use a match, or drop the mode: a let, for or lambda pattern binds by value."
+      (format_span span)
 
 (** Get span from an expression *)
 let rec expr_span (expr : expr) : Span.t =
@@ -1157,7 +1206,7 @@ and lit_span (lit : literal) : Span.t =
 and pattern_span (pat : pattern) : Span.t =
   match pat with
   | PatWildcard span -> span
-  | PatVar id -> id.span
+  | (PatVar id | PatBind (_, id)) -> id.span
   | PatLit lit -> lit_span lit
   | PatCon (id, _) -> id.span
   | PatTuple pats ->
@@ -1235,6 +1284,39 @@ let move_if_non_copy (state : state) (symbols : Symbol.t) (e : expr) : unit resu
     (match expr_to_place symbols e with
      | Some place -> record_move state place span
      | None -> Ok ())
+  | _ -> Ok ()
+
+(** Borrowing match: a non-Copy borrowed binder (or a field of one) in value
+    position of [e] — its tail, through blocks, [if] branches, [let] bodies
+    and inner [match] arms — would leave its arm as an owned value that
+    aliases the scrutinee. That is [CannotMoveOutOfBorrow]: copy it instead
+    (`s ++ ""`). Conservative: a tail that only feeds a non-consuming use
+    (`len(match b { Full(p) => p.tag, _ => "" })`) is rejected too. *)
+let rec check_binder_escape (state : state) (symbols : Symbol.t) (e : expr)
+    : unit result =
+  match e with
+  | ExprSpan (x, _) -> check_binder_escape state symbols x
+  | ExprBlock { blk_expr = Some x; _ } -> check_binder_escape state symbols x
+  | ExprLet { el_body = Some x; _ } -> check_binder_escape state symbols x
+  | ExprIf ei ->
+    let* () = check_binder_escape state symbols ei.ei_then in
+    (match ei.ei_else with
+     | Some x -> check_binder_escape state symbols x
+     | None -> Ok ())
+  | ExprMatch em ->
+    List.fold_left (fun acc (a : match_arm) ->
+      let* () = acc in check_binder_escape state symbols a.ma_body)
+      (Ok ()) em.em_arms
+  | ExprVar { span; _ } | ExprField (_, { span; _ }) ->
+    (match Typecheck.occurrence_is_copy span, expr_to_place symbols e with
+     | Some false, Some place ->
+       (match root_var place with
+        | Some s when List.mem s state.borrowed_binders ->
+          (match List.assoc_opt s state.param_loans with
+           | Some loan -> Error (CannotMoveOutOfBorrow (place, loan))
+           | None -> Ok ())
+        | _ -> Ok ())
+     | _ -> Ok ())
   | _ -> Ok ()
 
 let bound_after (symbols : Symbol.t) (names : (string * Span.t) list) (mr : move_record) : bool =
@@ -1349,7 +1431,7 @@ let value_escaping (state : state) (symbols : Symbol.t) (e : expr) : borrow list
 let record_ref_binding (state : state) (symbols : Symbol.t)
     (pat : pattern) (value : expr) : unit =
   match pat with
-  | PatVar id ->
+  | (PatVar id | PatBind (_, id)) ->
     begin match lookup_symbol_by_name symbols id.name with
     | None -> ()
     | Some sym ->
@@ -1861,10 +1943,11 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
     check_expr ctx state symbols lam.elam_body
 
   | ExprLet lb ->
+    let* () = reject_binding_modes [ lb.el_pat ] in
     let* () = check_expr ctx state symbols lb.el_value in
     record_ref_binding state symbols lb.el_pat lb.el_value;
     begin match lb.el_pat with
-    | PatVar id ->
+    | (PatVar id | PatBind (_, id)) ->
       begin match lookup_symbol_by_name symbols id.name with
       | Some sym ->
         state.block_local_syms <- sym.Symbol.sym_id :: state.block_local_syms;
@@ -1946,46 +2029,129 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
           let* () = acc in check_expr ctx state symbols e) (Ok ()) es
       | _ -> check_expr ctx state symbols em.em_scrutinee
     in
-    (* #880/#888 residual: an arm whose pattern binds a non-Copy component
-       by value moves it out of the scrutinee (`match q { Full(p) => consume(p) }`).
-       The lexical checker roots the move at the scrutinee's variable, at the
-       start of each arm that binds one, so the usual arm merge decides what
-       is moved after the match; a [ref] parameter is [CannotMoveOutOfBorrow].
-       An arm that binds nothing non-Copy (`Ok(_) => result`) moves nothing.
-       Binders the type checker did not record (`x @ p`, record shorthand)
-       keep the old behaviour. *)
-    let arm_pattern_move arm =
-      let moving =
-        List.find_map (fun (_, sp) ->
-          match Typecheck.pattern_binder_is_copy sp with
-          | Some false -> Some sp
-          | _ -> None) (pat_binders_sp arm.ma_pat)
+    (* Borrowing match (#880/#888 follow-up). Each binder of an arm pattern
+       binds its component in one of two modes:
+
+       - by value: a non-Copy component is moved out of the scrutinee
+         (`match q { Full(p) => consume(p) }` moves [q]). The lexical checker
+         roots the move at the scrutinee's place, at the start of the arm, so
+         the usual arm merge decides what is moved after the match.
+       - by shared borrow: nothing is moved. The binder is a loan for the
+         arm, recorded in [param_loans] exactly as a [ref] parameter is, so
+         the #888 rule applies to it: it may be read, passed to a [ref] or
+         non-consuming parameter and matched again, but moving it (a [let],
+         a return, an aggregate, a consuming call) is [CannotMoveOutOfBorrow].
+
+       The mode is explicit for [ref x] and [own x]. A plain binder takes the
+       default: borrowed when the scrutinee is a place behind a shared borrow
+       (a [ref] parameter, a field or element of one, or a binder that is
+       itself borrowed), by value otherwise. So `fn f(ref v: Jv)` can
+       `match v { JArr(items) => len(items) }` and the caller keeps [v];
+       `own x` against a borrowed scrutinee is [CannotMoveOutOfBorrow].
+
+       An explicit [ref x] against an owned place also takes a shared borrow
+       of that place for the whole arm, so the arm cannot move or mutate the
+       scrutinee while the binder may still read it.
+
+       `match (a, b)` pairs a tuple pattern with the tuple's elements, so each
+       element is matched as `match a` would be. Binders the type checker did
+       not record (`x @ p`, record shorthand) are not known to be non-Copy and
+       move nothing, as before. *)
+    let shared_loan_of place =
+      match Option.bind place root_var with
+      | Some s ->
+        (match List.assoc_opt s state.param_loans with
+         | Some l when l.b_kind = Shared -> Some l
+         | _ -> None)
+      | None -> None
+    in
+    let arm_binders arm =
+      let rec peel = function ExprSpan (x, _) -> peel x | x -> x in
+      let of_scrut e p =
+        let place = expr_to_place symbols e in
+        let loan = shared_loan_of place in
+        List.map (fun (n, sp, m) -> (n, sp, m, place, loan)) (pat_binders_moded p)
       in
-      match moving with
-      | None -> Ok ()
-      | Some sp ->
-        (match expr_to_place symbols em.em_scrutinee with
-         | Some place -> record_move state place sp
-         | None -> Ok ())
+      match peel em.em_scrutinee, arm.ma_pat with
+      | ExprTuple es, PatTuple ps when List.length es = List.length ps ->
+        List.concat (List.map2 of_scrut es ps)
+      | _ -> of_scrut em.em_scrutinee arm.ma_pat
+    in
+    let borrows_binder mode loan =
+      match mode with
+      | Some Own -> false
+      | Some (Ref | Mut) -> true
+      | None -> Option.is_some loan
+    in
+    (* Moves and loans for one arm, run at the start of the arm. Returns the
+       ids of the borrows it took of owned scrutinee places, which end with
+       the arm. *)
+    let enter_arm arm =
+      List.fold_left (fun acc (name, sp, mode, place, loan) ->
+        let* taken = acc in
+        if borrows_binder mode loan then begin
+          let b_place = match place with
+            | Some p -> p
+            | None ->
+              (match lookup_symbol_by_name symbols name with
+               | Some sym -> PlaceVar (name, sym.sym_id)
+               | None -> PlaceVar (name, -1))
+          in
+          let* taken =
+            match loan, place with
+            | None, Some p ->
+              (* explicit [ref x] against an owned place *)
+              let* b = record_borrow state p Shared sp in
+              Ok (b.b_id :: taken)
+            | _ -> Ok taken
+          in
+          (match lookup_symbol_by_name symbols name with
+           | Some sym ->
+             let binder_loan =
+               { b_place; b_kind = Shared; b_span = sp;
+                 b_id = fresh_id state; b_origin = fresh_origin state } in
+             state.param_loans <- (sym.sym_id, binder_loan) :: state.param_loans;
+             state.borrowed_binders <- sym.sym_id :: state.borrowed_binders
+           | None -> ());
+          Ok taken
+        end else
+          match Typecheck.pattern_binder_is_copy sp, place with
+          | Some false, Some p ->
+            let* () = record_move state p sp in
+            Ok taken
+          | _ -> Ok taken
+      ) (Ok []) (arm_binders arm)
     in
     (* Each arm is independent: run each against the post-scrutinee state,
        then merge.  A place is moved after the match if it is moved in any
        arm (conservative: we require moves to happen in all arms before
        assuming the value is gone from the outer scope).  Borrows from
-       individual arms expire at arm exit. *)
+       individual arms expire at arm exit, and so do the binder loans. *)
     let base_borrows = state.borrows in
     let base_moved   = state.moved in
+    let base_loans   = state.param_loans in
+    let base_binders = state.borrowed_binders in
     let arm_results = List.map (fun arm ->
       (* Reset to post-scrutinee state for each arm *)
       state.borrows <- base_borrows;
       state.moved   <- base_moved;
+      state.param_loans <- base_loans;
+      state.borrowed_binders <- base_binders;
+      let taken = ref [] in
       let r =
         let open Result in
-        bind (bind (arm_pattern_move arm) (fun () -> match arm.ma_guard with
+        bind (bind (map (fun ids -> taken := ids) (enter_arm arm))
+          (fun () -> match arm.ma_guard with
           | Some g -> check_expr ctx state symbols g
           | None   -> Ok ()))
-          (fun () -> check_expr ctx state symbols arm.ma_body)
+          (fun () ->
+             bind (check_expr ctx state symbols arm.ma_body)
+               (fun () -> check_binder_escape state symbols arm.ma_body))
       in
+      state.param_loans <- base_loans;
+      state.borrowed_binders <- base_binders;
+      state.borrows <-
+        List.filter (fun b -> not (List.mem b.b_id !taken)) state.borrows;
       if always_returns arm.ma_body then begin
         state.moved <- base_moved; state.borrows <- base_borrows
       end else
@@ -2127,6 +2293,7 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
     begin match e_opt with
       | Some e ->
         let* () = check_expr ctx state symbols e in
+        let* () = check_binder_escape state symbols e in
         (* CORE-01 pt2 / #177: a returned reference rooted at a callee-owned
            binding (local or by-value/own param) escapes the frame. The
            let-graph is live here, so `return r` (r = &local/&byval-param)
@@ -2137,6 +2304,10 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
     end
 
   | ExprHandle eh ->
+    let* () = reject_binding_modes
+        (List.concat_map (function
+           | HandlerReturn (p, _) -> [ p ]
+           | HandlerOp (_, ps, _) -> ps) eh.eh_handlers) in
     let* () = check_expr ctx state symbols eh.eh_body in
     (* CFG-join (CORE-01 pt3 Slice C / #177): handler arms are
        mutually exclusive continuations dispatched on whether the
@@ -2171,6 +2342,10 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
   | ExprBreak _ | ExprContinue _ -> Ok ()
 
   | ExprTry et ->
+    let* () = reject_binding_modes
+        (match et.et_catch with
+         | Some arms -> List.map (fun (a : match_arm) -> a.ma_pat) arms
+         | None -> []) in
     (* CFG-join (CORE-01 pt3 Slice C / #177): body runs first, then
        either succeeds (no-exception path → post-body state
        propagates) or raises (one catch arm runs).  Catch arms are
@@ -2364,9 +2539,10 @@ and check_block (ctx : context) (state : state) (symbols : Symbol.t) (blk : bloc
 and check_stmt (ctx : context) (state : state) (symbols : Symbol.t) (stmt : stmt) : unit result =
   match stmt with
   | StmtLet sl ->
+    let* () = reject_binding_modes [ sl.sl_pat ] in
     (* Track mutable bindings *)
     begin match sl.sl_pat with
-    | PatVar id ->
+    | (PatVar id | PatBind (_, id)) ->
       if sl.sl_mut then
         begin match expr_to_place symbols (ExprVar id) with
         | Some place -> state.mutable_bindings <- place :: state.mutable_bindings
@@ -2415,7 +2591,7 @@ and check_stmt (ctx : context) (state : state) (symbols : Symbol.t) (stmt : stmt
        and record the symbol as block-local for outlives validation. *)
     record_ref_binding state symbols sl.sl_pat sl.sl_value;
     begin match sl.sl_pat with
-    | PatVar id ->
+    | (PatVar id | PatBind (_, id)) ->
       begin match lookup_symbol_by_name symbols id.name with
       | Some sym ->
         state.block_local_syms <- sym.Symbol.sym_id :: state.block_local_syms;
@@ -2618,6 +2794,7 @@ and check_stmt (ctx : context) (state : state) (symbols : Symbol.t) (stmt : stmt
   | StmtFor (pat, iter, body) ->
     (* CORE-01 pt3 Slice C' / #177 — same 2-iteration pass as
        [StmtWhile]; see comment there for rationale. *)
+    let* () = reject_binding_modes [ pat ] in
     let* () = check_expr ctx state symbols iter in
     let* () = check_block ctx state symbols body in
     (* The loop pattern is bound afresh on every iteration, so a move of a
@@ -2627,7 +2804,7 @@ and check_stmt (ctx : context) (state : state) (symbols : Symbol.t) (stmt : stmt
        Moves of anything bound outside the loop are kept, so moving an outer
        value inside the loop is still rejected. *)
     let rec pat_names acc = function
-      | PatVar id -> id.name :: acc
+      | (PatVar id | PatBind (_, id)) -> id.name :: acc
       | PatAs (id, p) -> pat_names (id.name :: acc) p
       | PatCon (_, ps) | PatTuple ps -> List.fold_left pat_names acc ps
       | PatRecord (fs, _) ->

@@ -213,14 +213,14 @@ let rec gen_expr (st : fstate) (e : expr) : string * string =
         (Printf.sprintf "  %s = phi %s [ %s, %%%s ], [ %s, %%%s ]"
            dst ty tv then_end ev else_end);
       (dst, ty)
-  | ExprLet { el_pat = PatVar id; el_value; el_body = Some body; _ } ->
+  | ExprLet { el_pat = (PatVar id | PatBind (_, id)); el_value; el_body = Some body; _ } ->
       let (v, ty) = gen_expr st el_value in
       bind st id.name v ty;
       gen_expr st body
   | ExprBlock blk ->
       List.iter (fun s ->
         match s with
-        | StmtLet { sl_pat = PatVar id; sl_value; sl_ty; _ } ->
+        | StmtLet { sl_pat = (PatVar id | PatBind (_, id)); sl_value; sl_ty; _ } ->
             let (v, ty) = gen_expr_with_hint st sl_ty sl_value in
             bind st id.name v ty
         | StmtExpr e -> ignore (gen_expr st e)
@@ -362,7 +362,7 @@ and gen_match (st : fstate) (scrutinee : expr) (arms : match_arm list) : string 
       | [] -> (List.rev acc, None)
       | arm :: rest ->
           (match arm.ma_pat with
-           | PatWildcard _ | PatVar _ -> (List.rev acc, Some arm)
+           | PatWildcard _ | (PatVar _ | PatBind (_, _)) -> (List.rev acc, Some arm)
            | _ -> scan (arm :: acc) rest)
     in
     scan [] arms
@@ -387,7 +387,7 @@ and gen_match (st : fstate) (scrutinee : expr) (arms : match_arm list) : string 
      | PatCon (_, args) ->
          List.iteri (fun i p ->
            match p with
-           | PatVar vid ->
+           | (PatVar vid | PatBind (_, vid)) ->
                let v = fresh_ssa st in
                emit_line st
                  (Printf.sprintf "  %s = extractvalue %s %s, %d"
@@ -409,7 +409,7 @@ and gen_match (st : fstate) (scrutinee : expr) (arms : match_arm list) : string 
     match default_arm with
     | Some arm ->
         (match arm.ma_pat with
-         | PatVar vid -> bind st vid.name scrut_v scrut_ty
+         | (PatVar vid | PatBind (_, vid)) -> bind st vid.name scrut_v scrut_ty
          | _ -> ());
         let (v, ty) = gen_expr st arm.ma_body in
         let end_blk = st.current_blk in

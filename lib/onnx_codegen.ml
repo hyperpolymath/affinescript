@@ -126,7 +126,7 @@ let rec lower_expr (st : build_state) (e : expr) : string =
          user-visible name. *)
       let rhs_name = lower_expr st el_value in
       let var = match el_pat with
-        | PatVar id -> id.name
+        | (PatVar id | PatBind (_, id)) -> id.name
         | _ -> unsupported "destructuring let not supported in ONNX backend"
       in
       (* Rename the latest node's output to the bound name so the user's
@@ -156,7 +156,7 @@ let rec lower_expr (st : build_state) (e : expr) : string =
   | ExprBlock blk ->
       List.fold_left (fun _last s ->
         match s with
-        | StmtLet { sl_pat = PatVar id; sl_value; _ } ->
+        | StmtLet { sl_pat = (PatVar id | PatBind (_, id)); sl_value; _ } ->
             let rhs_name = lower_expr st sl_value in
             (match st.nodes with
              | latest :: rest when latest.n_output = [rhs_name] ->

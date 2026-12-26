@@ -177,7 +177,7 @@ let rec gen_stmt ctx (s : stmt) : unit =
   match s with
   | StmtLet { sl_pat; sl_value; sl_mut; sl_quantity = _; sl_ty } ->
       let var = match sl_pat with
-        | PatVar id   -> mangle id.name
+        | (PatVar id | PatBind (_, id))   -> mangle id.name
         | PatWildcard _ -> "_"
         | _ -> unsupported "destructuring let not supported in WGSL"
       in
