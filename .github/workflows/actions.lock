@@ -11,7 +11,7 @@ workflows:
         - 'actions/configure-pages@v6.0.0'
         - 'actions/deploy-pages@v5.0.1'
         - 'actions/upload-pages-artifact@v5.0.1'
-        - 'haskell-actions/setup@v2.13.0'
+        - 'haskell-actions/setup@v2.13.1'
     '.github/workflows/ci.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/setup-node@v7.2.0'
@@ -129,9 +129,9 @@ dependencies:
         commit: 'sha1-536ab0cf61cdc964bbc218ac93b5274e7c297b2c'
         owner_id: 9919
         repo_id: 259445878
-    'haskell-actions/setup@v2.13.0':
-        ref: 'v2.13.0'
-        commit: 'sha1-32491538473d282b03c60123adbd44def9677079'
+    'haskell-actions/setup@v2.13.1':
+        ref: 'v2.13.1'
+        commit: 'sha1-9f3ac506801e8cf9661c4418b85eac599d33e426'
         owner_id: 75048950
         repo_id: 623796603
     'hyperpolymath/smtp-notify-action@v0.5.1':
