@@ -17,6 +17,31 @@ https://semver.org/spec/v2.0.0.html[Semantic Versioning].
 
 ==== Changed
 
+* *Breaking: a `match` arm that binds a non-Copy value now moves what it
+matched* (soundness fix, #916; Refs #880, #888). Using the matched value, or a
+value that contains it, in or after that arm is now a borrow error, and so is
+moving out of a `ref` parameter through a pattern. An arm that binds nothing,
+or only Copy values, moves nothing. For example, where `busy` takes all of `s`,
+this no longer checks:
++
+[source]
+----
+match s.waiting {
+  Asked(what) => if busy(s) { "" } else { what ++ "" },
+  _ => ""
+}
+----
++
+Use the whole value before the `match` binds part of it:
++
+[source]
+----
+if busy(s) { "" } else {
+  match s.waiting { Asked(what) => what ++ "", _ => "" }
+}
+----
+* *Breaking: `option::get_or_insert` now requires `where T: Copy`* (#916).
+Calling it on an `Option<String>` is now a type error.
 * Release: `v*` releases now carry `affinescript-stdlib.tar.gz` (the standard
 library that belongs to the binaries), covered by `SHA256SUMS`. The Linux
 binary is built on Ubuntu 22.04, `macos-arm64` on `macos-15`, and all builds
