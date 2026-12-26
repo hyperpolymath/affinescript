@@ -273,6 +273,54 @@ The interpreter decodes with OCaml's strict `String.get_utf_8_uchar`. The wasm
 decoder (`gen_utf8_decode_loop` in `lib/codegen.ml`) rejects the same set of
 inputs.
 
+=== Checking text from a host: `ScalarText`
+
+A program's own text cannot hold a lone surrogate, but a JS host can pass one
+to an exported function, and the first index builtin then throws. A program
+that must answer every input (an inspector's ABI, say) checks the text once,
+where it arrives:
+
+[source,affinescript]
+----
+fn width(t: ScalarText) -> Int { len(scalar_text_to_string(t)) }
+
+pub fn checked_len(s: String) -> Int {
+  match scalar_text(s) { Some(t) => width(t), None => -1 }
+}
+----
+
+[cols="2,3"]
+|===
+| Item | Meaning
+
+| `ScalarText`
+| A String that has been checked to be a sequence of Unicode scalar values. It
+is a keyword type with no constructor, so a program cannot declare a type of
+that name or build one by hand, and a String is not a ScalarText. A function
+that takes a ScalarText therefore knows its caller checked the text. It is
+not Copy, like String. At run time it is the string itself.
+
+| `scalar_text(s: String) -> Option<ScalarText>`
+| The check. It is total: `None` for ill-formed text, never a throw or a trap.
+Bun ESM uses `String.prototype.isWellFormed`; the interpreter uses
+`String.is_valid_utf_8` (strict: no encoded surrogates, overlongs, values
+above U+10FFFF or truncated sequences).
+
+| `scalar_text_to_string(t: ScalarText) -> String`
+| The String back, unchanged.
+|===
+
+Backends: the interpreter and Bun ESM. Core wasm and plain JS do not provide
+the two builtins yet and refuse a program that calls one at compile time, with
+a named error (#832). The userscript, C and Julia targets do not provide them
+either, and do not refuse: like every builtin they lack (`parse_int`
+included), the call is emitted under its own name, so the artefact fails when
+the call runs (a ReferenceError, or a C compile error). That gap predates
+`ScalarText` and is reported separately.
+Tests: `test/test_scalar_text.ml` (types, no forging, the interpreter's check)
+and `tests/codegen-bun/scalar_text.harness.mjs` (lone surrogates from a JS
+caller).
+
 == Assumptions the octet count rests on
 
 A later formal proof of the DEED printer's round trip will rely on these. Each
