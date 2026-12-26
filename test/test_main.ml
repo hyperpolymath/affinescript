@@ -60,6 +60,7 @@ let () =
       ("float_to_string format (#643)", Test_float_format.tests);
       ("Wasm call resolution", Test_wasm_call_resolution.tests);
       ("User fn named like an intrinsic (#836)", Test_intrinsic_shadow.tests);
+      ("Checked scalar text: ScalarText (ADR-0029)", Test_scalar_text.tests);
       ("Wasm heap/literal layout", Test_wasm_heap_layout.tests);
       ("ESM runtime pruning", Test_runtime_prune.tests);
       ("Stdlib algebraic laws (batch 1)", Test_stdlib_laws.tests);

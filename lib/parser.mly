@@ -81,7 +81,7 @@ let rec effect_union_of_list = function
 %token PUB AS EXTERN UNSAFE ASSUME TRANSMUTE FORGET TRY CATCH FINALLY
 
 /* Built-in types */
-%token NAT INT_T BOOL FLOAT_T STRING_T CHAR_T TYPE_K ROW NEVER
+%token NAT INT_T BOOL FLOAT_T STRING_T CHAR_T SCALAR_TEXT_T TYPE_K ROW NEVER
 
 /* Punctuation */
 %token LPAREN RPAREN LBRACE RBRACE LBRACKET RBRACKET
@@ -692,6 +692,7 @@ type_expr_primary:
   | FLOAT_T { TyCon (mk_ident "Float" $startpos $endpos) }
   | STRING_T { TyCon (mk_ident "String" $startpos $endpos) }
   | CHAR_T { TyCon (mk_ident "Char" $startpos $endpos) }
+  | SCALAR_TEXT_T { TyCon (mk_ident "ScalarText" $startpos $endpos) }
   | NEVER { TyCon (mk_ident "Never" $startpos $endpos) }
 
 /* ty_record_body / ty_record_rest: recursive rules for the interior of a
