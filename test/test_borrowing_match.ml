@@ -57,6 +57,11 @@ let expect_mode_outside name src =
   | Test_let_move_880.Borrow_error (Borrow.BindingModeOutsideMatch _) -> ()
   | v -> Alcotest.failf "%s: expected BindingModeOutsideMatch, got %s" name (show v)
 
+let expect_scoped_capture name src =
+  match check src with
+  | Test_let_move_880.Borrow_error (Borrow.ScopedBinderCaptured _) -> ()
+  | v -> Alcotest.failf "%s: expected ScopedBinderCaptured, got %s" name (show v)
+
 let tests = [
   (* ---- default mode: a place behind a ref is matched by borrow ---- *)
   Alcotest.test_case "b1: read a non-Copy payload of a ref parameter; caller keeps it"
@@ -170,6 +175,74 @@ let tests = [
           let a = match (q, r) { (Full(p), _) => consume(p), _ => 0 };\n\
           a + eat(q) }\n"));
   (* ---- modes belong to match arms ---- *)
+  (* ---- review of #919: loans that must not leak past the arm ---- *)
+  Alcotest.test_case "n10: a closure capturing an arm-scoped `ref p` is rejected"
+    `Quick (fun () ->
+      expect_scoped_capture "n10"
+        (prelude
+         ^ "fn main() -> Int { let q = " ^ mk ^ "; let f = match q { Full(ref p) => \
+            fn(u: Int) => p.x, Empty => fn(u: Int) => 0 }; let n = eat(q); n + f(0) }\n"));
+  Alcotest.test_case "n11: the same closure through a let in the arm is rejected"
+    `Quick (fun () ->
+      expect_scoped_capture "n11"
+        (prelude
+         ^ "fn main() -> Int { let q = " ^ mk ^ "; let f = match q { Full(ref p) => \
+            { let g = fn(u: Int) => p.x; g }, Empty => fn(u: Int) => 0 }; \
+            let n = eat(q); n + f(0) }\n"));
+  Alcotest.test_case "b13: a closure over a binder of a ref parameter is accepted"
+    `Quick (fun () ->
+      expect_passed "b13"
+        (prelude
+         ^ "fn f(ref b: Box) -> Int { match b { Full(p) => { let g = fn(u: Int) => \
+            p.x + u; g(1) }, Empty => 0 } }\n\
+            fn main() -> Int { let q = " ^ mk ^ "; f(q) + eat(q) }\n"));
+  Alcotest.test_case "n12: returning a non-Copy element of a borrowed binder is rejected"
+    `Quick (fun () ->
+      expect_move_out "n12"
+        (prelude
+         ^ "fn first(ref t: Tree) -> Tree { match t { Node(kids) => kids[0], \
+            Leaf(_) => Leaf(\"\") } }\nfn main() -> Int { 0 }\n"));
+  Alcotest.test_case "n13: let-binding then consuming a borrowed element is rejected"
+    `Quick (fun () ->
+      expect_move_out "n13"
+        (prelude
+         ^ "fn eat_tree(own x: Tree) -> Int { 0 }\n\
+            fn f(ref t: Tree) -> Int { match t { Node(kids) => { let k = kids[0]; \
+            eat_tree(k) }, Leaf(_) => 0 } }\nfn main() -> Int { 0 }\n"));
+  Alcotest.test_case "n14: consuming loop elements of a borrowed binder is rejected"
+    `Quick (fun () ->
+      expect_move_out "n14"
+        (prelude
+         ^ "fn eat_tree(own x: Tree) -> Int { 0 }\n\
+            fn drain(ref t: Tree) -> Int { match t { Node(kids) => { for k in kids \
+            { eat_tree(k); } 0 }, Leaf(_) => 0 } }\nfn main() -> Int { 0 }\n"));
+  Alcotest.test_case "n15: consuming loop elements of a ref parameter is rejected"
+    `Quick (fun () ->
+      expect_move_out "n15"
+        (prelude
+         ^ "fn eat_tree(own x: Tree) -> Int { 0 }\n\
+            fn drain(ref ks: Array[Tree]) -> Int { for k in ks { eat_tree(k); } 0 }\n\
+            fn main() -> Int { 0 }\n"));
+  Alcotest.test_case "b14: reading loop elements of a borrowed binder is accepted"
+    `Quick (fun () ->
+      expect_passed "b14"
+        (prelude
+         ^ "fn count(ref t: Tree) -> Int { match t { Node(kids) => { let mut n = 0; \
+            for k in kids { match k { Leaf(s) => { n = n + len(s); }, Node(_) => {} } } \
+            n }, Leaf(_) => 0 } }\nfn main() -> Int { 0 }\n"));
+  Alcotest.test_case "b15: Copy elements of a ref parameter stay usable" `Quick (fun () ->
+    expect_passed "b15"
+      (prelude
+       ^ "fn sum(ref xs: Array[Int]) -> Int { let a = xs[0]; let mut s = 0; \
+          for x in xs { s = s + x; } a + s }\nfn main() -> Int { 0 }\n"));
+  Alcotest.test_case "b16: consuming loop elements of an owned tree is accepted"
+    `Quick (fun () ->
+      expect_passed "b16"
+        (prelude
+         ^ "fn eat_tree(own x: Tree) -> Int { 0 }\n\
+            fn burn(own t: Tree) -> Int { match t { Node(kids) => { let mut n = 0; \
+            for k in kids { n = n + eat_tree(k); } n }, Leaf(_) => 0 } }\n\
+            fn main() -> Int { 0 }\n"));
   Alcotest.test_case "e1: `ref` in a let pattern is rejected" `Quick (fun () ->
     expect_mode_outside "e1"
       (prelude

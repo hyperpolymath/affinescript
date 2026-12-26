@@ -138,6 +138,13 @@ type state = {
       its arm as a value. *)
   mutable borrowed_binders : Symbol.symbol_id list;
 
+  (** The [borrowed_binders] whose loan ends with their arm: an explicit
+      [ref x] / [mut x] against an owned place or a temporary, a binder
+      matched out of one of those, and a [for] binder over one. The rest
+      borrow from a [ref] parameter, a loan that lasts for the whole
+      function. A closure may not capture one of these. *)
+  mutable scoped_binders : Symbol.symbol_id list;
+
   (** Sym-ids of bindings declared @linear (`QOne`) in the current
       function — surfaced as explicit `@linear` annotations on lets/params
       and as inferred `QOne` from a [Cmd _] type annotation.  Maintained
@@ -198,6 +205,11 @@ type borrow_error =
           lambda pattern. Binding modes are defined for [match] arms only
           (borrowing match); elsewhere they are rejected rather than read as
           a by-value binding that the source says is a borrow. *)
+  | ScopedBinderCaptured of string * Span.t
+      (** a closure captures a match binder whose loan ends with its arm (an
+          explicit [ref x] or [mut x] against an owned scrutinee or a
+          temporary). The closure may outlive the arm, so the loan would be
+          gone while it can still read the binder. *)
 [@@deriving show]
 
 type 'a result = ('a, borrow_error) Result.t
@@ -455,6 +467,7 @@ let create () : state =
     callee_owned_params = [];
     param_loans = [];
     borrowed_binders = [];
+    scoped_binders = [];
     linear_bindings = [];
     result_borrows = [];
     next_origin = 1;   (* 0 is reserved as default_origin (the M1 global origin) *)
@@ -1139,6 +1152,13 @@ let format_borrow_error (e : borrow_error) : string =
       "binding mode `ref`/`own` is allowed only in a match arm pattern (at %s)\n  \
        Use a match, or drop the mode: a let, for or lambda pattern binds by value."
       (format_span span)
+  | ScopedBinderCaptured (name, lam_span) ->
+    Printf.sprintf
+      "cannot capture `%s` in a closure (at %s)\n  \
+       `%s` borrows the scrutinee only for its match arm, and the closure \
+       may outlive the arm. Bind it by value, or match on a `ref` \
+       parameter so the loan lasts for the whole function."
+      name (format_span lam_span) name
 
 (** Get span from an expression *)
 let rec expr_span (expr : expr) : Span.t =
@@ -1266,6 +1286,23 @@ and expr_to_place (symbols : Symbol.t) (expr : expr) : place option =
     expr_to_place symbols e
   | _ -> None
 
+(** [Some copy] for the element of an indexed [Array[T]] variable or field
+    ([a[i]], [r.items[i]]); [None] when the base is anything else or was not
+    typed. *)
+let index_elem_is_copy (base : expr) : bool option =
+  let rec peel = function ExprSpan (x, _) -> peel x | x -> x in
+  match peel base with
+  | ExprVar id -> Typecheck.occurrence_elem_is_copy id.span
+  | ExprField (_, f) -> Typecheck.occurrence_elem_is_copy f.span
+  | _ -> None
+
+(** The shared loan behind [place], if its root is a [ref] parameter or a
+    borrowed binder. *)
+let shared_loan_at (state : state) (place : place) : borrow option =
+  match Option.bind (root_var place) (fun s -> List.assoc_opt s state.param_loans) with
+  | Some l when l.b_kind = Shared -> Some l
+  | _ -> None
+
 (** Option A: move [e] if it is a variable or a field projection of a
     non-Copy type (per the type checker's per-occurrence types). Used where a
     value is taken: a consuming by-value argument, an aggregate element, a
@@ -1279,10 +1316,20 @@ let move_if_non_copy (state : state) (symbols : Symbol.t) (e : expr) : unit resu
     | ExprField (_, f) -> Some (f.span, Typecheck.occurrence_is_copy f.span)
     | _ -> None
   in
-  match span_copy with
-  | Some (span, Some false) ->
+  match peel e, span_copy with
+  | _, Some (span, Some false) ->
     (match expr_to_place symbols e with
      | Some place -> record_move state place span
+     | None -> Ok ())
+  | ExprIndex (base, _), _ when index_elem_is_copy base = Some false ->
+    (* Taking a non-Copy element out of an array behind a shared loan would
+       leave the caller holding an array whose element was consumed. An
+       owned array keeps its current, unchecked behaviour. *)
+    (match expr_to_place symbols e with
+     | Some place ->
+       (match shared_loan_at state place with
+        | Some loan -> Error (CannotMoveOutOfBorrow (place, loan))
+        | None -> Ok ())
      | None -> Ok ())
   | _ -> Ok ()
 
@@ -1317,6 +1364,16 @@ let rec check_binder_escape (state : state) (symbols : Symbol.t) (e : expr)
            | None -> Ok ())
         | _ -> Ok ())
      | _ -> Ok ())
+  | ExprIndex (base, _) when index_elem_is_copy base = Some false ->
+    (match expr_to_place symbols e with
+     | Some place ->
+       (match root_var place with
+        | Some s when List.mem s state.borrowed_binders ->
+          (match List.assoc_opt s state.param_loans with
+           | Some loan -> Error (CannotMoveOutOfBorrow (place, loan))
+           | None -> Ok ())
+        | _ -> Ok ())
+     | None -> Ok ())
   | _ -> Ok ()
 
 let bound_after (symbols : Symbol.t) (names : (string * Span.t) list) (mr : move_record) : bool =
@@ -1926,6 +1983,8 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
       match lookup_symbol_by_name symbols name with
       | Some sym when List.mem sym.Symbol.sym_id state.linear_bindings ->
         Error (LinearCapturedByClosure (name, borrow_span))
+      | Some sym when List.mem sym.Symbol.sym_id state.scoped_binders ->
+        Error (ScopedBinderCaptured (name, borrow_span))
       | _ -> Ok ()
     ) (Ok ()) free_names in
     (* Create a Shared borrow for each captured free variable.  If a borrow
@@ -2111,7 +2170,14 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
                { b_place; b_kind = Shared; b_span = sp;
                  b_id = fresh_id state; b_origin = fresh_origin state } in
              state.param_loans <- (sym.sym_id, binder_loan) :: state.param_loans;
-             state.borrowed_binders <- sym.sym_id :: state.borrowed_binders
+             state.borrowed_binders <- sym.sym_id :: state.borrowed_binders;
+             let from_scoped =
+               match Option.bind place root_var with
+               | Some r -> List.mem r state.scoped_binders
+               | None -> false
+             in
+             if loan = None || from_scoped then
+               state.scoped_binders <- sym.sym_id :: state.scoped_binders
            | None -> ());
           Ok taken
         end else
@@ -2131,12 +2197,14 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
     let base_moved   = state.moved in
     let base_loans   = state.param_loans in
     let base_binders = state.borrowed_binders in
+    let base_scoped  = state.scoped_binders in
     let arm_results = List.map (fun arm ->
       (* Reset to post-scrutinee state for each arm *)
       state.borrows <- base_borrows;
       state.moved   <- base_moved;
       state.param_loans <- base_loans;
       state.borrowed_binders <- base_binders;
+      state.scoped_binders <- base_scoped;
       let taken = ref [] in
       let r =
         let open Result in
@@ -2150,6 +2218,7 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
       in
       state.param_loans <- base_loans;
       state.borrowed_binders <- base_binders;
+      state.scoped_binders <- base_scoped;
       state.borrows <-
         List.filter (fun b -> not (List.mem b.b_id !taken)) state.borrows;
       if always_returns arm.ma_body then begin
@@ -2585,6 +2654,9 @@ and check_stmt (ctx : context) (state : state) (symbols : Symbol.t) (stmt : stmt
            it. The lexical checker roots a move at the variable, so the
            sibling fields of `s` are unusable afterwards too (conservative). *)
         move_if_non_copy state symbols sl.sl_value
+      | ExprIndex _ ->
+        (* a non-Copy element of an array behind a shared loan *)
+        move_if_non_copy state symbols sl.sl_value
       | _ -> Ok ()
     in
     (* Borrow-graph: bind the let symbol to the borrow if RHS is a ref;
@@ -2708,7 +2780,7 @@ and check_stmt (ctx : context) (state : state) (symbols : Symbol.t) (stmt : stmt
               (match expr_to_place symbols rhs with
                | Some (PlaceVar _ as p) -> record_move state p id.span
                | _ -> Ok ())
-            | ExprField _ -> move_if_non_copy state symbols rhs
+            | ExprField _ | ExprIndex _ -> move_if_non_copy state symbols rhs
             | _ -> Ok ()
           in
           if is_whole_place_write then
@@ -2796,6 +2868,34 @@ and check_stmt (ctx : context) (state : state) (symbols : Symbol.t) (stmt : stmt
        [StmtWhile]; see comment there for rationale. *)
     let* () = reject_binding_modes [ pat ] in
     let* () = check_expr ctx state symbols iter in
+    (* A loop over an array behind a shared loan (a [ref] parameter or a
+       borrowed binder) binds each element by shared borrow as well:
+       consuming one would consume part of a value the caller keeps
+       (`for k in kids { eat(k) }` with [kids] borrowed). The loop binders
+       take the source's loan, and are borrowed or arm-scoped binders when
+       the source is. *)
+    let loans_at_entry = state.param_loans in
+    let binders_at_entry = state.borrowed_binders in
+    let scoped_at_entry = state.scoped_binders in
+    (match expr_to_place symbols iter with
+     | Some src ->
+       (match shared_loan_at state src with
+        | Some loan ->
+          let src_in l = match root_var src with
+            | Some r -> List.mem r l | None -> false in
+          let is_binder = src_in state.borrowed_binders in
+          let is_scoped = src_in state.scoped_binders in
+          List.iter (fun (n, _) ->
+            match lookup_symbol_by_name symbols n with
+            | Some sym ->
+              state.param_loans <- (sym.Symbol.sym_id, loan) :: state.param_loans;
+              if is_binder then
+                state.borrowed_binders <- sym.Symbol.sym_id :: state.borrowed_binders;
+              if is_scoped then
+                state.scoped_binders <- sym.Symbol.sym_id :: state.scoped_binders
+            | None -> ()) (pat_binders_sp pat)
+        | None -> ())
+     | None -> ());
     let* () = check_block ctx state symbols body in
     (* The loop pattern is bound afresh on every iteration, so a move of a
        pattern variable in iteration 1 does not make it moved in iteration 2
@@ -2838,6 +2938,9 @@ and check_stmt (ctx : context) (state : state) (symbols : Symbol.t) (stmt : stmt
     state.ref_bindings <- snap_ref_bindings;
     state.block_local_syms <- snap_block_locals;
     state.mutable_bindings <- snap_mutable;
+    state.param_loans <- loans_at_entry;
+    state.borrowed_binders <- binders_at_entry;
+    state.scoped_binders <- scoped_at_entry;
     r
 
 (** Check a function

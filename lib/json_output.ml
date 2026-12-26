@@ -312,6 +312,9 @@ let of_borrow_error (e : Borrow.borrow_error) : diagnostic =
     | Borrow.BindingModeOutsideMatch _ ->
       "E0509", Borrow.format_borrow_error e,
       Some "Binding modes `ref x` / `own x` belong in match arm patterns"
+    | Borrow.ScopedBinderCaptured _ ->
+      "E0510", Borrow.format_borrow_error e,
+      Some "Bind the component by value, or match on a `ref` parameter"
   in
   { severity = Error; code; message; span = Span.dummy; help; labels = [] }
 
