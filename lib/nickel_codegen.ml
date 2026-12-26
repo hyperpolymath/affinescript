@@ -47,7 +47,7 @@ let rec gen_expr (e : expr) : string =
       let f = match ei_else with Some e -> gen_expr e | None -> "null" in
       Printf.sprintf "(if %s then %s else %s)" c t f
   | ExprLet { el_pat; el_value; el_body; _ } ->
-      let var = match el_pat with PatVar id -> mangle id.name | _ -> "_" in
+      let var = match el_pat with (PatVar id | PatBind (_, id)) -> mangle id.name | _ -> "_" in
       let v = gen_expr el_value in
       let body = match el_body with Some e -> gen_expr e | None -> "null" in
       Printf.sprintf "(let %s = %s in %s)" var v body
@@ -82,7 +82,7 @@ and gen_block (blk : block) : string =
         (match blk.blk_expr with
          | Some e -> gen_expr e
          | None   -> "null")
-    | StmtLet { sl_pat = PatVar id; sl_value; _ } :: rest ->
+    | StmtLet { sl_pat = (PatVar id | PatBind (_, id)); sl_value; _ } :: rest ->
         Printf.sprintf "(let %s = %s in %s)" (mangle id.name)
           (gen_expr sl_value) (fold rest)
     | _ :: _ -> "(error \"Nickel: only let-bindings allowed in a block\")"

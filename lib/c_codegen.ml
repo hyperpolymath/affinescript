@@ -210,7 +210,7 @@ let rec gen_expr ctx (expr : expr) : string =
       "(" ^ cond_str ^ " ? " ^ then_str ^ " : " ^ else_str ^ ")"
   | ExprLet { el_pat; el_value; el_body; el_mut = _; el_quantity = _; el_ty } ->
       let var = match el_pat with
-        | PatVar id   -> mangle id.name
+        | (PatVar id | PatBind (_, id))   -> mangle id.name
         | PatWildcard _ -> "_unused"
         | _ -> "_unsupported_pat"
       in
@@ -314,7 +314,7 @@ and gen_match ctx scrutinee arms =
   let scrut_str = gen_expr ctx scrutinee in
   let arm_strs = List.map (fun arm ->
     match arm.ma_pat with
-    | PatWildcard _ | PatVar _ ->
+    | PatWildcard _ | (PatVar _ | PatBind (_, _)) ->
         Printf.sprintf "{ __as_match_result = (%s); break; }" (gen_expr ctx arm.ma_body)
     | PatLit lit ->
         Printf.sprintf "if (__scrut == %s) { __as_match_result = (%s); break; }"
@@ -323,7 +323,7 @@ and gen_match ctx scrutinee arms =
         let cond = Printf.sprintf "__scrut.tag == TAG_%s" (mangle id.name) in
         let bindings = List.mapi (fun i p ->
           match p with
-          | PatVar pid ->
+          | (PatVar pid | PatBind (_, pid)) ->
               Printf.sprintf "%s %s = __scrut.u.%s.f%d;"
                 "long" (mangle pid.name) (mangle id.name) i
           | _ -> ""
@@ -341,7 +341,7 @@ and gen_stmt ctx (stmt : stmt) : string =
   match stmt with
   | StmtLet { sl_pat; sl_value; sl_mut = _; sl_quantity = _; sl_ty } ->
       let var = match sl_pat with
-        | PatVar id   -> mangle id.name
+        | (PatVar id | PatBind (_, id))   -> mangle id.name
         | PatWildcard _ -> "_unused"
         | _ -> "_unsupported_pat"
       in

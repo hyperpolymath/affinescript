@@ -172,7 +172,7 @@ let resolve_effect_ident (ctx : context) (id : ident) : Symbol.symbol result =
 let rec resolve_pattern (ctx : context) (pat : pattern) : context result =
   match pat with
   | PatWildcard _ -> Ok ctx
-  | PatVar id ->
+  | (PatVar id | PatBind (_, id)) ->
     if Symbol.is_defined_locally ctx.symbols id.name then
       Error (DuplicateDefinition id, id.span)
     else begin

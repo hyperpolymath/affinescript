@@ -448,7 +448,7 @@ and gen_pattern ctx (pat : pattern) : string =
   (* Used in binder positions: let x = ..., function params, for x in ... *)
   match pat with
   | PatWildcard _ -> "_"
-  | PatVar name   -> mangle name.name
+  | (PatVar name | PatBind (_, name))   -> mangle name.name
   | PatLit _      -> "_"  (* Literal patterns can't bind; only meaningful in match *)
   | PatTuple pats ->
       let pat_strs = List.map (gen_pattern ctx) pats in
@@ -503,7 +503,7 @@ and gen_match ctx scrutinee arms =
 
 and gen_pattern_test scrut pat =
   match pat with
-  | PatWildcard _ | PatVar _ -> "true"
+  | PatWildcard _ | (PatVar _ | PatBind (_, _)) -> "true"
   | PatLit lit -> scrut ^ " === " ^ gen_literal lit
   (* Tagged-union variant: { tag: "Some", value: ... }
      Sub-patterns MUST be tested too. This used to discard [args], so
@@ -545,7 +545,7 @@ and gen_pattern_bindings scrut pat =
   let buf = Buffer.create 64 in
   let rec walk path = function
     | PatWildcard _ | PatLit _ -> ()
-    | PatVar id ->
+    | (PatVar id | PatBind (_, id)) ->
         Buffer.add_string buf
           ("const " ^ mangle id.name ^ " = " ^ path ^ "; ")
     | PatTuple pats ->
@@ -599,7 +599,7 @@ and gen_try ctx body catch finally =
     | None | Some [] -> "catch (__e) { throw __e; }"
     | Some (arm :: _) ->
         let bind = match arm.ma_pat with
-          | PatVar id -> "const " ^ mangle id.name ^ " = __e; "
+          | (PatVar id | PatBind (_, id)) -> "const " ^ mangle id.name ^ " = __e; "
           | _ -> ""
         in
         "catch (__e) { " ^ bind ^ "return " ^ gen_expr ctx arm.ma_body ^ "; }"

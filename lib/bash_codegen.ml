@@ -57,7 +57,7 @@ let rec gen_expr (e : expr) : string =
       let f = match ei_else with Some e -> gen_expr e | None -> "0" in
       (* Bash arithmetic ternary: $((c ? t : f)) — works in all $((...)) *)
       Printf.sprintf "(%s ? %s : %s)" c t f
-  | ExprLet { el_pat = PatVar _; _ } ->
+  | ExprLet { el_pat = (PatVar _ | PatBind (_, _)); _ } ->
       unsupported "expression-position let not supported in Bash backend"
   | ExprSpan (inner, _) -> gen_expr inner
   | ExprBlock _ -> unsupported "block expressions not supported in Bash backend"

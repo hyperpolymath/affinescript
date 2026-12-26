@@ -500,7 +500,7 @@ let rec expr_is_unit (ctx : context) (e : expr) : bool =
     Returns instructions that consume the stack value and bind locals. *)
 let rec gen_pattern_bind (ctx : context) (pat : pattern) : (context * instr list) result =
   match pat with
-  | PatVar id ->
+  | (PatVar id | PatBind (_, id)) ->
     let (ctx', idx) = alloc_local ctx id.name in
     Ok (ctx', [LocalSet idx])
   | PatWildcard _ ->
@@ -1353,7 +1353,7 @@ let rec gen_expr (ctx : context) (expr : expr) : (context * instr list) result =
     let* (ctx'', pat_code) = gen_pattern_bind ctx' lb.el_pat in
     (* Float wall: record a float-bound local's f64 type (see StmtLet). *)
     let ctx'' = match lb.el_pat with
-      | PatVar id ->
+      | (PatVar id | PatBind (_, id)) ->
         (match lookup_local ctx'' id.name with
          | Ok idx when rhs_vt = F64 ->
            { ctx'' with local_types = (idx, F64) :: ctx''.local_types }
@@ -3213,7 +3213,7 @@ and gen_pattern (ctx : context) (scrutinee_local : int) (pat : pattern)
     (* Wildcard always matches, no bindings *)
     Ok (ctx, [I32Const 1l], [])
 
-  | PatVar id ->
+  | (PatVar id | PatBind (_, id)) ->
     (* Variable pattern always matches and binds the scrutinee to the variable *)
     let (ctx', var_idx) = alloc_local ctx id.name in
     let bind_code = [
@@ -3296,7 +3296,7 @@ and gen_pattern (ctx : context) (scrutinee_local : int) (pat : pattern)
         | [] -> Ok (ctx_acc, bindings_acc)
         | pat :: rest ->
           begin match pat with
-            | PatVar id ->
+            | (PatVar id | PatBind (_, id)) ->
               (* Allocate local for this field *)
               let (ctx', field_idx) = alloc_local ctx_acc id.name in
               (* Code to load field: scrutinee[offset] *)
@@ -3374,7 +3374,7 @@ and gen_pattern (ctx : context) (scrutinee_local : int) (pat : pattern)
         in
 
         begin match pat with
-          | PatVar id ->
+          | (PatVar id | PatBind (_, id)) ->
             (* Allocate local for this field *)
             let (ctx', field_idx) = alloc_local ctx_acc id.name in
             (* Load field from record at sequential offset *)
@@ -3444,7 +3444,7 @@ and gen_stmt (ctx : context) (stmt : stmt) : (context * instr list) result =
       Option.bind (struct_name_of_ty ty) (fun s -> List.assoc_opt s ctx.struct_layouts)) in
     let* (ctx', rhs_code) = gen_expr_laid ctx annot_layout sl.sl_value in
     begin match sl.sl_pat with
-      | PatVar id ->
+      | (PatVar id | PatBind (_, id)) ->
         (* Track the bound variable's field layout so subsequent `.field_N`
            reads pick the right offset. Three sources, in order:
            1. Explicit `let s: State = ...` annotation → look up struct_layouts.
@@ -3773,7 +3773,7 @@ and gen_stmt (ctx : context) (stmt : stmt) : (context * instr list) result =
 
     (* For pattern, currently only support simple variable binding *)
     begin match pat with
-      | PatVar id ->
+      | (PatVar id | PatBind (_, id)) ->
         let (ctx_with_item, item_var) = alloc_local ctx_with_idx id.name in
 
         (* Generate body code in context with item variable *)
@@ -3849,7 +3849,7 @@ and gen_stmt (ctx : context) (stmt : stmt) : (context * instr list) result =
         let* (ctx_with_binds, bind_codes) = List.fold_left (fun acc (i, sub_pat) ->
           let* (c, codes) = acc in
           match sub_pat with
-          | PatVar id ->
+          | (PatVar id | PatBind (_, id)) ->
             let (c', local_idx) = alloc_local c id.name in
             Ok (c', codes @ [
               LocalGet elem_var;
@@ -3933,7 +3933,7 @@ let fn_is_async (fd : fn_decl) : bool =
     case only recognises `let <var> = <async-call>; <cont>`. *)
 let simple_pat_name (p : pattern) : string option =
   match p with
-  | PatVar id -> Some id.name
+  | (PatVar id | PatBind (_, id)) -> Some id.name
   | _ -> None
 
 (** Recognised async-primitive calls (ADR-013 #225 PR3a, owner-chosen

@@ -1568,7 +1568,7 @@ let rec type_is_int_array : type_expr -> bool = function
 
 (* Simple-variable pattern name, if [pat] binds exactly one name. *)
 let pat_var_name : pattern -> string option = function
-  | PatVar id -> Some id.name
+  | (PatVar id | PatBind (_, id)) -> Some id.name
   | _ -> None
 
 (* Builtins whose return type is unambiguously [Int]. Calls to these count
@@ -2178,7 +2178,7 @@ and gen_let_pattern ctx (renames : (string * string) list) (pat : pattern) =
 and gen_pattern ctx (pat : pattern) : string =
   match pat with
   | PatWildcard _ -> "_"
-  | PatVar name   -> pattern_binder_js ctx name.name
+  | (PatVar name | PatBind (_, name))   -> pattern_binder_js ctx name.name
   | PatLit _      -> "_"
   | PatTuple pats ->
       "[" ^ String.concat ", " (List.map (gen_pattern ctx) pats) ^ "]"
@@ -2246,7 +2246,7 @@ and gen_match ctx scrutinee arms =
 
 and gen_pattern_test scrut pat =
   match pat with
-  | PatWildcard _ | PatVar _ -> "true"
+  | PatWildcard _ | (PatVar _ | PatBind (_, _)) -> "true"
   | PatLit lit -> scrut ^ " === " ^ gen_literal lit
   (* Descend into the sub-patterns. This used to be [PatCon (id, _)], testing
      only the OUTERMOST tag and discarding the arguments -- so [Some(Circle(n))]
@@ -2292,7 +2292,7 @@ and gen_pattern_bindings scrut pat =
   let buf = Buffer.create 64 in
   let rec walk path = function
     | PatWildcard _ | PatLit _ -> ()
-    | PatVar id ->
+    | (PatVar id | PatBind (_, id)) ->
         Buffer.add_string buf ("const " ^ mangle id.name ^ " = " ^ path ^ "; ")
     | PatTuple pats ->
         List.iteri (fun i p -> walk (path ^ "[" ^ string_of_int i ^ "]") p) pats
@@ -2336,7 +2336,7 @@ and gen_try ctx body catch finally =
     | None | Some [] -> "catch (__e) { throw __e; }"
     | Some (arm :: _) ->
         let bind = match arm.ma_pat with
-          | PatVar id -> "const " ^ mangle id.name ^ " = __e; "
+          | (PatVar id | PatBind (_, id)) -> "const " ^ mangle id.name ^ " = __e; "
           | _ -> ""
         in
         "catch (__e) { " ^ bind ^ "return "
@@ -2538,7 +2538,7 @@ and gen_try_stmt ctx body catch finally =
     | None | Some [] -> "catch (__e) { throw __e; }"
     | Some (arm :: _) ->
         let bind = match arm.ma_pat with
-          | PatVar id -> "const " ^ mangle id.name ^ " = __e; " | _ -> ""
+          | (PatVar id | PatBind (_, id)) -> "const " ^ mangle id.name ^ " = __e; " | _ -> ""
         in
         "catch (__e) { " ^ bind
         ^ with_locals ctx (pattern_binders arm.ma_pat) (fun () -> gen_branch ctx arm.ma_body)

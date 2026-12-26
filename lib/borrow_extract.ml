@@ -233,7 +233,7 @@ let extract_fn (ctx : Borrow.context) (symbols : Symbol.t) (fd : fn_decl) : PF.f
     let rec loans_stmt pt s =
       match s with
       | StmtLet sl ->
-        (match sl.sl_pat with PatVar id -> record_let_loans pt id sl.sl_value | _ -> ());
+        (match sl.sl_pat with (PatVar id | PatBind (_, id)) -> record_let_loans pt id sl.sl_value | _ -> ());
         loans_expr pt sl.sl_value
       | StmtExpr e -> loans_expr pt e
       | StmtAssign (l, _, r) ->

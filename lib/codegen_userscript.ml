@@ -848,7 +848,7 @@ let preamble_ctors = [ "Some"; "None"; "Ok"; "Err" ]
 let rec gen_pattern ctx (pat : pattern) : string =
   match pat with
   | PatWildcard _ -> "_"
-  | PatVar name -> mangle name.name
+  | (PatVar name | PatBind (_, name)) -> mangle name.name
   | PatLit _ -> "_"
   | PatTuple pats -> "[" ^ String.concat ", " (List.map (gen_pattern ctx) pats) ^ "]"
   | PatRecord (fields, _) ->
@@ -1035,7 +1035,7 @@ and gen_match ctx scrutinee arms =
 
 and gen_pattern_test scrut (pat : pattern) : string =
   match pat with
-  | PatWildcard _ | PatVar _ -> "true"
+  | PatWildcard _ | (PatVar _ | PatBind (_, _)) -> "true"
   | PatLit lit -> scrut ^ " === " ^ gen_literal lit
   | PatCon (id, args) ->
     let tag_test = scrut ^ ".tag === " ^ js_string_lit id.name in
@@ -1068,7 +1068,7 @@ and gen_pattern_bindings scrut (pat : pattern) : string =
   let buf = Buffer.create 64 in
   let rec walk path = function
     | PatWildcard _ | PatLit _ -> ()
-    | PatVar id -> Buffer.add_string buf ("const " ^ mangle id.name ^ " = " ^ path ^ "; ")
+    | (PatVar id | PatBind (_, id)) -> Buffer.add_string buf ("const " ^ mangle id.name ^ " = " ^ path ^ "; ")
     | PatTuple pats ->
       List.iteri (fun i p -> walk (path ^ "[" ^ string_of_int i ^ "]") p) pats
     | PatRecord (fields, _) ->
@@ -1108,7 +1108,7 @@ and gen_try ctx body catch finally =
     | None | Some [] -> "catch (__e) { throw __e; }"
     | Some (arm :: _) ->
       let bind = match arm.ma_pat with
-        | PatVar id -> "const " ^ mangle id.name ^ " = __e; "
+        | (PatVar id | PatBind (_, id)) -> "const " ^ mangle id.name ^ " = __e; "
         | _ -> ""
       in
       "catch (__e) { " ^ bind ^ "return " ^ gen_expr ctx arm.ma_body ^ "; }"
@@ -1180,7 +1180,7 @@ and gen_try_stmt ctx body catch finally =
     | None | Some [] -> "catch (__e) { throw __e; }"
     | Some (arm :: _) ->
       let bind = match arm.ma_pat with
-        | PatVar id -> "const " ^ mangle id.name ^ " = __e; "
+        | (PatVar id | PatBind (_, id)) -> "const " ^ mangle id.name ^ " = __e; "
         | _ -> ""
       in
       "catch (__e) { " ^ bind ^ gen_branch ctx arm.ma_body ^ " }"

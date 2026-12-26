@@ -100,7 +100,7 @@ let rec gen_expr (st : fstate) (e : expr) : string * string =
   | ExprBlock blk ->
       List.iter (fun s ->
         match s with
-        | StmtLet { sl_pat = PatVar id; sl_value; _ } ->
+        | StmtLet { sl_pat = (PatVar id | PatBind (_, id)); sl_value; _ } ->
             let (v, ty) = gen_expr st sl_value in bind st id.name v ty
         | StmtExpr e -> ignore (gen_expr st e)
         | _ -> unsupported "stmt form not supported in MLIR block"
@@ -108,7 +108,7 @@ let rec gen_expr (st : fstate) (e : expr) : string * string =
       (match blk.blk_expr with
        | Some e -> gen_expr st e
        | None -> unsupported "block must end with an expression")
-  | ExprLet { el_pat = PatVar id; el_value; el_body = Some body; _ } ->
+  | ExprLet { el_pat = (PatVar id | PatBind (_, id)); el_value; el_body = Some body; _ } ->
       let (v, ty) = gen_expr st el_value in
       bind st id.name v ty;
       gen_expr st body

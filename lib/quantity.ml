@@ -677,7 +677,7 @@ and walk_arms (env : env) (arms : match_arm list) : path list =
       (* The guard ran and failed, or the pattern did not match. *)
       let failed = env_snapshot env in
       let not_tried = match arm.ma_pat with
-        | PatVar _ | PatWildcard _ -> []
+        | (PatVar _ | PatBind (_, _)) | PatWildcard _ -> []
         | _ -> [{ usages_after = before; leaves = false }]
       in
       env_merge_paths env ({ usages_after = failed; leaves = false } :: not_tried);
@@ -705,7 +705,7 @@ and infer_usage_block (env : env) (blk : block) : unit =
       in
       if q = QOne then
         (match sl.sl_pat with
-        | PatVar id ->
+        | (PatVar id | PatBind (_, id)) ->
           env_declare env id.name QOne;
           local_linear_vars := id :: !local_linear_vars
         | _ -> ())

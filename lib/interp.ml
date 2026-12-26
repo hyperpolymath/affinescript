@@ -27,7 +27,7 @@ let eval_literal (lit : literal) : value =
 let rec match_pattern (pat : pattern) (v : value) : (string * value) list result =
   match pat with
   | PatWildcard _ -> Ok []
-  | PatVar id -> Ok [(id.name, v)]
+  | (PatVar id | PatBind (_, id)) -> Ok [(id.name, v)]
   | PatLit lit ->
     let expected = eval_literal lit in
     if value_eq v expected then Ok []

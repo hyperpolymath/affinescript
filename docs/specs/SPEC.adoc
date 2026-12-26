@@ -184,6 +184,7 @@ primary_expr = literal | IDENT
 ----
 pattern     = "_"                                    (* wildcard *)
             | IDENT                                  (* binding *)
+            | ("ref" | "own") IDENT                  (* explicit binding mode; match arms only *)
             | literal                                (* literal match *)
             | UPPER_IDENT ["(" pattern {"," pattern} ")"]
             | "(" pattern {"," pattern} ")"          (* tuple *)

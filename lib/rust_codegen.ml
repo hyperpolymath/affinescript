@@ -68,7 +68,7 @@ let rec gen_expr (e : expr) : string =
       let f = match ei_else with Some e -> gen_expr e | None -> "()" in
       Printf.sprintf "(if %s { %s } else { %s })" c t f
   | ExprLet { el_pat; el_value; el_body; _ } ->
-      let var = match el_pat with PatVar id -> mangle id.name | _ -> "_" in
+      let var = match el_pat with (PatVar id | PatBind (_, id)) -> mangle id.name | _ -> "_" in
       let v = gen_expr el_value in
       let body = match el_body with Some e -> gen_expr e | None -> "()" in
       Printf.sprintf "{ let %s = %s; %s }" var v body
@@ -107,7 +107,7 @@ let rec gen_expr (e : expr) : string =
 and gen_pattern (p : pattern) : string =
   match p with
   | PatWildcard _ -> "_"
-  | PatVar id -> mangle id.name
+  | (PatVar id | PatBind (_, id)) -> mangle id.name
   | PatLit lit -> gen_lit lit
   | PatCon (id, args) ->
       let arg_pats = List.map gen_pattern args in
@@ -142,7 +142,7 @@ and gen_block (blk : block) : string =
   "{ " ^ String.concat " " stmts ^ " " ^ tail ^ " }"
 
 and gen_stmt = function
-  | StmtLet { sl_pat = PatVar id; sl_value; sl_mut; sl_ty; _ } ->
+  | StmtLet { sl_pat = (PatVar id | PatBind (_, id)); sl_value; sl_mut; sl_ty; _ } ->
       let kw = if sl_mut then "let mut" else "let" in
       (* Rust struct literals need a name; if the source said `let p: T = { ... }`,
          lift T onto the record literal so it parses. *)

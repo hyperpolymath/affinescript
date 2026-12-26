@@ -54,7 +54,7 @@ let rec gen_expr (e : expr) : string =
       let f = match ei_else with Some e -> gen_expr e | None -> "()" in
       Printf.sprintf "(if %s then %s else %s)" (gen_expr ei_cond) (gen_expr ei_then) f
   | ExprLet { el_pat; el_value; el_body; _ } ->
-      let var = match el_pat with PatVar id -> mangle id.name | _ -> "_" in
+      let var = match el_pat with (PatVar id | PatBind (_, id)) -> mangle id.name | _ -> "_" in
       let body = match el_body with Some e -> gen_expr e | None -> "()" in
       Printf.sprintf "(let %s := %s; %s)" var (gen_expr el_value) body
   | ExprBlock blk -> gen_block blk
@@ -76,7 +76,7 @@ and gen_lit = function
 and gen_block (blk : block) : string =
   let rec fold = function
     | [] -> (match blk.blk_expr with Some e -> gen_expr e | None -> "()")
-    | StmtLet { sl_pat = PatVar id; sl_value; _ } :: rest ->
+    | StmtLet { sl_pat = (PatVar id | PatBind (_, id)); sl_value; _ } :: rest ->
         Printf.sprintf "(let %s := %s; %s)" (mangle id.name) (gen_expr sl_value) (fold rest)
     | _ :: rest -> fold rest
   in

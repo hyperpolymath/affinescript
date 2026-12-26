@@ -113,7 +113,7 @@ module Wasm_backend : PROCESSOR_BACKEND = struct
     | StmtLet sl -> 
         let value_code = emit_expression ctx sl.sl_value in
         let var_name = match sl.sl_pat with
-          | PatVar id -> id.name
+          | (PatVar id | PatBind (_, id)) -> id.name
           | _ -> "__temp"
         in
         Printf.sprintf "%s\n    local.set $%s" value_code var_name

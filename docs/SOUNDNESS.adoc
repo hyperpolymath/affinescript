@@ -456,15 +456,18 @@ its argument (function types carry no consumption); a move through a `let`
 pattern, and an index right-hand side (`let b = xs[i]`). A `match` arm whose
 pattern binds a non-Copy component with a plain variable now moves the
 scrutinee variable in that arm (`match q { Full(p) => consume(p), … }` twice
-is `UseAfterMove`); still accepted through a match: an `x @ p` or
-record-shorthand binder and a tuple scrutinee (`match (a, b)`). CE-1 (two constructor calls) is an API
+is `UseAfterMove`), and so does a binder of a tuple pattern against a tuple
+scrutinee, element by element (`match (q, r) { (Full(p), _) => consume(p), … }`
+then `eat(q)` is `UseAfterMove`). Still accepted through a match: an `x @ p` or
+record-shorthand binder, and a tuple scrutinee matched by a pattern that is not
+a tuple pattern of the same length. CE-1 (two constructor calls) is an API
 issue, not a checker hole: there is no region API in this repo.
 | `partial`
 | `test/test_let_move_880.ml` (15 cases; the 5 ISO-1 programs are accepted
 on `4c9ab4a`); `test/test_copy_marker.ml` (16 cases: the Copy set and the
 `where T: Copy` bound); `test/test_consumes_summary.ml` (22 cases;
 the 12 hole cases are accepted on `0813905`); `test/test_match_move_888.ml` (6 cases; the 3 hole
-cases are accepted on `5b80eda`)
+cases are accepted on `5b80eda`); `test/test_borrowing_match.ml` (case n8; accepted on `60a4556`)
 
 | #888
 | A function may not move out of its `ref` parameter, or out of a field or
@@ -476,18 +479,66 @@ every return, as `stdlib/option.affine`'s `take` does. A `ref` parameter
 passed by value to a function that consumes it is rejected too, through option
 A (row #880). Not covered: extern `ref` parameters (read-only by contract,
 trusted base); the match residuals of row #880 (a plain-variable binder of a
-non-Copy component out of a `ref` parameter is now `CannotMoveOutOfBorrow`;
-`stdlib/option.affine` `get_or_insert` moved out of its `mut` parameter this
-way and now requires `where T: Copy`). Because such a callee cannot
+non-Copy component out of a `ref` parameter is now a borrow, see borrowing
+match below; `stdlib/option.affine` `get_or_insert` moved out of its `mut`
+parameter through a binder and still requires `where T: Copy`, because a `mut`
+parameter keeps the by-value default). Because such a callee cannot
 consume its `ref` parameter, a bare variable passed to one is a certified
 non-consuming read: `lib/quantity.ml` counts it as zero uses (grade 0, #884's
 peek-safe), so a `@linear` value can be read and then consumed. A runtime
 read of an erased parameter still fails the quantity check. An extern
 callee (no body) and a call through a local are not certified.
+Borrowing match: a function can read a non-Copy component of its `ref`
+parameter without moving it. A plain binder of a place behind a `ref` (the
+parameter, a field or element of it, or a binder that is itself borrowed) binds
+by shared borrow, so `match v { JArr(items) => len(items), … }` leaves the
+caller's `v` intact. A borrowed binder is a loan like the parameter itself: it
+may be read, passed to a `ref` or non-consuming parameter and matched again;
+a `let` of it, an aggregate holding it, a consuming argument, `own x` against
+the borrowed place, and leaving the arm as a value (a tail or a `return`) are
+`CannotMoveOutOfBorrow`. The last rule is conservative: a bare binder that is the
+arm's value is rejected rather than carried. The rule names every expression
+form the value can pass through (`if`, `match`, block, `let`, `try` and its
+catch arms, handlers), with no catch-all. A call over a borrowed binder
+(`Full(s) => id(s)`) is carried instead: a borrow of the binder is recorded on
+the place behind its loan, so the scrutinee stays borrowed while the result
+lives, and a function returning such a call lists its `ref` parameter in its
+return-borrow summary. The same summary now covers a non-Copy component of a
+`ref` parameter returned or passed on (`p.tag`, `sid(t.0)`), which `main`
+summarised as borrowing nothing. A nested match on a component of a borrowed
+binder (`match t.0 { .. }`) keeps the loan. The same walk runs wherever a value is consumed
+(`let`, assignment, a consuming argument, an aggregate), so `let k = { s }`
+is rejected too, and a summary follows a match or block bound to a local. A
+returned closure borrows what it captures, so `fn reader(ref p: Point) -> (Int)
+-> Int { |u| p.x + u }` keeps the caller's argument borrowed while the closure
+lives (`main` summarised it as borrowing nothing), and binders of a tuple
+scrutinee keep the origins of their own components. Which parts of an expression its value is
+made of is decided in one place, `value_shape`, which names every expression
+form with no catch-all; the escape check and the return-borrow summary both
+read it, so they cannot disagree about a form. The summary evaluates each arm,
+block and loop body in its own scope, so a shadowing binder never hides a
+parameter elsewhere, and loop binders inherit the iterated value's origins. A
+borrow returned inside a tuple or constructor (`(sid(x), 1)`, `Has(sid(x))`) is
+now carried; `main` summarised both as borrowing nothing. A scrutinee that is not
+a place (`match { s } { .. }`) goes through the borrowed-value walk. Explicit `ref x` and `own x` set the mode; `ref x` against
+an owned place also borrows that place for the arm, so moving it there is
+`MoveWhileBorrowed`. That arm-scoped loan may not be captured by a closure,
+which could outlive the arm (`ScopedBinderCaptured`, E0510); a binder of a
+`ref` parameter borrows for the whole function and may be captured. A non-Copy
+element or tuple component behind a shared loan (`kids[0]` or `p.0` of a
+borrowed binder or a `ref` parameter) may not be taken by a `let`, an assignment, a consuming
+argument or the arm's value, and a `for` over such an array binds each element
+as a loan, so consuming it is `CannotMoveOutOfBorrow`. Taking an element or tuple component of
+an owned value is unchanged and unchecked. A mode in a `let`, `for`, catch-arm or
+handler pattern is `BindingModeOutsideMatch` (E0509). A `mut` parameter keeps
+its by-value default.
 | `partial`
 | `test/test_ref_param_move_888.ml` (12 cases; the 6 hole cases are accepted
 on `4c9ab4a`); `test/test_ref_grade0.ml` (10 cases covering grade 0,
-quantity constraints, lexical scope and callee certification)
+quantity constraints, lexical scope and callee certification); `test/test_borrowing_match.ml` (60 cases:
+borrowing match, explicit modes, the escape and rejection rules, closures over
+arm-scoped loans, indexed, tuple and loop elements behind a loan, `try` values,
+nested scrutinees, compound values, returned borrows, returned closures and scoping)
 
 | #898
 | Let-generalisation does not quantify over a type variable that a binder in

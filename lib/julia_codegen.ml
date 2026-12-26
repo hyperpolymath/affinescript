@@ -195,7 +195,7 @@ let rec gen_expr ctx (expr : expr) : string =
         | None | Some [] -> ""
         | Some (arm :: _) ->
             let catch_var = match arm.ma_pat with
-              | PatVar id    -> id.name
+              | (PatVar id | PatBind (_, id))    -> id.name
               | _            -> "_"
             in
             let arm_body = gen_expr ctx arm.ma_body in
@@ -227,7 +227,7 @@ and gen_literal (lit : literal) : string =
 and gen_pattern ctx (pat : pattern) : string =
   match pat with
   | PatWildcard _ -> "_"
-  | PatVar name -> name.name
+  | (PatVar name | PatBind (_, name)) -> name.name
   | PatLit lit -> gen_literal lit
   | PatTuple pats ->
       let pat_strs = List.map (gen_pattern ctx) pats in
@@ -255,7 +255,7 @@ and gen_match ctx scrutinee cases =
 and gen_pattern_cond _ctx scrutinee pat =
   match pat with
   | PatWildcard _ -> "true"
-  | PatVar _ -> "true"  (* Variable pattern always matches *)
+  | (PatVar _ | PatBind (_, _)) -> "true"  (* Variable pattern always matches *)
   | PatLit lit ->
       scrutinee ^ " == " ^ gen_literal lit
   | _ -> "true"

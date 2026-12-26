@@ -59,7 +59,7 @@ let rec gen_expr (e : expr) : string =
       let f = match ei_else with Some e -> gen_expr e | None -> "nil" in
       Printf.sprintf "((function() if %s then return %s else return %s end end)())" c t f
   | ExprLet { el_pat; el_value; el_body; _ } ->
-      let var = match el_pat with PatVar id -> mangle id.name | _ -> "_" in
+      let var = match el_pat with (PatVar id | PatBind (_, id)) -> mangle id.name | _ -> "_" in
       let v = gen_expr el_value in
       let body = match el_body with Some e -> gen_expr e | None -> "nil" in
       Printf.sprintf "((function() local %s = %s; return %s end)())" var v body
@@ -97,7 +97,7 @@ let rec gen_expr (e : expr) : string =
 
 and gen_pattern_test scrut pat =
   match pat with
-  | PatWildcard _ | PatVar _ -> "true"
+  | PatWildcard _ | (PatVar _ | PatBind (_, _)) -> "true"
   | PatLit lit -> Printf.sprintf "%s == %s" scrut (gen_lit lit)
   (* Sub-patterns must be tested, not discarded -- see codegen_deno.ml. Paths
      mirror gen_pattern_bindings below: .value for arity 1, .values[i] else.
@@ -125,7 +125,7 @@ and gen_pattern_bindings scrut pat =
   let buf = Buffer.create 64 in
   let rec walk path = function
     | PatWildcard _ | PatLit _ -> ()
-    | PatVar id ->
+    | (PatVar id | PatBind (_, id)) ->
         Buffer.add_string buf
           (Printf.sprintf "local %s = %s; " (mangle id.name) path)
     | PatTuple ps ->
@@ -173,7 +173,7 @@ and gen_block_expr (blk : block) : string =
   Printf.sprintf "((function() %s %s end)())" stmts tail
 
 and gen_stmt = function
-  | StmtLet { sl_pat = PatVar id; sl_value; _ } ->
+  | StmtLet { sl_pat = (PatVar id | PatBind (_, id)); sl_value; _ } ->
       Printf.sprintf "local %s = %s;" (mangle id.name) (gen_expr sl_value)
   | StmtLet _ -> ""
   | StmtExpr e -> gen_expr e ^ ";"

@@ -23,7 +23,7 @@ type state = {
 let rec pattern_vars (pat : pattern) : string list =
   match pat with
   | PatWildcard _ -> []
-  | PatVar id -> [id.name]
+  | (PatVar id | PatBind (_, id)) -> [id.name]
   | PatLit _ -> []
   | PatTuple pats -> List.concat_map pattern_vars pats
   | PatRecord (fields, _) ->
@@ -47,7 +47,7 @@ let register_let_bindings (symbols : Symbol.t) (pat : pattern) : unit =
 (** Bind pattern variables to types in the type context *)
 let rec bind_pattern_to_ctx (ctx : Typecheck.context) (pat : pattern) (scheme : Types.scheme) : unit =
   match pat with
-  | PatVar id ->
+  | (PatVar id | PatBind (_, id)) ->
     (* Use Typecheck's bind_var_scheme to add the binding *)
     begin match Symbol.lookup ctx.symbols id.name with
       | Some sym ->
