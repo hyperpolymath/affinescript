@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: MPL-2.0
+// Index ops on two strings in turn, as a matcher reads a pattern and a path.
+// The JS runtime caches each string's scalar view; this scan must stay linear
+// when the loop alternates between strings, not only when it reads one.
+pub fn same_at(a: String, b: String) -> Int {
+  let n = len(a);
+  let mut i = 0;
+  let mut k = 0;
+  while i < n {
+    if string_char_code_at(a, i) == string_char_code_at(b, i) { k = k + 1; }
+    i = i + 1;
+  }
+  k
+}
+
+// Three strings in turn: still inside the cache.
+pub fn all_three(a: String, b: String, c: String) -> Int {
+  let n = len(a);
+  let mut i = 0;
+  let mut k = 0;
+  while i < n {
+    let x = string_char_code_at(a, i);
+    if x == string_char_code_at(b, i) && x == string_char_code_at(c, i) { k = k + 1; }
+    i = i + 1;
+  }
+  k
+}
