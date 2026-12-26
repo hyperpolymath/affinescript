@@ -1286,15 +1286,41 @@ and expr_to_place (symbols : Symbol.t) (expr : expr) : place option =
     expr_to_place symbols e
   | _ -> None
 
-(** [Some copy] for the element of an indexed [Array[T]] variable or field
-    ([a[i]], [r.items[i]]); [None] when the base is anything else or was not
-    typed. *)
-let index_elem_is_copy (base : expr) : bool option =
-  let rec peel = function ExprSpan (x, _) -> peel x | x -> x in
-  match peel base with
-  | ExprVar id -> Typecheck.occurrence_elem_is_copy id.span
-  | ExprField (_, f) -> Typecheck.occurrence_elem_is_copy f.span
+(** The type of a projection path the type checker typed: a variable, a
+    field ([r.f]), a tuple component ([t.0]) or an array element ([a[i]]),
+    nested in any order. [None] when a step was not typed. *)
+let rec projection_ty (e : expr) : Types.ty option =
+  match e with
+  | ExprSpan (x, _) -> projection_ty x
+  | ExprVar id -> Typecheck.occurrence_ty id.span
+  | ExprField (_, f) -> Typecheck.occurrence_ty f.span
+  | ExprTupleIndex (b, i) ->
+    (match Option.map Types.repr (projection_ty b) with
+     | Some (Types.TTuple ts) when i >= 0 && i < List.length ts -> Some (List.nth ts i)
+     | _ -> None)
+  | ExprIndex (b, _) ->
+    (match Option.map Types.repr (projection_ty b) with
+     | Some (Types.TApp (Types.TCon "Array", [ t ])) -> Some t
+     | _ -> None)
   | _ -> None
+
+(** [Some copy] for a projection path, from [projection_ty]. *)
+let projection_is_copy (e : expr) : bool option =
+  Option.map Typecheck.is_copy_ty (projection_ty e)
+
+(** The place a projection path names, tuple components included
+    ([t.0] is [PlaceField (t, "0")]). [expr_to_place] has no tuple case, and
+    its other callers (assignment, capture) are left as they are. *)
+let rec projection_place (symbols : Symbol.t) (e : expr) : place option =
+  match e with
+  | ExprSpan (x, _) -> projection_place symbols x
+  | ExprTupleIndex (b, i) ->
+    Option.map (fun p -> PlaceField (p, string_of_int i)) (projection_place symbols b)
+  | ExprField (b, f) ->
+    Option.map (fun p -> PlaceField (p, f.name)) (projection_place symbols b)
+  | ExprIndex (b, _) ->
+    Option.map (fun p -> PlaceIndex (p, None)) (projection_place symbols b)
+  | _ -> expr_to_place symbols e
 
 (** The shared loan behind [place], if its root is a [ref] parameter or a
     borrowed binder. *)
@@ -1306,38 +1332,41 @@ let shared_loan_at (state : state) (place : place) : borrow option =
 (** Option A: move [e] if it is a variable or a field projection of a
     non-Copy type (per the type checker's per-occurrence types). Used where a
     value is taken: a consuming by-value argument, an aggregate element, a
-    `let` of a field. An occurrence the type checker did not type, and any
-    other expression, records nothing (unchanged behaviour). *)
+    `let` of a field. An occurrence the type checker did not type records
+    nothing (unchanged behaviour).
+
+    Any other projection of a non-Copy value (a tuple component, an array
+    element, or a field under one of those) records no move, so taking one
+    from an owned value is unchanged and unchecked. Taking one from behind
+    a shared loan is [CannotMoveOutOfBorrow]: the caller keeps the value. *)
 let move_if_non_copy (state : state) (symbols : Symbol.t) (e : expr) : unit result =
   let rec peel = function ExprSpan (x, _) -> peel x | x -> x in
-  let span_copy =
-    match peel e with
-    | ExprVar id -> Some (id.span, Typecheck.occurrence_is_copy id.span)
-    | ExprField (_, f) -> Some (f.span, Typecheck.occurrence_is_copy f.span)
-    | _ -> None
+  let pe = peel e in
+  let copy, span =
+    match pe with
+    | ExprVar id -> (Typecheck.occurrence_is_copy id.span, Some id.span)
+    | ExprField (_, f) -> (Typecheck.occurrence_is_copy f.span, Some f.span)
+    | ExprIndex _ | ExprTupleIndex _ -> (projection_is_copy pe, None)
+    | _ -> (None, None)
   in
-  match peel e, span_copy with
-  | _, Some (span, Some false) ->
-    (match expr_to_place symbols e with
-     | Some place -> record_move state place span
-     | None -> Ok ())
-  | ExprIndex (base, _), _ when index_elem_is_copy base = Some false ->
-    (* Taking a non-Copy element out of an array behind a shared loan would
-       leave the caller holding an array whose element was consumed. An
-       owned array keeps its current, unchecked behaviour. *)
-    (match expr_to_place symbols e with
-     | Some place ->
-       (match shared_loan_at state place with
-        | Some loan -> Error (CannotMoveOutOfBorrow (place, loan))
-        | None -> Ok ())
-     | None -> Ok ())
-  | _ -> Ok ()
+  if copy <> Some false then Ok ()
+  else
+    match expr_to_place symbols e, span with
+    | Some place, Some span -> record_move state place span
+    | _ ->
+      (match projection_place symbols e with
+       | Some place ->
+         (match shared_loan_at state place with
+          | Some loan -> Error (CannotMoveOutOfBorrow (place, loan))
+          | None -> Ok ())
+       | None -> Ok ())
 
-(** Borrowing match: a non-Copy borrowed binder (or a field of one) in value
-    position of [e] — its tail, through blocks, [if] branches, [let] bodies
-    and inner [match] arms — would leave its arm as an owned value that
-    aliases the scrutinee. That is [CannotMoveOutOfBorrow]: copy it instead
-    (`s ++ ""`). Conservative: a tail that only feeds a non-consuming use
+(** Borrowing match: a non-Copy borrowed binder, or any projection of one (a
+    field, a tuple component, an array element), in value position of [e] —
+    its tail, through blocks, [if] branches, [let] bodies and inner [match]
+    arms — would leave its arm as an owned value that aliases the scrutinee.
+    That is [CannotMoveOutOfBorrow]: copy it instead (`s ++ ""`).
+    Conservative: a tail that only feeds a non-consuming use
     (`len(match b { Full(p) => p.tag, _ => "" })`) is rejected too. *)
 let rec check_binder_escape (state : state) (symbols : Symbol.t) (e : expr)
     : unit result =
@@ -1354,8 +1383,15 @@ let rec check_binder_escape (state : state) (symbols : Symbol.t) (e : expr)
     List.fold_left (fun acc (a : match_arm) ->
       let* () = acc in check_binder_escape state symbols a.ma_body)
       (Ok ()) em.em_arms
-  | ExprVar { span; _ } | ExprField (_, { span; _ }) ->
-    (match Typecheck.occurrence_is_copy span, expr_to_place symbols e with
+  | ExprVar _ | ExprField _ | ExprIndex _ | ExprTupleIndex _ ->
+    let copy = match e with
+      | ExprVar { span; _ } | ExprField (_, { span; _ }) ->
+        (match Typecheck.occurrence_is_copy span with
+         | Some c -> Some c
+         | None -> projection_is_copy e)
+      | _ -> projection_is_copy e
+    in
+    (match copy, projection_place symbols e with
      | Some false, Some place ->
        (match root_var place with
         | Some s when List.mem s state.borrowed_binders ->
@@ -1364,16 +1400,6 @@ let rec check_binder_escape (state : state) (symbols : Symbol.t) (e : expr)
            | None -> Ok ())
         | _ -> Ok ())
      | _ -> Ok ())
-  | ExprIndex (base, _) when index_elem_is_copy base = Some false ->
-    (match expr_to_place symbols e with
-     | Some place ->
-       (match root_var place with
-        | Some s when List.mem s state.borrowed_binders ->
-          (match List.assoc_opt s state.param_loans with
-           | Some loan -> Error (CannotMoveOutOfBorrow (place, loan))
-           | None -> Ok ())
-        | _ -> Ok ())
-     | None -> Ok ())
   | _ -> Ok ()
 
 let bound_after (symbols : Symbol.t) (names : (string * Span.t) list) (mr : move_record) : bool =
@@ -1825,7 +1851,16 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
             let span = expr_span arg in
             let* () = record_move state place span in
             Ok (esc, tmp)
-          | None -> Ok (esc, tmp)  (* literals etc. are fine *)
+          | None ->
+            (* Not a plain place: a literal, a call, or a tuple component
+               ([t.0], which [expr_to_place] has no case for). A component
+               behind a shared loan is still the caller's. *)
+            (match projection_place symbols arg with
+             | Some place when projection_is_copy arg = Some false ->
+               (match shared_loan_at state place with
+                | Some loan -> Error (CannotMoveOutOfBorrow (place, loan))
+                | None -> Ok (esc, tmp))
+             | _ -> Ok (esc, tmp))
           end
         | Some Ref ->
           (* Borrowed parameter - shared borrow; escaping iff returned *)
@@ -2654,8 +2689,8 @@ and check_stmt (ctx : context) (state : state) (symbols : Symbol.t) (stmt : stmt
            it. The lexical checker roots a move at the variable, so the
            sibling fields of `s` are unusable afterwards too (conservative). *)
         move_if_non_copy state symbols sl.sl_value
-      | ExprIndex _ ->
-        (* a non-Copy element of an array behind a shared loan *)
+      | ExprIndex _ | ExprTupleIndex _ ->
+        (* a non-Copy element or component behind a shared loan *)
         move_if_non_copy state symbols sl.sl_value
       | _ -> Ok ()
     in
@@ -2780,7 +2815,7 @@ and check_stmt (ctx : context) (state : state) (symbols : Symbol.t) (stmt : stmt
               (match expr_to_place symbols rhs with
                | Some (PlaceVar _ as p) -> record_move state p id.span
                | _ -> Ok ())
-            | ExprField _ | ExprIndex _ -> move_if_non_copy state symbols rhs
+            | ExprField _ | ExprIndex _ | ExprTupleIndex _ -> move_if_non_copy state symbols rhs
             | _ -> Ok ()
           in
           if is_whole_place_write then
@@ -2877,7 +2912,7 @@ and check_stmt (ctx : context) (state : state) (symbols : Symbol.t) (stmt : stmt
     let loans_at_entry = state.param_loans in
     let binders_at_entry = state.borrowed_binders in
     let scoped_at_entry = state.scoped_binders in
-    (match expr_to_place symbols iter with
+    (match projection_place symbols iter with
      | Some src ->
        (match shared_loan_at state src with
         | Some loan ->

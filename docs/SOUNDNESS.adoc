@@ -503,19 +503,19 @@ an owned place also borrows that place for the arm, so moving it there is
 `MoveWhileBorrowed`. That arm-scoped loan may not be captured by a closure,
 which could outlive the arm (`ScopedBinderCaptured`, E0510); a binder of a
 `ref` parameter borrows for the whole function and may be captured. A non-Copy
-element of an array behind a shared loan (`kids[0]` of a borrowed binder or a
-`ref` parameter) may not be taken by a `let`, an assignment, a consuming
+element or tuple component behind a shared loan (`kids[0]` or `p.0` of a
+borrowed binder or a `ref` parameter) may not be taken by a `let`, an assignment, a consuming
 argument or the arm's value, and a `for` over such an array binds each element
-as a loan, so consuming it is `CannotMoveOutOfBorrow`. Taking an element of an
-owned array is unchanged and unchecked. A mode in a `let`, `for`, catch-arm or
+as a loan, so consuming it is `CannotMoveOutOfBorrow`. Taking an element or tuple component of
+an owned value is unchanged and unchecked. A mode in a `let`, `for`, catch-arm or
 handler pattern is `BindingModeOutsideMatch` (E0509). A `mut` parameter keeps
 its by-value default.
 | `partial`
 | `test/test_ref_param_move_888.ml` (12 cases; the 6 hole cases are accepted
 on `4c9ab4a`); `test/test_ref_grade0.ml` (10 cases covering grade 0,
-quantity constraints, lexical scope and callee certification); `test/test_borrowing_match.ml` (31 cases:
+quantity constraints, lexical scope and callee certification); `test/test_borrowing_match.ml` (37 cases:
 borrowing match, explicit modes, the escape and rejection rules, closures over
-arm-scoped loans, indexed and loop elements behind a loan)
+arm-scoped loans, indexed, tuple and loop elements behind a loan)
 
 | #898
 | Let-generalisation does not quantify over a type variable that a binder in

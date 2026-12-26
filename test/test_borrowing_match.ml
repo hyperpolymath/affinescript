@@ -243,6 +243,47 @@ let tests = [
             fn burn(own t: Tree) -> Int { match t { Node(kids) => { let mut n = 0; \
             for k in kids { n = n + eat_tree(k); } n }, Leaf(_) => 0 } }\n\
             fn main() -> Int { 0 }\n"));
+  Alcotest.test_case "n16: returning a non-Copy tuple component of a borrowed binder is rejected"
+    `Quick (fun () ->
+      expect_move_out "n16"
+        (prelude
+         ^ "enum Wrap { Item((String, Int)) }\n\
+            fn take(ref w: Wrap) -> String { match w { Item(p) => p.0 } }\n\
+            fn main() -> Int { 0 }\n"));
+  Alcotest.test_case "n17: consuming a tuple component of a borrowed binder is rejected"
+    `Quick (fun () ->
+      expect_move_out "n17"
+        (prelude
+         ^ "enum Wrap { Item((String, Int)) }\nfn eat_s(own s: String) -> Int { 0 }\n\
+            fn take(ref w: Wrap) -> Int { match w { Item(p) => eat_s(p.0) } }\n\
+            fn main() -> Int { 0 }\n"));
+  Alcotest.test_case "n18: a field under a tuple component escaping the arm is rejected"
+    `Quick (fun () ->
+      expect_move_out "n18"
+        (prelude
+         ^ "enum Deep { D((Point, Int)) }\n\
+            fn take(ref w: Deep) -> String { match w { D(p) => p.0.tag } }\n\
+            fn main() -> Int { 0 }\n"));
+  Alcotest.test_case "n19: consuming a tuple component of a ref parameter is rejected"
+    `Quick (fun () ->
+      expect_move_out "n19"
+        (prelude
+         ^ "fn eat_s(own s: String) -> Int { 0 }\n\
+            fn tup(ref t: (String, Int)) -> Int { eat_s(t.0) }\nfn main() -> Int { 0 }\n"));
+  Alcotest.test_case "b17: reading tuple components of a borrowed binder is accepted"
+    `Quick (fun () ->
+      expect_passed "b17"
+        (prelude
+         ^ "enum Wrap { Item((String, Int)) }\n\
+            fn take(ref w: Wrap) -> Int { match w { Item(p) => p.1 + len(p.0) } }\n\
+            fn main() -> Int { 0 }\n"));
+  Alcotest.test_case "b18: reading tuple loop elements of a borrowed binder is accepted"
+    `Quick (fun () ->
+      expect_passed "b18"
+        (prelude
+         ^ "enum Many { M(Array[(String, Int)]) }\n\
+            fn take(ref w: Many) -> Int { match w { M(xs) => { let mut n = 0; \
+            for x in xs { n = n + x.1 + len(x.0); } n } } }\nfn main() -> Int { 0 }\n"));
   Alcotest.test_case "e1: `ref` in a let pattern is rejected" `Quick (fun () ->
     expect_mode_outside "e1"
       (prelude

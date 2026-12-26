@@ -368,6 +368,12 @@ let let_var_rhs_is_copy (span : Span.t) : bool option =
     [check_fn_decl] unifies it with the function's real scheme. *)
 let forward_placeholders : (string, ty) Hashtbl.t = Hashtbl.create 32
 
+(** The type the type checker inferred for a variable occurrence or field
+    projection, keyed by the identifier's span; [None] when it did not
+    type it. *)
+let occurrence_ty (span : Span.t) : ty option =
+  Option.map repr (Hashtbl.find_opt occurrence_types span)
+
 (** [Some copy] for a variable occurrence or field projection the type
     checker typed, keyed by the identifier's span. *)
 let occurrence_is_copy (span : Span.t) : bool option =

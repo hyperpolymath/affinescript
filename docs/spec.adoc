@@ -872,8 +872,8 @@ a consuming argument and leaving the arm as a value (a tail or a `return`) are
 rejected (`CannotMoveOutOfBorrow`, E0505), and so is `own x` against a borrowed
 place. Copy it to keep it (`s ++ ""` for a `String`). A closure may not capture a binder whose loan ends with its arm, that is an
 explicit `ref x` against an owned place or a temporary
-(`ScopedBinderCaptured`, E0510). A non-Copy element of an array behind a
-shared loan may not be moved out (`let k = kids[0]`, a consuming argument, the
+(`ScopedBinderCaptured`, E0510). A non-Copy array element or tuple
+component behind a shared loan may not be moved out (`let k = kids[0]`, `p.0`, a consuming argument, the
 arm value), and a `for` over such an array binds each element as a loan.
 Binding modes are
 rejected in `let`, `for`, catch-arm and handler patterns
