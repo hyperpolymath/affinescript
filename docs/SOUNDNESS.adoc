@@ -506,7 +506,9 @@ lives, and a function returning such a call lists its `ref` parameter in its
 return-borrow summary. The same summary now covers a non-Copy component of a
 `ref` parameter returned or passed on (`p.tag`, `sid(t.0)`), which `main`
 summarised as borrowing nothing. A nested match on a component of a borrowed
-binder (`match t.0 { .. }`) keeps the loan. Explicit `ref x` and `own x` set the mode; `ref x` against
+binder (`match t.0 { .. }`) keeps the loan. The same walk runs wherever a value is consumed
+(`let`, assignment, a consuming argument, an aggregate), so `let k = { s }`
+is rejected too, and a summary follows a match or block bound to a local. Explicit `ref x` and `own x` set the mode; `ref x` against
 an owned place also borrows that place for the arm, so moving it there is
 `MoveWhileBorrowed`. That arm-scoped loan may not be captured by a closure,
 which could outlive the arm (`ScopedBinderCaptured`, E0510); a binder of a
@@ -521,10 +523,10 @@ its by-value default.
 | `partial`
 | `test/test_ref_param_move_888.ml` (12 cases; the 6 hole cases are accepted
 on `4c9ab4a`); `test/test_ref_grade0.ml` (10 cases covering grade 0,
-quantity constraints, lexical scope and callee certification); `test/test_borrowing_match.ml` (44 cases:
+quantity constraints, lexical scope and callee certification); `test/test_borrowing_match.ml` (49 cases:
 borrowing match, explicit modes, the escape and rejection rules, closures over
 arm-scoped loans, indexed, tuple and loop elements behind a loan, `try` values,
-nested scrutinees and returned borrows)
+nested scrutinees, compound values and returned borrows)
 
 | #898
 | Let-generalisation does not quantify over a type variable that a binder in

@@ -340,6 +340,19 @@ let compute_ret_borrow_params (lookup : string -> int list option)
          if Hashtbl.mem ref_param id.name then
            (match Hashtbl.find_opt param_idx id.name with Some i -> [i] | None -> [])
          else [])
+    (* a value-producing form borrows what any of its results borrows, so a
+       `let r = match b { Full(s) => sid(s), .. }` keeps the origins *)
+    | ExprBlock blk -> (match blk.blk_expr with Some x -> origins_of_ref_source x | None -> [])
+    | ExprLet { el_body = Some x; _ } -> origins_of_ref_source x
+    | ExprIf ei ->
+      origins_of_ref_source ei.ei_then
+      @ (match ei.ei_else with Some x -> origins_of_ref_source x | None -> [])
+    | ExprMatch em -> List.concat_map (fun (a : match_arm) -> origins_of_ref_source a.ma_body) em.em_arms
+    | ExprTry et ->
+      (match et.et_body.blk_expr with Some x -> origins_of_ref_source x | None -> [])
+      @ (match et.et_catch with
+         | Some arms -> List.concat_map (fun (a : match_arm) -> origins_of_ref_source a.ma_body) arms
+         | None -> [])
     | ExprApp (f, args) ->
       (* Interprocedural: a call whose result borrows the callee's parameter
          [i] makes OUR function borrow whatever argument [i] resolves to in our
@@ -1084,14 +1097,19 @@ let is_mutable (state : state) (place : place) : bool =
     scrutinee is dropped, so the reborrow covers the whole scrutinee place
     (conservative). A binder of a temporary has no place behind it and keeps
     its own. *)
-let rec rebase_binder_place (state : state) (place : place) : place =
-  match root_var place with
-  | Some s when List.mem s state.borrowed_binders ->
-    (match List.assoc_opt s state.param_loans with
-     | Some loan when root_var loan.b_place <> Some s ->
-       rebase_binder_place state loan.b_place
-     | _ -> place)
-  | _ -> place
+let rebase_binder_place (state : state) (place : place) : place =
+  (* [seen] guards a cycle of loans between binders, which name-based symbol
+     lookup can build when a nested binder shadows an outer scrutinee *)
+  let rec go seen place =
+    match root_var place with
+    | Some s when List.mem s state.borrowed_binders && not (List.mem s seen) ->
+      (match List.assoc_opt s state.param_loans with
+       | Some loan when root_var loan.b_place <> Some s ->
+         go (s :: seen) loan.b_place
+       | _ -> place)
+    | _ -> place
+  in
+  go [] place
 
 (** Record a borrow *)
 let record_borrow (state : state) (place : place) (kind : borrow_kind)
@@ -1920,6 +1938,7 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
         match param_own with
         | Some Own ->
           (* Owned parameter - argument must be moved *)
+          let* () = check_binder_escape state symbols arg in
           begin match expr_to_place symbols arg with
           | Some place ->
             let span = expr_span arg in
@@ -1938,7 +1957,7 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
           end
         | Some Ref ->
           (* Borrowed parameter - shared borrow; escaping iff returned *)
-          begin match expr_to_place symbols arg with
+          begin match projection_place symbols arg with
           | Some place ->
             let span = expr_span arg in
             let* b = record_borrow state place Shared span in
@@ -1948,7 +1967,7 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
           end
         | Some Mut ->
           (* Mutable borrow - exclusive borrow; escaping iff returned *)
-          begin match expr_to_place symbols arg with
+          begin match projection_place symbols arg with
           | Some place ->
             let span = expr_span arg in
             let* b = record_borrow state place Exclusive span in
@@ -1971,6 +1990,7 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
                 | None -> false)
           in
           if consumes_i then
+            let* () = check_binder_escape state symbols arg in
             let* () = move_if_non_copy state symbols arg in
             Ok (esc, tmp)
           else Ok (esc, tmp)
@@ -2395,6 +2415,7 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
     List.fold_left (fun acc e ->
       let* () = acc in
       let* () = check_expr ctx state symbols e in
+      let* () = check_binder_escape state symbols e in
       move_if_non_copy state symbols e
     ) (Ok ()) exprs
 
@@ -2404,6 +2425,7 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
       match e_opt with
       | Some e ->
         let* () = check_expr ctx state symbols e in
+        let* () = check_binder_escape state symbols e in
         move_if_non_copy state symbols e
       | None ->
         (* punned `#{ x }`: the field is the variable `x` *)
@@ -2730,6 +2752,9 @@ and check_stmt (ctx : context) (state : state) (symbols : Symbol.t) (stmt : stmt
     | _ -> ()
     end;
     let* () = check_expr ctx state symbols sl.sl_value in
+    (* Borrowing match: a borrowed binder is not owned, through any form the
+       value passes (`let k = { s }`, `if c { s } else { .. }`). *)
+    let* () = check_binder_escape state symbols sl.sl_value in
     (* ISO-1: `let b = a` of a non-Copy value is a MOVE of `a`. It used to
        record nothing, so both binders stayed usable and
        `let b = a; free(a); free(b)` (a double free of an owned handle) was
@@ -2878,6 +2903,7 @@ and check_stmt (ctx : context) (state : state) (symbols : Symbol.t) (stmt : stmt
             | _ -> None
           in
           let* () = check_expr ctx state symbols rhs in
+          let* () = check_binder_escape state symbols rhs in
           (* ISO-1: `b = a` of a non-Copy `a` moves `a`, exactly as
              `let b = a` does (see [StmtLet]). A self-assignment `x = x`
              is revived by the whole-place write just below. *)

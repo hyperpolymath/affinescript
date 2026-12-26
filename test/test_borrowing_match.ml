@@ -337,6 +337,45 @@ let tests = [
         (prelude
          ^ "fn take(ref b: Box) -> Int { match b { Full(p) => px(p), Empty => 0 } }\n\
             fn main() -> Int { let q = " ^ mk ^ "; let n = take(q); n + eat(q) }\n"));
+  Alcotest.test_case "n25: a borrowed binder bound through a block is rejected"
+    `Quick (fun () ->
+      expect_move_out "n25"
+        (prelude
+         ^ "enum SBox { SFull(String), SEmpty }\n\
+            fn take(ref b: SBox) -> String { match b { SFull(s) => { let k = { s }; k }, SEmpty => \"\" } }\n\
+            fn main() -> Int { 0 }\n"));
+  Alcotest.test_case "n26: a reborrow through a tuple component keeps the scrutinee borrowed"
+    `Quick (fun () ->
+      expect_move_while_borrowed "n26"
+        (prelude
+         ^ "enum W { Item((String, Int)) }\nfn sid(ref x: String) -> String { x }\n\
+            fn eatw(own w: W) -> Int { 0 }\n\
+            fn main() -> Int { let q = Item((\"a\", 1)); \
+            let r = match q { Item(ref p) => sid(p.0) }; let n = eatw(q); n + len(r) }\n"));
+  Alcotest.test_case "n27: a match result bound to a local keeps its return-borrow origins"
+    `Quick (fun () ->
+      expect_move_while_borrowed "n27"
+        (prelude
+         ^ "fn tagof(ref p: Point) -> String { p.tag }\n\
+            fn take(ref b: Box) -> String { let r = match b { Full(p) => tagof(p), Empty => \"\" }; r }\n\
+            fn main() -> Int { let q = " ^ mk ^ "; let r = take(q); \
+            let n = eat(q); n + len(r) }\n"));
+  Alcotest.test_case "b21: a nested binder shadowing the scrutinee terminates and is accepted"
+    `Quick (fun () ->
+      expect_passed "b21"
+        (prelude
+         ^ "enum Inner { I(String) }\nenum Outer { O(Inner) }\n\
+            fn size(ref s: String) -> Int { len(s) }\n\
+            fn main() -> Int { let q = O(I(\"x\")); \
+            match q { O(ref p) => match p { I(ref q) => size(q) } } }\n"));
+  Alcotest.test_case "n28: moving the scrutinee under a shadowing nested binder is rejected"
+    `Quick (fun () ->
+      expect_move_while_borrowed "n28"
+        (prelude
+         ^ "enum Inner { I(String) }\nenum Outer { O(Inner) }\n\
+            fn size(ref s: String) -> Int { len(s) }\nfn eato(own o: Outer) -> Int { 0 }\n\
+            fn main() -> Int { let q = O(I(\"x\")); match q { O(ref p) => { \
+            let n = eato(q); n + match p { I(ref q) => size(q) } } } }\n"));
   Alcotest.test_case "e1: `ref` in a let pattern is rejected" `Quick (fun () ->
     expect_mode_outside "e1"
       (prelude
