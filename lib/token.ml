@@ -64,6 +64,7 @@ type t =
   | FLOAT_T
   | STRING_T
   | CHAR_T
+  | SCALAR_TEXT_T  (** checked Unicode scalar text, see [scalar_text] *)
   | TYPE_K
   | ROW
   | NEVER
@@ -181,6 +182,7 @@ let to_string = function
   | FLOAT_T -> "Float"
   | STRING_T -> "String"
   | CHAR_T -> "Char"
+  | SCALAR_TEXT_T -> "ScalarText"
   | TYPE_K -> "Type"
   | ROW -> "Row"
   | NEVER -> "Never"

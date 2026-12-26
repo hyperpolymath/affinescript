@@ -63,13 +63,18 @@ let decrease_indent ctx = { ctx with indent = max 0 (ctx.indent - 1) }
 let scalar_index_runtime = {|// #831 / ADR-0029 (owner ruling relayed 2026-12-07): a String index counts
 // Unicode scalar values on every backend. A JS string is UTF-16, so each
 // index op goes through a validated scalar view: the UTF-16 offset at which
-// each scalar starts, then s.length. A one-entry cache (the last string
-// viewed) keeps the `n = len(s); while i < n { ...(s, i) }` scan linear.
+// each scalar starts, then s.length. A small cache (the last four strings
+// viewed, compared by identity, replaced round-robin) keeps the
+// `n = len(s); while i < n { ...(s, i) }` scan linear, also when one loop
+// indexes two or three strings in turn (a matcher reading a pattern and a
+// path). With one entry such a loop rebuilt the view on every call, which
+// made it quadratic.
 // A lone surrogate is not a scalar value: the view throws, never guesses.
-const __as_svCache = { s: null, o: null };
+const __as_svCache = { s: [null, null, null, null], o: [null, null, null, null], next: 0 };
 const __as_scalarView = (s, who) => {
   s = String(s);
-  if (s === __as_svCache.s) return __as_svCache.o;
+  const cache = __as_svCache;
+  for (let k = 0; k < 4; k++) if (cache.s[k] === s) return cache.o[k];
   const offs = [];
   for (let i = 0; i < s.length; i++) {
     offs.push(i);
@@ -83,7 +88,8 @@ const __as_scalarView = (s, who) => {
     }
   }
   offs.push(s.length);
-  __as_svCache.s = s; __as_svCache.o = offs;
+  cache.s[cache.next] = s; cache.o[cache.next] = offs;
+  cache.next = (cache.next + 1) % 4;
   return offs;
 };
 const __as_isScalar = (n) => Number.isInteger(n) && n >= 0 && n <= 0x10FFFF && !(n >= 0xD800 && n <= 0xDFFF);

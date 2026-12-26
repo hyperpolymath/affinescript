@@ -1060,6 +1060,20 @@ let create_initial_env () : env =
          | None -> Ok (VVariant ("None", None)))
       | _ -> Error (TypeMismatch "string_to_int expects String")
     ));
+    (* ADR-0029 checked scalar text. OCaml strings hold UTF-8 bytes; the
+       check is strict UTF-8 (no encoded surrogates, no overlongs). *)
+    ("scalar_text", VBuiltin ("scalar_text", fun args ->
+      match args with
+      | [VString s] ->
+        if String.is_valid_utf_8 s then Ok (VVariant ("Some", Some (VString s)))
+        else Ok (VVariant ("None", None))
+      | _ -> Error (TypeMismatch "scalar_text expects String")
+    ));
+    ("scalar_text_to_string", VBuiltin ("scalar_text_to_string", fun args ->
+      match args with
+      | [VString s] -> Ok (VString s)
+      | _ -> Error (TypeMismatch "scalar_text_to_string expects ScalarText")
+    ));
     ("parse_int", VBuiltin ("parse_int", fun args ->
       match args with
       | [VString s] ->

@@ -2415,6 +2415,17 @@ let register_builtins (ctx : context) : unit =
      String from code points had no total route: string_from_char_code
      keeps only the low 8 bits. *)
   bind_var ctx "char_to_string" (TArrow (ty_char, QOmega, ty_string, EPure));
+  (* Checked scalar text (ADR-0029). A String is a sequence of Unicode
+     scalar values on every backend, but a JS host can pass a string with a
+     lone surrogate through an export, and the String index ops then throw.
+     [ScalarText] is a keyword type with no constructor: [scalar_text] is
+     the only way to make one, so a function that takes ScalarText knows its
+     caller checked the text. The check is total (None, never a throw);
+     [scalar_text_to_string] gives the String back. Not Copy, like String. *)
+  let ty_scalar_text = TCon "ScalarText" in
+  bind_var ctx "scalar_text" (TArrow (ty_string, QOmega, opt ty_scalar_text, EPure));
+  bind_var ctx "scalar_text_to_string"
+    (TArrow (ty_scalar_text, QOmega, ty_string, EPure));
   (* Byte-oriented String accessors underpinning stdlib/encoding.affine's
      base64. Unlike string_get/int_to_char (which traffic in [Char] and, on
      the interpreter, clamp to ASCII), these go String<->Int directly so a

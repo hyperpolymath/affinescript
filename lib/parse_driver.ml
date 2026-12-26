@@ -70,6 +70,7 @@ let to_menhir_token (tok : Token.t) : Parser.token =
     | Token.FLOAT_T -> Parser.FLOAT_T
     | Token.STRING_T -> Parser.STRING_T
     | Token.CHAR_T -> Parser.CHAR_T
+    | Token.SCALAR_TEXT_T -> Parser.SCALAR_TEXT_T
     | Token.TYPE_K -> Parser.TYPE_K
     | Token.ROW -> Parser.ROW
     | Token.NEVER -> Parser.NEVER

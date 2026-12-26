@@ -78,6 +78,8 @@ let seed_builtins (symbols : Symbol.t) : unit =
   (* STDLIB-04e (Refs #332): `string_to_int` typed-alias for `parse_int` *)
   def "string_to_int";
   def "parse_int"; def "parse_float";
+  (* Checked scalar text (ADR-0029): String -> Option<ScalarText> and back *)
+  def "scalar_text"; def "scalar_text_to_string";
   (* Numeric coercions and math *)
   def "int"; def "float";
   def "sqrt"; def "cbrt"; def "pow_float"; def "floor"; def "ceil"; def "round";

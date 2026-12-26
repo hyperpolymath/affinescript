@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: MPL-2.0
+// Checked scalar text (ADR-0029). A JS caller can pass a string with a lone
+// surrogate; scalar_text is the total check, and only checked text reaches a
+// function that takes ScalarText.
+use prelude::{ Option, Some, None };
+
+fn width(t: ScalarText) -> Int { len(scalar_text_to_string(t)) }
+
+// The scalar count of a well-formed string, or -1. Never throws.
+pub fn checked_len(s: String) -> Int {
+  match scalar_text(s) { Some(t) => width(t), None => -1 }
+}
+
+// The text back from a ScalarText, or "" when the check fails.
+pub fn round_trip(s: String) -> String {
+  match scalar_text(s) { Some(t) => scalar_text_to_string(t), None => "" }
+}

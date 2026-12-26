@@ -60,6 +60,7 @@ let () =
       ("Float", FLOAT_T);
       ("String", STRING_T);
       ("Char", CHAR_T);
+      ("ScalarText", SCALAR_TEXT_T);
       ("Type", TYPE_K);
       ("Row", ROW);
       ("Never", NEVER);
