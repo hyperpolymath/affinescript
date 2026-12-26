@@ -284,6 +284,59 @@ let tests = [
          ^ "enum Many { M(Array[(String, Int)]) }\n\
             fn take(ref w: Many) -> Int { match w { M(xs) => { let mut n = 0; \
             for x in xs { n = n + x.1 + len(x.0); } n } } }\nfn main() -> Int { 0 }\n"));
+  Alcotest.test_case "n20: a borrowed binder escaping through a try body is rejected"
+    `Quick (fun () ->
+      expect_move_out "n20"
+        (prelude
+         ^ "enum SBox { SFull(String), SEmpty }\n\
+            fn take(ref b: SBox) -> String { match b { SFull(s) => try { s } catch { _ => \"\" }, SEmpty => \"\" } }\n\
+            fn main() -> Int { 0 }\n"));
+  Alcotest.test_case "n21: a nested match on a tuple component keeps the loan"
+    `Quick (fun () ->
+      expect_move_out "n21"
+        (prelude
+         ^ "enum SBox { SFull(String), SEmpty }\nenum W { Item((SBox, Int)) }\n\
+            fn take(ref w: W) -> String { match w { Item(t) => match t.0 { SFull(s) => s, SEmpty => \"\" } } }\n\
+            fn main() -> Int { 0 }\n"));
+  Alcotest.test_case "n22: a borrow of a ref binder carried out of the arm keeps the scrutinee borrowed"
+    `Quick (fun () ->
+      expect_move_while_borrowed "n22"
+        (prelude
+         ^ "fn tagof(ref p: Point) -> String { p.tag }\n\
+            fn main() -> Int { let q = " ^ mk ^ "; \
+            let r = match q { Full(ref p) => tagof(p), Empty => \"\" }; \
+            let n = eat(q); n + len(r) }\n"));
+  Alcotest.test_case "n23: a function returning a call over a borrowed binder borrows its ref parameter"
+    `Quick (fun () ->
+      expect_move_while_borrowed "n23"
+        (prelude
+         ^ "fn tagof(ref p: Point) -> String { p.tag }\n\
+            fn take(ref b: Box) -> String { match b { Full(p) => tagof(p), Empty => \"\" } }\n\
+            fn main() -> Int { let q = " ^ mk ^ "; let r = take(q); \
+            let n = eat(q); n + len(r) }\n"));
+  Alcotest.test_case "n24: a function returning a call over a projection borrows its ref parameter"
+    `Quick (fun () ->
+      expect_move_while_borrowed "n24"
+        (prelude
+         ^ "fn sid(ref x: String) -> String { x }\n\
+            fn eat_t(own t: (String, Int)) -> Int { 0 }\n\
+            fn f(ref t: (String, Int)) -> String { sid(t.0) }\n\
+            fn main() -> Int { let p = (\"a\", 1); let r = f(p); \
+            let n = eat_t(p); n + len(r) }\n"));
+  Alcotest.test_case "b19: the returned borrow ends at its last use"
+    `Quick (fun () ->
+      expect_passed "b19"
+        (prelude
+         ^ "fn tagof(ref p: Point) -> String { p.tag }\n\
+            fn take(ref b: Box) -> String { match b { Full(p) => tagof(p), Empty => \"\" } }\n\
+            fn main() -> Int { let q = " ^ mk ^ "; let r = take(q); \
+            let n = len(r); n + eat(q) }\n"));
+  Alcotest.test_case "b20: a call over a borrowed binder that returns a fresh value is accepted"
+    `Quick (fun () ->
+      expect_passed "b20"
+        (prelude
+         ^ "fn take(ref b: Box) -> Int { match b { Full(p) => px(p), Empty => 0 } }\n\
+            fn main() -> Int { let q = " ^ mk ^ "; let n = take(q); n + eat(q) }\n"));
   Alcotest.test_case "e1: `ref` in a let pattern is rejected" `Quick (fun () ->
     expect_mode_outside "e1"
       (prelude

@@ -870,7 +870,9 @@ A borrowed binder may be read, passed to a `ref` or non-consuming parameter
 and matched again. It may not be moved: a `let` of it, an aggregate holding it,
 a consuming argument and leaving the arm as a value (a tail or a `return`) are
 rejected (`CannotMoveOutOfBorrow`, E0505), and so is `own x` against a borrowed
-place. Copy it to keep it (`s ++ ""` for a `String`). A closure may not capture a binder whose loan ends with its arm, that is an
+place. Every form the arm value passes through counts, a `try` body and its
+catch arms included. A call over a borrowed binder (`id(s)`) is not a move: its
+result borrows the scrutinee, which stays borrowed while the result is live. Copy it to keep it (`s ++ ""` for a `String`). A closure may not capture a binder whose loan ends with its arm, that is an
 explicit `ref x` against an owned place or a temporary
 (`ScopedBinderCaptured`, E0510). A non-Copy array element or tuple
 component behind a shared loan may not be moved out (`let k = kids[0]`, `p.0`, a consuming argument, the
