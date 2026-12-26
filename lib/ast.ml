@@ -861,4 +861,30 @@ let rec find_free_vars (bound_vars : string list) (expr : expr) : string list =
   | ExprCellRecord fields ->
     List.concat (List.map (fun (_, e, _) -> find_free_vars bound_vars e) fields)
   | ExprCellField (e, _, _) -> find_free_vars bound_vars e
+  (* These were missed by the catch-all below, so a variable used only inside
+     a `try`, a handler, a string comparison or a row restriction was not
+     reported as captured (the borrow checker's closure rules and the
+     return-borrow summary read this). *)
+  | ExprTry et ->
+    find_free_vars bound_vars (ExprBlock et.et_body)
+    @ (match et.et_catch with
+       | Some arms ->
+         List.concat (List.map (fun arm ->
+           let arm_bound = pattern_binders arm.ma_pat @ bound_vars in
+           (match arm.ma_guard with Some g -> find_free_vars arm_bound g | None -> [])
+           @ find_free_vars arm_bound arm.ma_body) arms)
+       | None -> [])
+    @ (match et.et_finally with
+       | Some b -> find_free_vars bound_vars (ExprBlock b)
+       | None -> [])
+  | ExprHandle eh ->
+    find_free_vars bound_vars eh.eh_body
+    @ List.concat (List.map (function
+        | HandlerReturn (p, b) -> find_free_vars (pattern_binders p @ bound_vars) b
+        | HandlerOp (_, ps, b) ->
+          find_free_vars (List.concat_map pattern_binders ps @ bound_vars) b)
+        eh.eh_handlers)
+  | ExprResume (Some e) | ExprRowRestrict (e, _) -> find_free_vars bound_vars e
+  | ExprStringEq (a, b, _) | ExprStringRel (a, b, _) ->
+    find_free_vars bound_vars a @ find_free_vars bound_vars b
   | _ -> []  (* Other expressions *)

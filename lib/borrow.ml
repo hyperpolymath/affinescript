@@ -353,6 +353,12 @@ let compute_ret_borrow_params (lookup : string -> int list option)
       @ (match et.et_catch with
          | Some arms -> List.concat_map (fun (a : match_arm) -> origins_of_ref_source a.ma_body) arms
          | None -> [])
+    (* a closure borrows what it captures: returning one that reads a ref
+       parameter (or a binder of one) returns a borrow of that parameter *)
+    | ExprLambda lam ->
+      let params = List.map (fun (p : param) -> p.p_name.name) lam.elam_params in
+      List.concat_map (fun n -> origins_of_ref_source (ExprVar { name = n; span = Span.dummy }))
+        (List.sort_uniq compare (Ast.find_free_vars params lam.elam_body))
     | ExprApp (f, args) ->
       (* Interprocedural: a call whose result borrows the callee's parameter
          [i] makes OUR function borrow whatever argument [i] resolves to in our
@@ -395,12 +401,19 @@ let compute_ret_borrow_params (lookup : string -> int list option)
      binder borrows nothing. A non-Copy binder is recorded whatever its mode:
      an [own] one of a ref source is rejected by the checker anyway. *)
   let record_arm_binders (scrut : expr) (arm : match_arm) : unit =
-    let o = arg_origins scrut in
-    List.iter (fun (n, sp) ->
-      (* a Copy binder is a copy of its component, not a borrow *)
-      let o = if Typecheck.pattern_binder_is_copy sp = Some true then [] else o in
-      Hashtbl.replace local_origins n o)
-      (pat_binders_sp arm.ma_pat)
+    let record scrut pat =
+      let o = arg_origins scrut in
+      List.iter (fun (n, sp) ->
+        (* a Copy binder is a copy of its component, not a borrow *)
+        let o = if Typecheck.pattern_binder_is_copy sp = Some true then [] else o in
+        Hashtbl.replace local_origins n o)
+        (pat_binders_sp pat)
+    in
+    (* a tuple scrutinee pairs with a tuple pattern, as [enter_arm] does *)
+    match peel scrut, arm.ma_pat with
+    | ExprTuple es, PatTuple ps when List.length es = List.length ps ->
+      List.iter2 record es ps
+    | _ -> record scrut arm.ma_pat
   in
   (* [walk_tail] visits an expression in *return/tail* position: its value, if
      a ref-source, is a return origin, and so are the tails of any [if]/[match]/
@@ -2436,6 +2449,7 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
     begin match er.er_spread with
       | Some e ->
         let* () = check_expr ctx state symbols e in
+        let* () = check_binder_escape state symbols e in
         move_if_non_copy state symbols e
       | None -> Ok ()
     end

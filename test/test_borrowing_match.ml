@@ -376,6 +376,42 @@ let tests = [
             fn size(ref s: String) -> Int { len(s) }\nfn eato(own o: Outer) -> Int { 0 }\n\
             fn main() -> Int { let q = O(I(\"x\")); match q { O(ref p) => { \
             let n = eato(q); n + match p { I(ref q) => size(q) } } } }\n"));
+  Alcotest.test_case "n29: binders of a tuple scrutinee keep their ref parameters' origins"
+    `Quick (fun () ->
+      expect_move_while_borrowed "n29"
+        (prelude
+         ^ "fn tagof(ref p: Point) -> String { p.tag }\n\
+            fn take(ref a: Box, ref b: Box) -> String { match (a, b) { (Full(p), _) => tagof(p), _ => \"\" } }\n\
+            fn main() -> Int { let q = " ^ mk ^ "; let r = " ^ mk ^ "; \
+            let s = take(q, r); let n = eat(q); n + len(s) }\n"));
+  Alcotest.test_case "n30: a record spread of a borrowed binder through a block is rejected"
+    `Quick (fun () ->
+      expect_move_out "n30"
+        (prelude
+         ^ "fn take(ref b: Box) -> Point { match b { Full(p) => #{ ..{ p } }, \
+            Empty => #{ x: 0, y: 0, tag: \"\" } } }\nfn main() -> Int { 0 }\n"));
+  Alcotest.test_case "n31: a returned closure over a borrowed binder borrows the ref parameter"
+    `Quick (fun () ->
+      expect_move_while_borrowed "n31"
+        (prelude
+         ^ "fn reader(ref b: Box) -> (Int) -> Int { match b { Full(p) => |u: Int| { p.x + u }, \
+            Empty => |u: Int| { 0 } } }\n\
+            fn main() -> Int { let q = " ^ mk ^ "; let f = reader(q); \
+            let n = eat(q); n + f(0) }\n"));
+  Alcotest.test_case "n32: a returned closure over a ref parameter borrows it"
+    `Quick (fun () ->
+      expect_move_while_borrowed "n32"
+        (prelude
+         ^ "fn reader(ref p: Point) -> (Int) -> Int { |u: Int| { p.x + u } }\n\
+            fn main() -> Int { let q = #{ x: 1, y: 2, tag: \"t\" }; let f = reader(q); \
+            let n = consume(q); n + f(0) }\n"));
+  Alcotest.test_case "b22: a returned closure's borrow ends at its last use"
+    `Quick (fun () ->
+      expect_passed "b22"
+        (prelude
+         ^ "fn reader(ref p: Point) -> (Int) -> Int { |u: Int| { p.x + u } }\n\
+            fn main() -> Int { let q = #{ x: 1, y: 2, tag: \"t\" }; let f = reader(q); \
+            let k = f(0); k + consume(q) }\n"));
   Alcotest.test_case "e1: `ref` in a let pattern is rejected" `Quick (fun () ->
     expect_mode_outside "e1"
       (prelude
