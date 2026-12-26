@@ -512,7 +512,15 @@ is rejected too, and a summary follows a match or block bound to a local. A
 returned closure borrows what it captures, so `fn reader(ref p: Point) -> (Int)
 -> Int { |u| p.x + u }` keeps the caller's argument borrowed while the closure
 lives (`main` summarised it as borrowing nothing), and binders of a tuple
-scrutinee keep the origins of their own components. Explicit `ref x` and `own x` set the mode; `ref x` against
+scrutinee keep the origins of their own components. Which parts of an expression its value is
+made of is decided in one place, `value_shape`, which names every expression
+form with no catch-all; the escape check and the return-borrow summary both
+read it, so they cannot disagree about a form. The summary evaluates each arm,
+block and loop body in its own scope, so a shadowing binder never hides a
+parameter elsewhere, and loop binders inherit the iterated value's origins. A
+borrow returned inside a tuple or constructor (`(sid(x), 1)`, `Has(sid(x))`) is
+now carried; `main` summarised both as borrowing nothing. A scrutinee that is not
+a place (`match { s } { .. }`) goes through the borrowed-value walk. Explicit `ref x` and `own x` set the mode; `ref x` against
 an owned place also borrows that place for the arm, so moving it there is
 `MoveWhileBorrowed`. That arm-scoped loan may not be captured by a closure,
 which could outlive the arm (`ScopedBinderCaptured`, E0510); a binder of a
@@ -527,10 +535,10 @@ its by-value default.
 | `partial`
 | `test/test_ref_param_move_888.ml` (12 cases; the 6 hole cases are accepted
 on `4c9ab4a`); `test/test_ref_grade0.ml` (10 cases covering grade 0,
-quantity constraints, lexical scope and callee certification); `test/test_borrowing_match.ml` (54 cases:
+quantity constraints, lexical scope and callee certification); `test/test_borrowing_match.ml` (60 cases:
 borrowing match, explicit modes, the escape and rejection rules, closures over
 arm-scoped loans, indexed, tuple and loop elements behind a loan, `try` values,
-nested scrutinees, compound values, returned borrows and returned closures)
+nested scrutinees, compound values, returned borrows, returned closures and scoping)
 
 | #898
 | Let-generalisation does not quantify over a type variable that a binder in

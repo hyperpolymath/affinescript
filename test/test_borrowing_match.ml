@@ -412,6 +412,56 @@ let tests = [
          ^ "fn reader(ref p: Point) -> (Int) -> Int { |u: Int| { p.x + u } }\n\
             fn main() -> Int { let q = #{ x: 1, y: 2, tag: \"t\" }; let f = reader(q); \
             let k = f(0); k + consume(q) }\n"));
+  Alcotest.test_case "n33: an arm binder shadowing a ref parameter does not hide it in another arm"
+    `Quick (fun () ->
+      expect_move_while_borrowed "n33"
+        (prelude
+         ^ "fn tagof(ref p: Point) -> String { p.tag }\n\
+            fn take(ref b: Box, own other: Box) -> String { match other { Full(b) => \"\", \
+            Empty => match b { Full(p) => tagof(p), Empty => \"\" } } }\n\
+            fn main() -> Int { let q = " ^ mk ^ "; let r = take(q, Empty); \
+            let n = eat(q); n + len(r) }\n"));
+  Alcotest.test_case "n34: a borrowed binder in a compound scrutinee is rejected"
+    `Quick (fun () ->
+      expect_move_out "n34"
+        (prelude
+         ^ "enum SBox { SFull(String), SEmpty }\n\
+            fn take(ref b: SBox) -> String { match b { SFull(s) => match { s } { k => k }, SEmpty => \"\" } }\n\
+            fn main() -> Int { 0 }\n"));
+  Alcotest.test_case "n35: loop binders of a borrowed array keep the ref parameter's origins"
+    `Quick (fun () ->
+      expect_move_while_borrowed "n35"
+        (prelude
+         ^ "fn tagof(ref p: Point) -> String { p.tag }\n\
+            enum Many { M(Array[Point]), N }\nfn eatm(own m: Many) -> Int { 0 }\n\
+            fn first(ref b: Many) -> String { match b { M(xs) => { for x in xs { return tagof(x); } \"\" }, \
+            N => \"\" } }\n\
+            fn main() -> Int { let q = M([#{ x: 1, y: 2, tag: \"t\" }]); let r = first(q); \
+            let n = eatm(q); n + len(r) }\n"));
+  Alcotest.test_case "n36: a borrow returned inside a tuple keeps the argument borrowed"
+    `Quick (fun () ->
+      expect_move_while_borrowed "n36"
+        (prelude
+         ^ "fn tagof(ref p: Point) -> String { p.tag }\n\
+            fn pair(ref p: Point) -> (String, Int) { (tagof(p), 1) }\n\
+            fn main() -> Int { let q = #{ x: 1, y: 2, tag: \"t\" }; let r = pair(q); \
+            let n = consume(q); n + len(r.0) }\n"));
+  Alcotest.test_case "n37: a borrow returned inside a constructor keeps the argument borrowed"
+    `Quick (fun () ->
+      expect_move_while_borrowed "n37"
+        (prelude
+         ^ "enum Opt { Has(String), No }\nfn tagof(ref p: Point) -> String { p.tag }\n\
+            fn wrap(ref p: Point) -> Opt { Has(tagof(p)) }\n\
+            fn main() -> Int { let q = #{ x: 1, y: 2, tag: \"t\" }; let r = wrap(q); \
+            let n = consume(q); match r { Has(t) => n + len(t), No => n } }\n"));
+  Alcotest.test_case "b23: a constructor result that is not used after the move is accepted"
+    `Quick (fun () ->
+      expect_passed "b23"
+        (prelude
+         ^ "enum Opt { Has(String), No }\nfn tagof(ref p: Point) -> String { p.tag }\n\
+            fn wrap(ref p: Point) -> Opt { Has(tagof(p)) }\n\
+            fn main() -> Int { let q = #{ x: 1, y: 2, tag: \"t\" }; let r = wrap(q); \
+            let k = match r { Has(t) => len(t), No => 0 }; k + consume(q) }\n"));
   Alcotest.test_case "e1: `ref` in a let pattern is rejected" `Quick (fun () ->
     expect_mode_outside "e1"
       (prelude
