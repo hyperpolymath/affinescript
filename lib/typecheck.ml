@@ -917,12 +917,11 @@ let rec check_pattern (ctx : context) (pat : pattern) (expected : ty)
         let* bindings_list = peel_arrows ctor_ty' sub_pats [] in
         Ok (List.concat bindings_list)
       | None ->
-        (* Unknown constructor — if it has no arguments, treat as a variant tag *)
-        if sub_pats = [] then begin
-          (* Unify expected with a variant containing this tag *)
-          Ok []
-        end else
-          Error (UnboundVariable name)
+        (* Unknown, or private to another module (an `opaque` type, #927).
+           A nullary one used to be accepted as a bare tag with no
+           unification, so `match v { Hidden => .. }` opened an opaque value
+           and `match 3 { Nope => 1 }` type-checked. *)
+        Error (UnboundVariable name)
     end
   | PatRecord (fields, _has_rest) ->
     let bindings = ref [] in
@@ -1113,6 +1112,11 @@ let record_cell_layout (row : row) : (string * (int * bool)) list option =
     let is_f t = match repr t with TCon "Float" -> true | _ -> false in
     if not (List.exists (fun (_, t) -> is_f t) sorted) then None
     else Some (List.mapi (fun i (name, t) -> (name, (i * 8, is_f t))) sorted)
+
+(** Key in [name_types] for constructor [ctor] of enum [ty], so that a
+    qualified `ty::ctor` can be typed when only [ty] was imported (#927). *)
+let variant_key (ty : string) (ctor : string) : string =
+  "\000variant:" ^ ty ^ "::" ^ ctor
 
 (** {1 Expression synthesis (mode ⇒)} *)
 
@@ -1697,12 +1701,23 @@ let rec synth (ctx : context) (expr : expr) : ty result =
     else Error (NotInLoop "continue")
 
   (* Variant constructor: Type::Variant *)
-  | ExprVariant ({ name = _type_name; _ }, { name = variant_name; _ }) ->
-    begin match Hashtbl.find_opt ctx.constructor_env variant_name with
+  | ExprVariant ({ name = type_name; _ }, { name = variant_name; _ }) ->
+    (* As [PatCon] does: an imported constructor is a scheme in [name_types]
+       (instantiated per use), a local one may only be in [constructor_env]. *)
+    begin match
+      (match Hashtbl.find_opt ctx.name_types (variant_key type_name variant_name) with
+       | Some sc -> Some (instantiate ctx.level sc)
+       | None ->
+         match Hashtbl.find_opt ctx.name_types variant_name with
+         | Some sc -> Some (instantiate ctx.level sc)
+         | None -> Hashtbl.find_opt ctx.constructor_env variant_name)
+    with
       | Some ctor_ty -> Ok ctor_ty
       | None ->
-        (* Unknown variant — return a fresh variable *)
-        Ok (fresh_tyvar ctx.level)
+        (* Unknown, or private to another module (an `opaque` type, #927).
+           This used to return a fresh variable, so `T::Hidden(..)` built a
+           value of an opaque type, and `Bogus::Thing` type-checked. *)
+        Error (UnboundVariable variant_name)
     end
 
   (* Row restriction *)
@@ -2779,6 +2794,10 @@ let register_type_decl (ctx : context) (td : type_decl) : unit result =
         in
         Hashtbl.replace ctx.constructor_env name ctor_ty;
         bind_scheme ctx name sc
+        ;
+        (* Also under `T::C`, for a qualified `T::C` reached through an
+           import of the type alone (see [Resolve.import_specific_items]). *)
+        Hashtbl.replace ctx.name_types (variant_key td.td_name.name name) sc
       ) ctors;
       Ok (TCon td.td_name.name)
     | TyExtern is_copy ->

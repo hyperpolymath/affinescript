@@ -627,6 +627,29 @@ let import_type_def ~dest_name_types ~source_name_types
       (Hashtbl.find_opt source_name_types
          (Typecheck.type_def_key sym.Symbol.sym_name))
 
+(** When [sym] is a type, copy the schemes of its *public* constructors under
+    [Typecheck.variant_key bound_name ctor], so a qualified `T::C` types when
+    only `T` was imported. A constructor of an `opaque` type is private in
+    [source_symbols] (see [Ast.ctor_vis]) and is not copied, so `T::C` stays
+    unbound outside its module (#927). *)
+let import_public_variants ~dest_name_types ~source_symbols ~source_name_types
+    (sym : Symbol.symbol) (bound_name : string) : unit =
+  if sym.Symbol.sym_kind = Symbol.SKType then begin
+    let prefix = Typecheck.variant_key sym.Symbol.sym_name "" in
+    let n = String.length prefix in
+    Hashtbl.iter (fun key sc ->
+      if String.length key > n && String.sub key 0 n = prefix then begin
+        let ctor = String.sub key n (String.length key - n) in
+        match Symbol.lookup source_symbols ctor with
+        | Some c when c.Symbol.sym_kind = Symbol.SKConstructor
+                      && (c.Symbol.sym_visibility = Public
+                          || c.Symbol.sym_visibility = PubCrate) ->
+          Hashtbl.replace dest_name_types
+            (Typecheck.variant_key bound_name ctor) sc
+        | _ -> ()
+      end) source_name_types
+  end
+
 (** Import symbols from a resolved module into the current context.
 
     [dest_name_types] is the destination type checker's name-keyed scheme map;
@@ -683,6 +706,8 @@ let import_specific_items
           let _ = Symbol.register_import dest_symbols sym alias in
           let bound_name = Option.value alias ~default:sym.Symbol.sym_name in
           import_type_def ~dest_name_types ~source_name_types sym bound_name;
+          import_public_variants ~dest_name_types ~source_symbols
+            ~source_name_types sym bound_name;
           Option.iter (fun scheme ->
             Hashtbl.replace dest_types sym.Symbol.sym_id scheme;
             Hashtbl.replace dest_name_types bound_name scheme

@@ -116,6 +116,28 @@ let tests = [
   Alcotest.test_case "a nullary opaque constructor cannot be named" `Quick
     (rejects "nullary" "Pos"
        "use abs::*;\npub fn main() -> Int { sign_int(Pos) }");
+  Alcotest.test_case "a nullary pattern cannot open an opaque value (Codex P2)" `Quick
+    (rejects "nullary pattern" "Neg"
+       "use abs::*;\npub fn main() -> Int { match sign(3) { Neg => -1, Zero => 0, Pos => 1 } }");
+  Alcotest.test_case "Type::Variant cannot build a nullary opaque value (Codex P1)" `Quick
+    (rejects "qualified nullary" "Zero"
+       "use abs::{ Sign, sign_int };\npub fn main() -> Int { sign_int(Sign::Zero) }");
+  Alcotest.test_case "Type::Variant cannot build an opaque value with a payload" `Quick
+    (rejects "qualified payload" "MkNat"
+       "use abs::{ Nat2, get };\npub fn main() -> Int { get(Nat2::MkNat(-5)) }");
+  Alcotest.test_case "Type::Variant still builds a public enum" `Quick
+    (passes "qualified open"
+       "use abs::{ Open, MkOpen };\npub fn main() -> Int { match Open::MkOpen(2) { MkOpen(n) => n } }");
+  Alcotest.test_case "Type::Variant reaches a public constructor through the type alone" `Quick
+    (passes "type-only import"
+       "use abs::{ Open };\npub fn f() -> Open { Open::MkOpen(1) }\npub fn main() -> Int { 0 }");
+  Alcotest.test_case "Type::Variant is typed by the constructor (no fresh variable)" `Quick
+    (rejects "ill-typed payload" "String"
+       "use abs::{ Open };\npub fn f() -> Open { Open::MkOpen(\"s\") }\npub fn main() -> Int { 0 }");
+  Alcotest.test_case "a pattern naming no constructor is rejected" `Quick
+    (rejects "unknown pattern" "Nope" "pub fn main() -> Int { match 3 { Nope => 1 } }");
+  Alcotest.test_case "a variant of no type is rejected" `Quick
+    (rejects "unknown variant" "Thing" "pub fn main() -> Int { let v = Bogus::Thing; 0 }");
   Alcotest.test_case "opaque remains usable as a variable and pattern name" `Quick
     (passes "variable"
        "pub fn main() -> Int { let opaque = 4; match opaque { opaque => opaque + 1 } }");

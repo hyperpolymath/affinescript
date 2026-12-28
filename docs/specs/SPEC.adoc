@@ -115,7 +115,7 @@ variant     = UPPER_IDENT ["(" type_expr {"," type_expr} ")"] [":" type_expr]
 with its visibility, while its constructors stay private to the declaring
 module. Other modules can name the type and pass, return and store its
 values, but cannot build one or open one: its constructors cannot be imported,
-reached by a glob or a qualified path, or used in a pattern. Only the module's
+reached by a glob or a qualified path, written as `T::C`, or used in a pattern. Only the module's
 own functions can, so an invariant they keep holds for every value of the type.
 `opaque` applies only to enums; on a struct or an alias it does not parse.
 

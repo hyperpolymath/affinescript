@@ -645,14 +645,21 @@ is a structural record, so another module could build any struct, private
 fields included (`#{ n: 5 }`), and read them. `pub opaque enum T { .. }` and
 `pub opaque type T = \| A \| B` export the name `T` while its constructors stay
 private (`Ast.ctor_vis`). Outside the module they cannot be imported, brought
-in by a glob, reached by a qualified path, matched, or named bare. Residuals:
+in by a glob, reached by a qualified path, matched, named bare, or written
+as `T::C`. Two type-checker fallbacks that let a constructor through are
+closed too: a pattern naming an unknown nullary constructor was accepted as a
+bare tag (`match 3 { Nope => 1 }` checked), and an unknown `T::C` got a fresh
+type variable (`Bogus::Thing` checked, and `Open::MkOpen("s")` was accepted
+for an `Int` payload). Both are now unbound-variable errors, and `T::C` is
+typed from the constructor's scheme, reached through an import of `T`
+alone. Residuals:
 `pub` on a struct field is still accepted by `check` and has no effect (lint
 `L005` warns); and the Bun and JS backends still export an opaque type's
 constructors from the emitted module, so host JavaScript can build one. That is
 the FFI boundary, outside the type system.
 | `partial`
-| `test/test_opaque_types.ml` (14 cases; with `ctor_vis` returning `td_vis`
-the 5 escape cases are accepted) and `tests/codegen/opaque_enum.affine`
+| `test/test_opaque_types.ml` (22 cases; with `ctor_vis` returning `td_vis`
+the 8 escape cases are accepted) and `tests/codegen/opaque_enum.affine`
 
 |===
 
