@@ -4,8 +4,8 @@
 // Freshness stamp — a real main-ancestor commit (survives squash-merge); advance
 // it (and --reseal) in any change that touches a soundness path. See "Keeping
 // this honest" and tools/check-soundness-ledger.sh (property 4).
-:ground-truth-sha: 60a4556
-:ground-truth-date: 2026-12-26
+:ground-truth-sha: b8f9180
+:ground-truth-date: 2026-12-28
 :stamp-verified-by: tools/check-soundness-ledger.sh
 :toc: macro
 :toclevels: 2
@@ -449,7 +449,10 @@ return, an aggregate, an `own` or consuming argument, a callback or a method
 receiver. A by-value argument to a consuming parameter moves; a tuple, array,
 record, punned field, spread or constructor moves its non-Copy elements; a
 non-Copy field right-hand side moves that field, and moves are tracked by path. A `for` loop's pattern variables are re-bound each
-iteration, so moving one is no longer reported in the second pass. Not covered (still
+iteration, so moving one is no longer reported in the second pass. A value built by a block, `if`, `let` or `match`
+moves the places it is made of (#924): `let t = { q }`, `eat({ q })` and
+`let t = if c { q } else { w }` move `q`, as `let t = q` does (cases n45 to n48
+in `test/test_borrowing_match.ml`; an aggregate or call already took its parts). Not covered (still
 accepted): a function imported from another module is treated like an extern
 (no cross-module summaries); a direct call of a local closure does not move
 its argument (function types carry no consumption); a move through a `let`
@@ -519,8 +522,22 @@ read it, so they cannot disagree about a form. The summary evaluates each arm,
 block and loop body in its own scope, so a shadowing binder never hides a
 parameter elsewhere, and loop binders inherit the iterated value's origins. A
 borrow returned inside a tuple or constructor (`(sid(x), 1)`, `Has(sid(x))`) is
-now carried; `main` summarised both as borrowing nothing. A scrutinee that is not
-a place (`match { s } { .. }`) goes through the borrowed-value walk. Explicit `ref x` and `own x` set the mode; `ref x` against
+now carried; `main` summarised both as borrowing nothing. A block, `if`, `let` or
+`match` passes its value through, so a site's mode applies to the places the value
+is made of (#924, `value_leaves`): a `ref` or `mut` argument borrows them
+(`sid({ q })` keeps `q` borrowed while the result lives, as `sid(q)` does), a
+consuming site moves them, a `for` over `{ xs }` gives its binders `xs`'s loan, and a
+`match` on `{ q }` is a `match` on `q`. A scrutinee made of several places
+(`match if c { q } else { w }`) takes each of them, which is conservative for
+a borrowing arm. A binder an inner arm introduces stands for what it
+destructures. The return-borrow summary keeps what an assignment gives a
+name bound outside the scope the assignment is in (`let mut r = ""; if c { r =
+sid(x); } r`, which `main` summarised as borrowing nothing), and walks a loop
+body until nothing new is found, so a borrow assigned in a later iteration
+reaches an earlier statement. A function whose declared result holds no reference (a
+scalar, or a tuple of scalars) lends its caller nothing, so
+`fn bump(mut m: Int) -> Int { m }` may be called twice on the same variable
+(`main` summarised it as borrowing `m`). Explicit `ref x` and `own x` set the mode; `ref x` against
 an owned place also borrows that place for the arm, so moving it there is
 `MoveWhileBorrowed`. That arm-scoped loan may not be captured by a closure,
 which could outlive the arm (`ScopedBinderCaptured`, E0510); a binder of a
@@ -535,10 +552,12 @@ its by-value default.
 | `partial`
 | `test/test_ref_param_move_888.ml` (12 cases; the 6 hole cases are accepted
 on `4c9ab4a`); `test/test_ref_grade0.ml` (10 cases covering grade 0,
-quantity constraints, lexical scope and callee certification); `test/test_borrowing_match.ml` (60 cases:
+quantity constraints, lexical scope and callee certification); `test/test_borrowing_match.ml` (79 cases:
 borrowing match, explicit modes, the escape and rejection rules, closures over
 arm-scoped loans, indexed, tuple and loop elements behind a loan, `try` values,
-nested scrutinees, compound values, returned borrows, returned closures and scoping)
+nested scrutinees, compound values, returned borrows, returned closures and scoping;
+n38 to n51 are the #924 programs, n38 to n50 accepted on `b8f9180`, and b24 to
+b28 their controls)
 
 | #898
 | Let-generalisation does not quantify over a type variable that a binder in
