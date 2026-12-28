@@ -90,6 +90,21 @@ let report_naming_convention (ctx : context) (kind : string) (name : string) (sp
     help = Some (Printf.sprintf "Consider renaming to match %s convention" expected);
   }
 
+(** Report a `pub` struct field (#927). A struct is a structural record: any
+    value with the same fields already has its type, so code in another module
+    can build or read it without naming it, and field visibility cannot be
+    enforced. `pub` on a field therefore has no effect. *)
+let report_pub_struct_field (ctx : context) (ty : string) (field : ident) : unit =
+  add_diagnostic ctx {
+    severity = Warning;
+    code = "L005";
+    message = Printf.sprintf
+        "`pub` on field '%s' of struct '%s' has no effect: struct fields are always visible"
+        field.name ty;
+    span = field.span;
+    help = Some "Remove `pub`. To hide a representation, wrap it in a `pub opaque enum` and expose functions instead";
+  }
+
 (** Check if identifier follows snake_case *)
 let is_snake_case (s : string) : bool =
   String.for_all (fun c ->
@@ -382,9 +397,15 @@ let lint_top_level (ctx : context) (top : top_level) : unit =
   match top with
   | TopFn fd -> lint_fun_decl ctx fd
 
-  | TopType { td_name; _ } ->
+  | TopType { td_name; td_body; _ } ->
     if not (is_pascal_case td_name.name) then
-      report_naming_convention ctx "type" td_name.name td_name.span
+      report_naming_convention ctx "type" td_name.name td_name.span;
+    (match td_body with
+     | TyStruct fields ->
+       List.iter (fun (sf : struct_field) ->
+         if sf.sf_vis <> Private then report_pub_struct_field ctx td_name.name sf.sf_name
+       ) fields
+     | TyAlias _ | TyEnum _ | TyExtern _ -> ())
 
   | TopTrait { trd_name; trd_items; _ } ->
     if not (is_pascal_case trd_name.name) then

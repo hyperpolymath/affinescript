@@ -4,7 +4,7 @@
 // Freshness stamp — a real main-ancestor commit (survives squash-merge); advance
 // it (and --reseal) in any change that touches a soundness path. See "Keeping
 // this honest" and tools/check-soundness-ledger.sh (property 4).
-:ground-truth-sha: b8f9180
+:ground-truth-sha: d65258c
 :ground-truth-date: 2026-12-28
 :stamp-verified-by: tools/check-soundness-ledger.sh
 :toc: macro
@@ -636,6 +636,24 @@ against the code after it, so
 | `test/test_linear_paths_858.ml` (21 cases; with the `5b80eda`
 checker the 12 hole cases are accepted, and the return-in-a-branch control is
 rejected)
+
+| #927
+| A module can export a type whose values only it can build or open, so an
+invariant it keeps on that type holds for every value of it (an abstract type).
+Before, it could not: an exported enum exports every constructor, and a struct
+is a structural record, so another module could build any struct, private
+fields included (`#{ n: 5 }`), and read them. `pub opaque enum T { .. }` and
+`pub opaque type T = \| A \| B` export the name `T` while its constructors stay
+private (`Ast.ctor_vis`). Outside the module they cannot be imported, brought
+in by a glob, reached by a qualified path, matched, or named bare. Residuals:
+`pub` on a struct field is still accepted by `check` and has no effect (lint
+`L005` warns); and the Bun and JS backends still export an opaque type's
+constructors from the emitted module, so host JavaScript can build one. That is
+the FFI boundary, outside the type system.
+| `partial`
+| `test/test_opaque_types.ml` (14 cases; with `ctor_vis` returning `td_vis`
+the 5 escape cases are accepted) and `tests/codegen/opaque_enum.affine`
+
 |===
 
 == Still open — read before claiming "sound"
@@ -668,9 +686,13 @@ and an index right-hand side.
 * *Move out of a borrowed parameter* (#888, `partial`) — an extern `ref`
 parameter and the match forms named in row #880 are not covered. (A `ref`
 parameter passed by value to a consumer is closed by option A.)
+* *Abstract types* (#927, `partial`) — `pub opaque` hides a type's
+constructors from other AffineScript modules, but `check` still accepts `pub` on
+a struct field (it has no effect; lint `L005` warns), and the Bun and JS
+backends still export the constructors to host JavaScript.
 
 If you are deciding whether AffineScript is "sound enough" for a use, the
-interpreter non-tail resume row and the #880 and #888 residuals above
+interpreter non-tail resume row and the #880, #888 and #927 residuals above
 are the remaining residuals in this table, and the metatheory caveat below applies to them.
 
 === Pinned-residual discipline

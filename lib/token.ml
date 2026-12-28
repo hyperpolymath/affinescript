@@ -43,6 +43,7 @@ type t =
   | IN
   | WHERE
   | TOTAL
+  | OPAQUE
   | MODULE
   | USE
   | PUB
@@ -163,6 +164,7 @@ let to_string = function
   | IN -> "in"
   | WHERE -> "where"
   | TOTAL -> "total"
+  | OPAQUE -> "opaque"
   | MODULE -> "module"
   | USE -> "use"
   | PUB -> "pub"

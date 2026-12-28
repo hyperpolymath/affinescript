@@ -1,7 +1,7 @@
 { Ast.prog_module = None; prog_imports = [];
   prog_decls =
   [(Ast.TopType
-      { Ast.td_vis = Ast.Private;
+      { Ast.td_vis = Ast.Private; td_opaque = false;
         td_name =
         { Ast.name = "Alias";
           span =
@@ -21,7 +21,7 @@
                 }))
         });
     (Ast.TopType
-       { Ast.td_vis = Ast.Private;
+       { Ast.td_vis = Ast.Private; td_opaque = false;
          td_name =
          { Ast.name = "Point";
            span =
@@ -71,7 +71,7 @@
               ])
          });
     (Ast.TopType
-       { Ast.td_vis = Ast.Private;
+       { Ast.td_vis = Ast.Private; td_opaque = false;
          td_name =
          { Ast.name = "Option";
            span =

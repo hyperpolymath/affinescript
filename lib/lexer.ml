@@ -37,6 +37,7 @@ let () =
       ("in", IN);
       ("where", WHERE);
       ("total", TOTAL);
+      ("opaque", OPAQUE);
       ("module", MODULE);
       ("use", USE);
       ("pub", PUB);

@@ -77,7 +77,7 @@ let rec effect_union_of_list = function
 %token SELF_KW
 %token FN LET CONST MUT OWN REF TYPE STRUCT ENUM TRAIT IMPL
 %token EFFECT HANDLE RESUME MATCH IF ELSE WHILE FOR
-%token RETURN BREAK CONTINUE IN WHERE TOTAL MODULE USE
+%token RETURN BREAK CONTINUE IN WHERE TOTAL OPAQUE MODULE USE
 %token PUB AS EXTERN UNSAFE ASSUME TRANSMUTE FORGET TRY CATCH FINALLY
 
 /* Built-in types */
@@ -243,6 +243,7 @@ extern_type_decl:
     copy = extern_copy_marker?
     SEMICOLON
     { { td_vis = Option.value vis ~default:Private;
+        td_opaque = false;
         td_name = name;
         td_type_params = Option.value type_params ~default:[];
         td_body = TyExtern (Option.is_some copy) } }
@@ -482,6 +483,7 @@ type_decl:
   /* Type alias: `type Foo = Bar` — semicolon is optional (conformance spec omits it) */
   | vis = visibility? TYPE name = ident type_params = type_params? EQ ty = type_expr SEMICOLON?
     { { td_vis = Option.value vis ~default:Private;
+        td_opaque = false;
         td_name = name;
         td_type_params = Option.value type_params ~default:[];
         td_body = TyAlias ty } }
@@ -492,27 +494,57 @@ type_decl:
   | vis = visibility? TYPE name = ident type_params = type_params? EQ
     first = variant_decl PIPE rest = separated_nonempty_list(PIPE, variant_decl) SEMICOLON?
     { { td_vis = Option.value vis ~default:Private;
+        td_opaque = false;
         td_name = name;
         td_type_params = Option.value type_params ~default:[];
         td_body = TyEnum (first :: rest) } }
   | vis = visibility? TYPE name = ident type_params = type_params? EQ
     PIPE first = variant_decl rest = list(preceded(PIPE, variant_decl)) SEMICOLON?
     { { td_vis = Option.value vis ~default:Private;
+        td_opaque = false;
         td_name = name;
         td_type_params = Option.value type_params ~default:[];
         td_body = TyEnum (first :: rest) } }
   | vis = visibility? STRUCT name = ident type_params = type_params?
     LBRACE fields = separated_list(COMMA, struct_field) RBRACE
     { { td_vis = Option.value vis ~default:Private;
+        td_opaque = false;
         td_name = name;
         td_type_params = Option.value type_params ~default:[];
         td_body = TyStruct fields } }
   | vis = visibility? ENUM name = ident type_params = type_params?
     LBRACE variants = separated_list(COMMA, variant_decl) RBRACE
     { { td_vis = Option.value vis ~default:Private;
+        td_opaque = false;
         td_name = name;
         td_type_params = Option.value type_params ~default:[];
         td_body = TyEnum variants } }
+  /* Abstract types (#927): `pub opaque enum T { .. }` and
+     `pub opaque type T = | A | B` export the name T while its constructors
+     stay private, so only this module can build or open a T. Only an enum
+     has constructors to hide, so `opaque` on a struct or alias does not
+     parse. These are separate productions rather than `OPAQUE?` so the
+     plain forms above keep their LR automaton unchanged. */
+  | vis = visibility? OPAQUE ENUM name = ident type_params = type_params?
+    LBRACE variants = separated_list(COMMA, variant_decl) RBRACE
+    { { td_vis = Option.value vis ~default:Private;
+        td_opaque = true;
+        td_name = name;
+        td_type_params = Option.value type_params ~default:[];
+        td_body = TyEnum variants } }
+  | vis = visibility? OPAQUE TYPE name = ident type_params = type_params? EQ
+    variants = opaque_variant_alts SEMICOLON?
+    { { td_vis = Option.value vis ~default:Private;
+        td_opaque = true;
+        td_name = name;
+        td_type_params = Option.value type_params ~default:[];
+        td_body = TyEnum variants } }
+
+opaque_variant_alts:
+  | first = variant_decl PIPE rest = separated_nonempty_list(PIPE, variant_decl)
+    { first :: rest }
+  | PIPE first = variant_decl rest = list(preceded(PIPE, variant_decl))
+    { first :: rest }
 
 struct_field:
   | vis = visibility? name = field_name COLON ty = type_expr
@@ -1028,6 +1060,7 @@ expr_primary:
      position.  Keep the lexer keyword so `total fn` remains unambiguous,
      and recover it here as an identifier (#682). */
   | TOTAL { ExprVar (mk_ident "total" $startpos $endpos) }
+  | OPAQUE { ExprVar (mk_ident "opaque" $startpos $endpos) }
   | name = lower_ident { ExprVar (mk_ident name $startpos $endpos) }
   /* Struct literal: `Point #{ x: v, y: w }` (affinescript#215). The `#{`
      sigil makes this unambiguous against a bare block and removes the
@@ -1366,6 +1399,7 @@ pattern_primary:
      keep TOTAL for the `total fn` modifier, so accept it as a pattern
      variable here as well (#682). */
   | TOTAL { PatVar (mk_ident "total" $startpos $endpos) }
+  | OPAQUE { PatVar (mk_ident "opaque" $startpos $endpos) }
   | name = lower_ident { PatVar (mk_ident name $startpos $endpos) }
   /* Explicit binding modes (borrowing match). `ref x` binds a shared borrow of
      the matched component; `own x` binds it by value, which moves a non-Copy

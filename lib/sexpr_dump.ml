@@ -441,7 +441,8 @@ let fn_decl_to_sexpr d fd =
 
 (** Convert a type declaration to S-expression form. *)
 let type_decl_to_sexpr d td =
-  let vis_str = visibility_to_sexpr td.td_vis in
+  let vis_str = visibility_to_sexpr td.td_vis
+                ^ (if td.td_opaque then " opaque" else "") in
   let tparams_str = match td.td_type_params with
     | [] -> ""
     | tps -> Printf.sprintf " [%s]" (String.concat " " (List.map type_param_to_sexpr tps))

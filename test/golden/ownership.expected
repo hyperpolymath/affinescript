@@ -85,7 +85,7 @@
              })
         });
     (Ast.TopType
-       { Ast.td_vis = Ast.Private;
+       { Ast.td_vis = Ast.Private; td_opaque = false;
          td_name =
          { Ast.name = "File";
            span =

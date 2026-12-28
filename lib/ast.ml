@@ -361,6 +361,11 @@ and fn_body =
 (** Type declaration *)
 type type_decl = {
   td_vis : visibility;
+  td_opaque : bool;
+      (** `pub opaque enum T { .. }`: the type is exported with [td_vis] but
+          its constructors stay private to the module, so only the module's
+          own functions can build or open a [T] (an abstract type, #927).
+          See {!ctor_vis}. *)
   td_name : ident;
   td_type_params : type_param list;
   td_body : type_body;
@@ -508,6 +513,13 @@ type program = {
   prog_decls : top_level list;
 }
 [@@deriving show, eq]
+
+(** The visibility of a type's enum constructors: private when the type is
+    [opaque] (#927), else the type's own visibility. Every place that decides
+    whether a constructor is reachable from another module must use this, not
+    [td_vis]. *)
+let ctor_vis (td : type_decl) : visibility =
+  if td.td_opaque then Private else td.td_vis
 
 (** Does a function body contain a `return`? Used by the experimental Lean/Why3
     emitters to FAIL LOUD rather than silently drop control flow (Refs #624):

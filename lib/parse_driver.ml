@@ -51,6 +51,7 @@ let to_menhir_token (tok : Token.t) : Parser.token =
     | Token.IN -> Parser.IN
     | Token.WHERE -> Parser.WHERE
     | Token.TOTAL -> Parser.TOTAL
+    | Token.OPAQUE -> Parser.OPAQUE
     | Token.MODULE -> Parser.MODULE
     | Token.USE -> Parser.USE
     | Token.PUB -> Parser.PUB

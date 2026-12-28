@@ -35,9 +35,11 @@ row_var       = ".." lower_ident
 ----
 fn let const extern mut own ref type struct enum trait impl effect handle
 resume handler match if else while for return break continue in
-true false where total module use pub as unsafe assume transmute
+true false where total opaque module use pub as unsafe assume transmute
 forget Nat Int Bool Float String Type Row
 ----
+
+`total` and `opaque` are also accepted as variable and pattern names.
 
 === 1.3 Literals
 
@@ -88,6 +90,9 @@ top_level   = fn_decl | type_decl | trait_decl | impl_block | effect_decl
 [source,ebnf]
 ----
 type_decl   = [visibility] "type" UPPER_IDENT [type_params] "=" type_body
+            | [visibility] "opaque" "type" UPPER_IDENT [type_params] "=" opaque_alts
+            | [visibility] ["opaque"] "enum" UPPER_IDENT [type_params]
+              "{" [variant {"," variant}] "}"
 
 type_params = "[" type_param {"," type_param} "]"
 type_param  = [quantity] IDENT [":" kind]
@@ -100,8 +105,24 @@ type_body   = type_expr              (* alias *)
 
 struct_body = "{" field {"," field} "}"
 enum_body   = ["|"] variant {"|" variant}
+opaque_alts = "|" variant {"|" variant}       (* leading pipe, or *)
+            | variant "|" variant {"|" variant}  (* two or more, so `= Foo` *)
+                                                 (* is never read as an alias *)
 variant     = UPPER_IDENT ["(" type_expr {"," type_expr} ")"] [":" type_expr]
 ----
+
+*Abstract types* (#927). An `opaque` type is an enum whose name is exported
+with its visibility, while its constructors stay private to the declaring
+module. Other modules can name the type and pass, return and store its
+values, but cannot build one or open one: its constructors cannot be imported,
+reached by a glob or a qualified path, or used in a pattern. Only the module's
+own functions can, so an invariant they keep holds for every value of the type.
+`opaque` applies only to enums; on a struct or an alias it does not parse.
+
+Struct fields are structural: any record with the same fields already has the
+struct's type, so field visibility cannot be enforced and `pub` on a field has
+no effect (`affinescript lint` warns, `L005`). To hide a representation, wrap it
+in an opaque enum.
 
 === 2.3 Type Expressions
 

@@ -485,7 +485,7 @@ let rec resolve_decl (ctx : context) (decl : top_level) : unit result =
      | TyEnum variants ->
        List.iter (fun (vd : variant_decl) ->
          let _ = Symbol.define ctx.symbols vd.vd_name.name
-             Symbol.SKConstructor vd.vd_name.span td.td_vis in
+             Symbol.SKConstructor vd.vd_name.span (Ast.ctor_vis td) in
          ()
        ) variants
      | TyAlias _ | TyStruct _ | TyExtern _ -> ());
@@ -551,7 +551,7 @@ let pre_register_decl (ctx : context) (decl : top_level) : unit =
      | TyEnum variants ->
        List.iter (fun (vd : variant_decl) ->
          ignore (Symbol.define ctx.symbols vd.vd_name.name
-                   Symbol.SKConstructor vd.vd_name.span td.td_vis)
+                   Symbol.SKConstructor vd.vd_name.span (Ast.ctor_vis td))
        ) variants
      | TyAlias _ | TyStruct _ | TyExtern _ -> ())
   | TopEffect ed ->
@@ -764,7 +764,9 @@ and resolve_imports_with_loader
         [fd.fd_name.name]
       | TopType td when td.td_vis = Public || td.td_vis = PubCrate ->
         let variants = match td.td_body with
-          | TyEnum vs -> List.map (fun v -> v.vd_name.name) vs
+          | TyEnum vs when Ast.ctor_vis td = Public || Ast.ctor_vis td = PubCrate ->
+            List.map (fun v -> v.vd_name.name) vs
+          | TyEnum _ (* opaque: constructors are not exported, #927 *) -> []
           | TyAlias _ | TyStruct _ | TyExtern _ -> []
         in
         td.td_name.name :: variants
