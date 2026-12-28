@@ -572,9 +572,13 @@ admission record and any shared grade signature are estate-level items.
 
 . _Decided 2026-12-01:_ provisioning of the pinned Agda 2.7.0.1. The owner
   asked for 2.7.0.1 plus the latest compatible agda/cubical; CI now uses the
-  checksum-pinned official release binary. The mathesis route (Guix
-  time-machine with its `build/channels.scm`) remains the alternative if the
-  estate wants one provisioning path for every lane.
+  checksum-pinned official release binary.
+. _Decided 2026-12-28 (owner ruling):_ the checksum-pinned official Agda
+  release binary is the estate-wide provisioning route for every Agda proof
+  lane, not only this repository. The Guix time-machine route (mathesis
+  `build/channels.scm`) is no longer the target for Agda. Moving lanes in
+  other repositories (mathesis `agda-proof-policy.yml` first) is follow-up work
+  there; this file records the ruling, it does not change them.
 . Whether `UnsupportedIndexedMatch` fails the gate (as here) or passes (as in
   mathesis's `check-proofs.sh`).
 . Whether to port the remaining theory files as they stand, or first repair
