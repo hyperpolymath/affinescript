@@ -32,6 +32,14 @@ let prelude =
 
 let mk = "Full(#{ x: 1, y: 2, tag: \"t\" })"
 
+(* String-payload helpers for the #924 cases. *)
+let sprelude =
+  "fn sid(ref x: String) -> String { x }\n\
+   fn eat_s(own s: String) -> Int { 0 }\n\
+   enum SBox { SFull(String), SEmpty }\n\
+   fn eat_b(own b: SBox) -> Int { 0 }\n\
+   enum SMany { SM(Array[String]), SN }\n"
+
 let expect_passed name src =
   match check src with
   | Test_let_move_880.Passed -> ()
@@ -462,6 +470,122 @@ let tests = [
             fn wrap(ref p: Point) -> Opt { Has(tagof(p)) }\n\
             fn main() -> Int { let q = #{ x: 1, y: 2, tag: \"t\" }; let r = wrap(q); \
             let k = match r { Has(t) => len(t), No => 0 }; k + consume(q) }\n"));
+  (* #924: a block, [if] or [match] passes its value through, so the site's
+     mode applies to the places the value is made of; and the return-borrow
+     summary keeps what an assignment gives a name bound outside the scope
+     the assignment is in. *)
+  Alcotest.test_case "n38: an assignment in a block keeps an outer local's borrow"
+    `Quick (fun () ->
+      expect_move_while_borrowed "n38"
+        (prelude ^ sprelude
+         ^ "fn f(ref x: String) -> String { let mut r = \"\"; if true { r = sid(x); } r }\n\
+            fn main() -> Int { let q = \"x\"; let r = f(q); let n = eat_s(q); n + len(r) }\n"));
+  Alcotest.test_case "n39: an assignment in a match arm keeps an outer local's borrow"
+    `Quick (fun () ->
+      expect_move_while_borrowed "n39"
+        (prelude ^ sprelude
+         ^ "fn f(ref x: String) -> String { let mut r = \"\"; match 1 { _ => { r = sid(x); } } r }\n\
+            fn main() -> Int { let q = \"x\"; let r = f(q); let n = eat_s(q); n + len(r) }\n"));
+  Alcotest.test_case "n40: a borrow assigned in a later loop iteration reaches an earlier statement"
+    `Quick (fun () ->
+      expect_move_while_borrowed "n40"
+        (prelude ^ sprelude
+         ^ "fn f(ref x: String) -> String { let mut r = \"\"; let mut out = \"\"; let mut i = 0; \
+            while i < 2 { out = r; r = sid(x); i = i + 1; } out }\n\
+            fn main() -> Int { let q = \"x\"; let r = f(q); let n = eat_s(q); n + len(r) }\n"));
+  Alcotest.test_case "b24: a binder of an inner scope does not leak into the summary"
+    `Quick (fun () ->
+      expect_passed "b24"
+        (prelude ^ sprelude
+         ^ "fn f(ref x: String) -> String { let r = \"\"; if true { let r = sid(x); } r }\n\
+            fn main() -> Int { let q = \"x\"; let r = f(q); let n = eat_s(q); n + len(r) }\n"));
+  Alcotest.test_case "n41: a borrowed binder passed to ref inside a block keeps the scrutinee borrowed"
+    `Quick (fun () ->
+      expect_move_while_borrowed "n41"
+        (prelude ^ sprelude
+         ^ "fn main() -> Int { let q = SFull(\"x\"); \
+            let r = match q { SFull(ref s) => sid({ s }), SEmpty => \"\" }; \
+            let n = eat_b(q); n + len(r) }\n"));
+  Alcotest.test_case "n42: an owned value passed to ref inside a block stays borrowed"
+    `Quick (fun () ->
+      expect_move_while_borrowed "n42"
+        (prelude ^ sprelude
+         ^ "fn main() -> Int { let q = \"x\"; let r = sid({ q }); let n = eat_s(q); n + len(r) }\n"));
+  Alcotest.test_case "n43: an if passed to ref borrows each branch's place"
+    `Quick (fun () ->
+      expect_move_while_borrowed "n43"
+        (prelude ^ sprelude
+         ^ "fn pick(ref a: String, ref b: String) -> String { a }\n\
+            fn main() -> Int { let q = \"x\"; let w = \"y\"; \
+            let r = pick(if true { w } else { q }, w); let n = eat_s(q); n + len(r) }\n"));
+  Alcotest.test_case "b25: a block passed to ref is borrowed only while its result lives"
+    `Quick (fun () ->
+      expect_passed "b25"
+        (prelude ^ sprelude
+         ^ "fn main() -> Int { let q = \"x\"; let k = len({ q }); let r = sid({ q }); \
+            let j = len(r); let n = eat_s(q); n + k + j }\n"));
+  Alcotest.test_case "n44: a block iterator over a borrowed array gives borrowed loop binders"
+    `Quick (fun () ->
+      expect_move_out "n44"
+        (prelude ^ sprelude
+         ^ "fn rd(ref b: SMany) -> Int { match b { SM(xs) => { for x in { xs } { let k = eat_s(x); } 0 }, \
+            SN => 0 } }\nfn main() -> Int { 0 }\n"));
+  Alcotest.test_case "b26: a block iterator over a borrowed array may be read"
+    `Quick (fun () ->
+      expect_passed "b26"
+        (prelude ^ sprelude
+         ^ "fn rd(ref b: SMany) -> Int { match b { SM(xs) => { let mut n = 0; \
+            for x in { xs } { n = n + len(x); } n }, SN => 0 } }\nfn main() -> Int { 0 }\n"));
+  Alcotest.test_case "n45: a let of a block moves the block's place"
+    `Quick (fun () ->
+      expect_use_after_move "n45"
+        (prelude ^ sprelude
+         ^ "fn main() -> Int { let q = \"x\"; let t = { q }; let n = eat_s(q); n + len(t) }\n"));
+  Alcotest.test_case "n46: a block passed to own moves its place"
+    `Quick (fun () ->
+      expect_use_after_move "n46"
+        (prelude ^ sprelude
+         ^ "fn main() -> Int { let q = \"x\"; let n = eat_s({ q }); let m = eat_s(q); n + m }\n"));
+  Alcotest.test_case "n47: a let of an if moves each branch's place"
+    `Quick (fun () ->
+      expect_use_after_move "n47"
+        (prelude ^ sprelude
+         ^ "fn main() -> Int { let q = \"x\"; let w = \"y\"; let t = if true { w } else { q }; \
+            let n = eat_s(q); n + len(t) }\n"));
+  Alcotest.test_case "b27: a Copy component taken through a block moves nothing"
+    `Quick (fun () ->
+      expect_passed "b27"
+        (prelude
+         ^ "fn main() -> Int { let q = #{ x: 1, y: 2, tag: \"t\" }; let k = { q.x }; k + consume(q) }\n"));
+  Alcotest.test_case "n48: a match on a block moves the block's place through a by-value binder"
+    `Quick (fun () ->
+      expect_use_after_move "n48"
+        (prelude ^ sprelude
+         ^ "fn main() -> Int { let q = SFull(\"x\"); let n = match { q } { SFull(p) => eat_s(p), \
+            SEmpty => 0 }; let m = eat_b(q); n + m }\n"));
+  Alcotest.test_case "n49: a match on a block keeps the block's place borrowed through a ref binder"
+    `Quick (fun () ->
+      expect_move_while_borrowed "n49"
+        (prelude ^ sprelude
+         ^ "fn main() -> Int { let q = SFull(\"x\"); let r = match { q } { SFull(ref p) => sid(p), \
+            SEmpty => \"\" }; let m = eat_b(q); m + len(r) }\n"));
+  Alcotest.test_case "n50: an assignment on one path keeps the borrow of the other"
+    `Quick (fun () ->
+      expect_move_while_borrowed "n50"
+        (prelude ^ sprelude
+         ^ "fn f(ref x: String) -> String { let mut r = sid(x); if true { r = \"z\"; } r }\n\
+            fn main() -> Int { let q = \"x\"; let r = f(q); let n = eat_s(q); n + len(r) }\n"));
+  Alcotest.test_case "n51: a block passed to ref after a move is a use after move"
+    `Quick (fun () ->
+      expect_use_after_move "n51"
+        (prelude ^ sprelude
+         ^ "fn main() -> Int { let q = \"x\"; let n = eat_s(q); let r = sid({ q }); n + len(r) }\n"));
+  Alcotest.test_case "b28: a scalar result lends the caller nothing"
+    `Quick (fun () ->
+      expect_passed "b28"
+        (prelude
+         ^ "fn f(mut m: Int) -> Int { m }\n\
+            fn main() -> Int { let mut x = 5; let y = f(x); let w = f(x); x + y + w }\n"));
   Alcotest.test_case "e1: `ref` in a let pattern is rejected" `Quick (fun () ->
     expect_mode_outside "e1"
       (prelude

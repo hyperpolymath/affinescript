@@ -281,9 +281,11 @@ let rec pat_binders_sp (p : pattern) : (string * Span.t) list =
 
     - [VPath]: a variable or a projection path (field, tuple component,
       array element); the value is the place itself.
-    - [VVia es]: the value is (part of) one of [es], in the same scope: an
-      [if]'s branches, a [return]ed value, an aggregate's elements (an
-      aggregate holds its elements), a constructor's arguments.
+    - [VVia es]: the value is one of [es], in the same scope: an [if]'s
+      branches, a [return]ed value.
+    - [VAgg es]: the value holds each of [es]: an aggregate's elements, a
+      constructor's arguments. Building it already takes each element, so a
+      site that takes the value takes nothing more ([value_leaves]).
     - [VBlock b]: the value is [b]'s tail, in the scope of its [let]s.
     - [VLet (p, v, body)]: an expression [let]: [p] binds [v] for [body].
     - [VArms alts]: the value is one of several arm bodies, each in the scope
@@ -297,6 +299,7 @@ let rec pat_binders_sp (p : pattern) : (string * Span.t) list =
 type value_shape =
   | VPath
   | VVia of expr list
+  | VAgg of expr list
   | VBlock of block
   | VLet of pattern * expr * expr
   | VArms of (expr option * pattern * expr) list
@@ -331,14 +334,14 @@ let value_shape (e : expr) : value_shape =
              eh.eh_handlers)
   | ExprRowRestrict (x, _) -> VVia [ x ]
   | ExprReturn (Some x) | ExprResume (Some x) -> VVia [ x ]
-  | ExprTuple xs | ExprArray xs -> VVia xs
+  | ExprTuple xs | ExprArray xs -> VAgg xs
   | ExprRecord er ->
-    VVia (List.filter_map (fun ((id : ident), eo) ->
+    VAgg (List.filter_map (fun ((id : ident), eo) ->
              match eo with Some x -> Some x | None -> Some (ExprVar id)) er.er_fields
           @ Option.to_list er.er_spread)
-  | ExprApp (ExprVariant _, args) -> VVia args
+  | ExprApp (ExprVariant _, args) -> VAgg args
   | ExprApp ((ExprVar { name; _ } | ExprSpan (ExprVar { name; _ }, _)), args)
-    when is_ctor_name name -> VVia args
+    when is_ctor_name name -> VAgg args
   | ExprApp (f, args) -> VCall (f, args)
   | ExprLambda lam -> VLambda (lam.elam_params, lam.elam_body)
   | ExprUnary ((OpRef | OpMutRef), x) -> VRef x
@@ -369,7 +372,22 @@ let value_shape (e : expr) : value_shape =
     so it cannot reintroduce a use-after-move false negative.  Bodies of
     nested lambdas are skipped (a [return] there is the lambda's, not this
     function's).  #554. *)
-let compute_ret_borrow_params (lookup : string -> int list option)
+let rec compute_ret_borrow_params (lookup : string -> int list option)
+    (fd : fn_decl) : int list =
+  (* A result whose declared type holds no reference (a scalar, or a tuple
+     of scalars) carries no borrow of any parameter, so the summary is
+     empty: `fn bump(mut m: Int) -> Int { m = m + 1; m }` lends its caller
+     nothing. Any other type, an omitted one included, is walked. *)
+  let rec holds_no_ref = function
+    | TyCon { name = "Int" | "Float" | "Bool" | "Char" | "Unit" | "Never"; _ } -> true
+    | TyTuple ts -> List.for_all holds_no_ref ts
+    | _ -> false
+  in
+  match fd.fd_ret_ty with
+  | Some t when holds_no_ref t -> []
+  | _ -> walk_ret_borrow_params lookup fd
+
+and walk_ret_borrow_params (lookup : string -> int list option)
     (fd : fn_decl) : int list =
   let param_idx : (string, int) Hashtbl.t = Hashtbl.create 8 in
   let ref_param : (string, unit) Hashtbl.t = Hashtbl.create 8 in
@@ -379,8 +397,14 @@ let compute_ret_borrow_params (lookup : string -> int list option)
      | Some Ref | Some Mut -> Hashtbl.replace ref_param p.p_name.name ()
      | _ -> ())
   ) fd.fd_params;
-  (* name -> param-index set a let-bound ref-local may borrow *)
-  let local_origins : (string, int list) Hashtbl.t = Hashtbl.create 8 in
+  (* name -> param-index set a let-bound ref-local may borrow, one table per
+     scope, innermost first. A scope's own [let]s and pattern binders go in
+     its table, and leave with it; an assignment updates the table of the
+     scope that bound the name, so it outlives the inner scope it was made
+     in (`let mut r = ""; if c { r = sid(x); } r`, #924). *)
+  let frames : (string, int list) Hashtbl.t list ref = ref [ Hashtbl.create 8 ] in
+  let find_frame n = List.find_opt (fun f -> Hashtbl.mem f n) !frames in
+  let bind_local n o = Hashtbl.replace (List.hd !frames) n o in
   let result = ref [] in
   let add_origins l =
     List.iter (fun i -> if not (List.mem i !result) then result := i :: !result) l
@@ -393,25 +417,51 @@ let compute_ret_borrow_params (lookup : string -> int list option)
     | _ -> None
   in
   (* Param indices the value of [e] may borrow, [] if none, by the shared
-     [value_shape] classification. [local_origins] is consulted BEFORE
+     [value_shape] classification. A local's scope entry is consulted BEFORE
      [ref_param] so a local that shadows a parameter name (its entry,
      possibly [], was set by [record_let]) wins. An arm body is evaluated in
      the scope of its binders and the scope is restored afterwards, so a
      binder of one arm never hides a parameter in another. *)
   let name_origins (n : string) : int list =
-    match Hashtbl.find_opt local_origins n with
-    | Some l -> l
+    match find_frame n with
+    | Some f -> Hashtbl.find f n
     | None ->
       if Hashtbl.mem ref_param n then
         (match Hashtbl.find_opt param_idx n with Some i -> [i] | None -> [])
       else []
   in
   let scoped : 'a. (unit -> 'a) -> 'a = fun f ->
-    let saved = Hashtbl.copy local_origins in
-    let r = f () in
-    Hashtbl.reset local_origins;
-    Hashtbl.iter (Hashtbl.replace local_origins) saved;
-    r
+    frames := Hashtbl.create 8 :: !frames;
+    Fun.protect ~finally:(fun () -> frames := List.tl !frames) f
+  in
+  (* An assignment adds to what the name may borrow, in the scope that bound
+     it; a parameter (no binding scope) gets an entry in the function's own
+     scope that keeps its own origin. Union, never replace, so the
+     flow-insensitive summary never drops a possible origin. *)
+  let assign_local n o =
+    let target, prior =
+      match find_frame n with
+      | Some f -> (f, Hashtbl.find f n)
+      | None -> (List.nth !frames (List.length !frames - 1), name_origins n)
+    in
+    Hashtbl.replace target n (List.sort_uniq compare (prior @ o))
+  in
+  (* The size of what the walk has found so far: every scope's tables and the
+     result. It only grows, so a loop body walked until it stops changing
+     reaches a fixpoint (an assignment in a later iteration feeds an earlier
+     statement: `out = r; r = sid(x)` in a [while]). *)
+  let found_size () =
+    List.length !result
+    + List.fold_left (fun acc f ->
+        Hashtbl.fold (fun _ o acc -> acc + List.length o) f acc) 0 !frames
+  in
+  let to_fixpoint (walk : unit -> unit) : unit =
+    let rec go () =
+      let before = found_size () in
+      walk ();
+      if found_size () > before then go ()
+    in
+    go ()
   in
   let rec origins_of_ref_source (e : expr) : int list =
     match value_shape e with
@@ -422,7 +472,7 @@ let compute_ret_borrow_params (lookup : string -> int list option)
          (* a non-Copy component of a ref source is a borrow of it, as the
             source itself is; a Copy component is a copy *)
          if projection_is_copy e = Some true then [] else arg_origins e)
-    | VVia xs -> List.concat_map origins_of_ref_source xs
+    | VVia xs | VAgg xs -> List.concat_map origins_of_ref_source xs
     | VBlock b ->
       scoped (fun () ->
         List.iter walk_stmt_lets b.blk_stmts;
@@ -465,7 +515,7 @@ let compute_ret_borrow_params (lookup : string -> int list option)
   and record_let (pat : pattern) (value : expr) : unit =
     match pat with
     | (PatVar id | PatBind (_, id)) ->
-      Hashtbl.replace local_origins id.name (origins_of_ref_source value)
+      bind_local id.name (origins_of_ref_source value)
     | _ -> bind_pattern (Some value) pat
   (* A pattern's binders borrow what the value they destructure borrows
      (borrowing match); a Copy binder borrows nothing, and a binder of a
@@ -475,7 +525,7 @@ let compute_ret_borrow_params (lookup : string -> int list option)
     let record o pat =
       List.iter (fun (n, sp) ->
         let o = if Typecheck.pattern_binder_is_copy sp = Some true then [] else o in
-        Hashtbl.replace local_origins n o)
+        bind_local n o)
         (pat_binders_sp pat)
     in
     match Option.map peel scrut, pat with
@@ -495,7 +545,7 @@ let compute_ret_borrow_params (lookup : string -> int list option)
   (* [walk_tail] visits an expression in *return/tail* position: its value, if
      a ref-source, is a return origin, and so are the tails of any [if]/[match]/
      block it resolves to.  [walk_expr] visits a non-tail expression: it only
-     harvests explicit [return]s and threads [let]-bindings into [local_origins].
+     harvests explicit [return]s and threads [let]-bindings into the current scope.
      Splitting the two is what lets a borrow returned via a bare [match]/[if]
      arm tail (e.g. `match k { _ => &x }`) register as an origin. *)
   let rec walk_tail (e : expr) : unit =
@@ -506,8 +556,10 @@ let compute_ret_borrow_params (lookup : string -> int list option)
     | ExprReturn None -> ()
     | ExprLet lb ->
       walk_expr lb.el_value;
-      record_let lb.el_pat lb.el_value;
-      (match lb.el_body with Some b -> walk_tail b | None -> ())
+      (* a [let] with a body binds for the body only *)
+      (match lb.el_body with
+       | Some b -> scoped (fun () -> record_let lb.el_pat lb.el_value; walk_tail b)
+       | None -> record_let lb.el_pat lb.el_value)
     | ExprBlock blk -> walk_block_tail blk
     | ExprIf ei ->
       walk_expr ei.ei_cond; walk_tail ei.ei_then;
@@ -549,8 +601,10 @@ let compute_ret_borrow_params (lookup : string -> int list option)
     | ExprReturn None -> ()
     | ExprLet lb ->
       walk_expr lb.el_value;
-      record_let lb.el_pat lb.el_value;
-      (match lb.el_body with Some b -> walk_expr b | None -> ())
+      (* a [let] with a body binds for the body only *)
+      (match lb.el_body with
+       | Some b -> scoped (fun () -> record_let lb.el_pat lb.el_value; walk_expr b)
+       | None -> record_let lb.el_pat lb.el_value)
     | ExprBlock blk -> walk_block blk
     | ExprIf ei ->
       walk_expr ei.ei_cond; walk_expr ei.ei_then;
@@ -604,18 +658,14 @@ let compute_ret_borrow_params (lookup : string -> int list option)
          summarises {x,y} not the stale {y}, closing the reassigned-local
          false negative.  #554 round-3. *)
       (match peel l with
-       | ExprVar id ->
-         let prior =
-           match Hashtbl.find_opt local_origins id.name with Some x -> x | None -> []
-         in
-         Hashtbl.replace local_origins id.name
-           (List.sort_uniq compare (prior @ origins_of_ref_source r))
+       | ExprVar id -> assign_local id.name (origins_of_ref_source r)
        | _ -> ())
-    | StmtWhile (c, b) -> walk_expr c; walk_block b
+    | StmtWhile (c, b) -> to_fixpoint (fun () -> walk_expr c; walk_block b)
     | StmtFor (p, it, b) ->
       (* loop binders borrow what the iterated value borrows *)
       walk_expr it;
-      scoped (fun () -> bind_pattern (Some it) p; walk_block b)
+      to_fixpoint (fun () ->
+        scoped (fun () -> bind_pattern (Some it) p; walk_block b))
   and walk_block (blk : block) : unit =
     (* non-tail block: only explicit returns inside it reach the fn return *)
     scoped (fun () ->
@@ -1504,6 +1554,74 @@ let shared_loan_at (state : state) (place : place) : borrow option =
   | Some l when l.b_kind = Shared -> Some l
   | _ -> None
 
+(** The places a value is made of, each with whether its occurrence is Copy
+    (#924). A block, [if], [let] or [match] passes its value through, so a
+    site that borrows the value borrows these places, and a site that takes
+    it takes them: `sid({ q })` borrows [q] as `sid(q)` does, and
+    `let t = { q }` moves [q] as `let t = q` does.
+
+    A place rooted at a name the expression binds itself is not a leaf: a
+    block's or [let]'s own binding is gone when the value leaves it. A
+    [match] binder stands for what it destructures (an element of a tuple
+    scrutinee under a tuple pattern of its length, else the scrutinee), with
+    the binder's own Copy status; a binder of a fresh value (a catch arm, an
+    effect operation's arguments) is nothing. An aggregate, a call, a
+    closure, a reference and a fresh value give no leaves: an aggregate took
+    its elements when it was built, and the other forms carry their borrows
+    by their own rules. *)
+let value_leaves (e : expr) : (expr * bool option) list =
+  let rec peel = function ExprSpan (x, _) -> peel x | x -> x in
+  let rec root = function
+    | ExprSpan (x, _) -> root x
+    | ExprVar id -> Some id.name
+    | ExprField (b, _) | ExprIndex (b, _) | ExprTupleIndex (b, _) -> root b
+    | _ -> None
+  in
+  let leaf_copy e =
+    match e with
+    | ExprVar { span; _ } | ExprField (_, { span; _ }) ->
+      (match Typecheck.occurrence_is_copy span with
+       | Some c -> Some c
+       | None -> projection_is_copy e)
+    | _ -> projection_is_copy e
+  in
+  let names_of p = List.map fst (pat_binders_sp p) in
+  let not_bound names (l, _) =
+    match root l with Some n -> not (List.mem n names) | None -> true
+  in
+  let rec sources scrut pat =
+    match Option.map peel scrut, pat with
+    | Some (ExprTuple es), PatTuple ps when List.length es = List.length ps ->
+      List.concat (List.map2 (fun e p -> sources (Some e) p) es ps)
+    | s, _ -> List.map (fun n -> (n, s)) (names_of pat)
+  in
+  let rec go e =
+    match value_shape e with
+    | VPath -> [ (e, leaf_copy e) ]
+    | VVia xs -> List.concat_map go xs
+    | VBlock b ->
+      let bound =
+        List.concat_map (function StmtLet sl -> names_of sl.sl_pat | _ -> [])
+          b.blk_stmts
+      in
+      (match b.blk_expr with
+       | Some x -> List.filter (not_bound bound) (go x)
+       | None -> [])
+    | VLet (p, _, body) -> List.filter (not_bound (names_of p)) (go body)
+    | VArms alts ->
+      List.concat_map (fun (scrut, pat, body) ->
+        let srcs = sources scrut pat in
+        List.concat_map (fun ((l, copy) as leaf) ->
+          match Option.bind (root l) (fun n -> List.assoc_opt n srcs) with
+          | None -> [ leaf ]
+          | Some _ when copy = Some true -> []
+          | Some (Some s) -> List.map (fun (sl, _) -> (sl, copy)) (go s)
+          | Some None -> [])
+          (go body)) alts
+    | VAgg _ | VCall _ | VLambda _ | VRef _ | VFresh -> []
+  in
+  go e
+
 (** Option A: move [e] if it is a variable or a field projection of a
     non-Copy type (per the type checker's per-occurrence types). Used where a
     value is taken: a consuming by-value argument, an aggregate element, a
@@ -1514,9 +1632,23 @@ let shared_loan_at (state : state) (place : place) : borrow option =
     element, or a field under one of those) records no move, so taking one
     from an owned value is unchanged and unchecked. Taking one from behind
     a shared loan is [CannotMoveOutOfBorrow]: the caller keeps the value. *)
-let move_if_non_copy (state : state) (symbols : Symbol.t) (e : expr) : unit result =
+let rec move_if_non_copy (state : state) (symbols : Symbol.t) (e : expr) : unit result =
   let rec peel = function ExprSpan (x, _) -> peel x | x -> x in
   let pe = peel e in
+  match value_shape pe with
+  | VPath -> move_path_if_non_copy state symbols pe
+  | _ ->
+    (* #924: a value built by a block, [if], [let] or [match] is the places it
+       is made of, so taking it takes each of them (`let t = { q }` moves
+       [q], as `let t = q` does). An aggregate or a call took its parts when
+       it was built. *)
+    List.fold_left (fun acc (leaf, copy) ->
+      let* () = acc in
+      if copy = Some false then move_if_non_copy state symbols leaf else Ok ())
+      (Ok ()) (value_leaves pe)
+
+and move_path_if_non_copy (state : state) (symbols : Symbol.t) (pe : expr) : unit result =
+  let e = pe in
   let copy, span =
     match pe with
     | ExprVar id -> (Typecheck.occurrence_is_copy id.span, Some id.span)
@@ -1572,7 +1704,7 @@ let rec check_binder_escape (state : state) (symbols : Symbol.t) (e : expr)
            | None -> Ok ())
         | _ -> Ok ())
      | _ -> Ok ())
-  | VVia xs -> all xs
+  | VVia xs | VAgg xs -> all xs
   | VBlock b -> (match b.blk_expr with Some x -> go x | None -> Ok ())
   | VLet (_, _, body) -> go body
   | VArms alts -> all (List.map (fun (_, _, body) -> body) alts)
@@ -2037,28 +2169,35 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
                (match shared_loan_at state place with
                 | Some loan -> Error (CannotMoveOutOfBorrow (place, loan))
                 | None -> Ok (esc, tmp))
-             | _ -> Ok (esc, tmp))
+             | _ ->
+               (* a block, [if] or [match] value moves its leaves (#924) *)
+               let* () = move_if_non_copy state symbols arg in
+               Ok (esc, tmp))
           end
-        | Some Ref ->
-          (* Borrowed parameter - shared borrow; escaping iff returned *)
-          begin match projection_place symbols arg with
-          | Some place ->
-            let span = expr_span arg in
-            let* b = record_borrow state place Shared span in
+        | Some ((Ref | Mut) as own) ->
+          (* A borrowed parameter takes a shared ([ref]) or exclusive ([mut])
+             borrow of the argument, escaping iff returned. An argument that
+             is not a place (a block, [if] or [match]) borrows the places its
+             value is made of (#924): `sid({ q })` borrows [q] as `sid(q)`
+             does. A leaf the value moved (a by-value match binder of an
+             owned scrutinee) is a temporary and borrows nothing. *)
+          let kind = if own = Ref then Shared else Exclusive in
+          let places =
+            match projection_place symbols arg with
+            | Some place -> [ (place, expr_span arg) ]
+            | None ->
+              List.fold_left (fun acc (leaf, copy) ->
+                match copy, projection_place symbols leaf with
+                | Some true, _ | _, None -> acc
+                | _, Some p when List.mem_assoc p acc || is_moved state p -> acc
+                | _, Some p -> acc @ [ (p, expr_span leaf) ])
+                [] (value_leaves arg)
+          in
+          List.fold_left (fun acc (place, span) ->
+            let* (esc, tmp) = acc in
+            let* b = record_borrow state place kind span in
             if List.mem i ret_origins then Ok (b :: esc, tmp)
-            else Ok (esc, b :: tmp)
-          | None -> Ok (esc, tmp)
-          end
-        | Some Mut ->
-          (* Mutable borrow - exclusive borrow; escaping iff returned *)
-          begin match projection_place symbols arg with
-          | Some place ->
-            let span = expr_span arg in
-            let* b = record_borrow state place Exclusive span in
-            if List.mem i ret_origins then Ok (b :: esc, tmp)
-            else Ok (esc, b :: tmp)
-          | None -> Ok (esc, tmp)
-          end
+            else Ok (esc, b :: tmp)) (Ok (esc, tmp)) places
         | None ->
           (* Option A (#880): a by-value parameter that the callee may
              consume ([fn_param_consumes]) takes the argument, so a non-Copy
@@ -2305,12 +2444,34 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
        binders a value with no loan behind it, so a borrowed binder in it
        would become owned: the borrowed-value walk rejects that, as at any
        consuming site. A place scrutinee keeps its loan instead (below). *)
+    (* #924: a scrutinee that is not a place but whose value is one place
+       (`match { q } { .. }`) is matched as that place, so its binders move
+       or borrow it as `match q` would. A scrutinee made of several places
+       (`match if c { q } else { w }`) takes each of them, as any consuming
+       site does: conservative, since a borrowing arm would not need to. *)
+    let effective_scrutinee e =
+      match projection_place symbols e with
+      | Some _ -> e
+      | None ->
+        let leaves =
+          List.filter_map (fun (leaf, copy) ->
+            if copy = Some true then None
+            else Option.map (fun p -> (p, leaf)) (projection_place symbols leaf))
+            (value_leaves e)
+        in
+        (match List.sort_uniq compare (List.map fst leaves) with
+         | [ _ ] -> snd (List.hd leaves)
+         | _ -> e)
+    in
     let* () =
       let rec peel = function ExprSpan (x, _) -> peel x | x -> x in
       let check_non_place e =
-        match projection_place symbols e with
+        let eff = effective_scrutinee e in
+        match projection_place symbols eff with
         | Some _ -> Ok ()
-        | None -> check_binder_escape state symbols e
+        | None ->
+          let* () = check_binder_escape state symbols e in
+          move_if_non_copy state symbols e
       in
       match peel em.em_scrutinee with
       | ExprTuple es ->
@@ -2356,7 +2517,7 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
     let arm_binders arm =
       let rec peel = function ExprSpan (x, _) -> peel x | x -> x in
       let of_scrut e p =
-        let place = projection_place symbols e in
+        let place = projection_place symbols (effective_scrutinee e) in
         let loan = shared_loan_of place in
         List.map (fun (n, sp, m) -> (n, sp, m, place, loan)) (pat_binders_moded p)
       in
@@ -2892,7 +3053,9 @@ and check_stmt (ctx : context) (state : state) (symbols : Symbol.t) (stmt : stmt
       | ExprIndex _ | ExprTupleIndex _ ->
         (* a non-Copy element or component behind a shared loan *)
         move_if_non_copy state symbols sl.sl_value
-      | _ -> Ok ()
+      | _ ->
+        (* a block, [if] or [match] value moves its leaves (#924) *)
+        move_if_non_copy state symbols sl.sl_value
     in
     (* Borrow-graph: bind the let symbol to the borrow if RHS is a ref;
        and record the symbol as block-local for outlives validation. *)
@@ -3017,7 +3180,7 @@ and check_stmt (ctx : context) (state : state) (symbols : Symbol.t) (stmt : stmt
                | Some (PlaceVar _ as p) -> record_move state p id.span
                | _ -> Ok ())
             | ExprField _ | ExprIndex _ | ExprTupleIndex _ -> move_if_non_copy state symbols rhs
-            | _ -> Ok ()
+            | _ -> move_if_non_copy state symbols rhs (* #924: a value form's leaves *)
           in
           if is_whole_place_write then
             state.moved <-
@@ -3113,8 +3276,17 @@ and check_stmt (ctx : context) (state : state) (symbols : Symbol.t) (stmt : stmt
     let loans_at_entry = state.param_loans in
     let binders_at_entry = state.borrowed_binders in
     let scoped_at_entry = state.scoped_binders in
-    (match projection_place symbols iter with
-     | Some src ->
+    (* An iterator that is not a place (`for x in { xs }`) iterates the
+       places its value is made of (#924), so their loans pass on too. *)
+    let sources =
+      match projection_place symbols iter with
+      | Some src -> [ src ]
+      | None ->
+        List.filter_map (fun (leaf, copy) ->
+          if copy = Some true then None else projection_place symbols leaf)
+          (value_leaves iter)
+    in
+    List.iter (fun src ->
        (match shared_loan_at state src with
         | Some loan ->
           let src_in l = match root_var src with
@@ -3130,8 +3302,7 @@ and check_stmt (ctx : context) (state : state) (symbols : Symbol.t) (stmt : stmt
               if is_scoped then
                 state.scoped_binders <- sym.Symbol.sym_id :: state.scoped_binders
             | None -> ()) (pat_binders_sp pat)
-        | None -> ())
-     | None -> ());
+        | None -> ())) sources;
     let* () = check_block ctx state symbols body in
     (* The loop pattern is bound afresh on every iteration, so a move of a
        pattern variable in iteration 1 does not make it moved in iteration 2
