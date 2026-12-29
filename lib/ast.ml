@@ -511,6 +511,11 @@ type program = {
   prog_module : module_path option;
   prog_imports : import_decl list;
   prog_decls : top_level list;
+  prog_typed_div : bool;
+    (** #478: set by {!Typecheck.elaborate_division}. When true, every
+        Float `/` is an [ExprFloatBinary] and every [ExprBinary] `/` is an
+        Int division. A parsed program starts false, and a backend whose
+        target divides in floating point refuses to lower a `/` in it. *)
 }
 [@@deriving show, eq]
 
@@ -540,7 +545,8 @@ let rec expr_contains_return (e : expr) : bool =
   | ExprLet { el_value; el_body; _ } ->
     expr_contains_return el_value
     || (match el_body with Some e -> expr_contains_return e | None -> false)
-  | ExprBinary (a, _, b) -> expr_contains_return a || expr_contains_return b
+  | ExprBinary (a, _, b) | ExprFloatBinary (a, _, b) ->
+    expr_contains_return a || expr_contains_return b
   | ExprUnary (_, x) -> expr_contains_return x
   | ExprApp (f, args) ->
     expr_contains_return f || List.exists expr_contains_return args

@@ -646,7 +646,16 @@ let compile_file face json wasm_gc vscode_ext vscode_adapter vscode_no_lc
                own module-system implementation. The Wasm and Wasm-GC paths
                use the original [prog] because they handle imports natively
                via Codegen.gen_imports / the import section. *)
-            let flat_prog = Affinescript.Module_loader.flatten_imports loader prog in
+            (* #478: the JS-family targets divide in floating point, so they
+               get the program with its Float divisions marked; every other
+               `/` is then an Int division they truncate. *)
+            let divides_in_float =
+              userscript || bun_esm || Filename.check_suffix output ".js" in
+            let flat_prog =
+              Affinescript.Module_loader.flatten_imports loader
+                (if divides_in_float
+                 then Affinescript.Typecheck.elaborate_division prog
+                 else prog) in
             let is_bun = bun_esm || Filename.check_suffix output ".bun.js" in
             let is_julia = Filename.check_suffix output ".jl" in
             let is_js = (not is_bun) && Filename.check_suffix output ".js" in
@@ -911,7 +920,16 @@ let compile_file face json wasm_gc vscode_ext vscode_adapter vscode_no_lc
             (* See JSON-path notes above for the [flat_prog] rationale: inline
                cross-module imports for backends that don't have native
                module-system support. Wasm/Wasm-GC keep the original [prog]. *)
-            let flat_prog = Affinescript.Module_loader.flatten_imports loader prog in
+            (* #478: the JS-family targets divide in floating point, so they
+               get the program with its Float divisions marked; every other
+               `/` is then an Int division they truncate. *)
+            let divides_in_float =
+              userscript || bun_esm || Filename.check_suffix output ".js" in
+            let flat_prog =
+              Affinescript.Module_loader.flatten_imports loader
+                (if divides_in_float
+                 then Affinescript.Typecheck.elaborate_division prog
+                 else prog) in
             let is_bun = bun_esm || Filename.check_suffix output ".bun.js" in
             let is_julia = Filename.check_suffix output ".jl" in
             let is_js = (not is_bun) && Filename.check_suffix output ".js" in

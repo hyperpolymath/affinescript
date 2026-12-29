@@ -147,7 +147,8 @@ let rec effect_union_of_list = function
 
 program:
   | module_decl = module_decl? imports = list(import_decl) decls = list(top_level) EOF
-    { { prog_module = module_decl; prog_imports = imports; prog_decls = decls } }
+    { { prog_module = module_decl; prog_imports = imports; prog_decls = decls;
+        prog_typed_div = false } }
 
 module_decl:
   | MODULE path = module_path SEMICOLON { path }

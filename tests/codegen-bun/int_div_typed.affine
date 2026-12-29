@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: MPL-2.0
+// #478: Int division truncates wherever its operands come from, because the
+// type checker, not the shape of the code, says which divisions are Int.
+// Each Int case below is one the old syntactic classifier could not prove,
+// so Bun gave a fraction. Float division stays Float.
+use prelude::{Some, None};
+use int_div_typed_lib::{lib_half, lib_ratio};
+
+struct P { x: Int, y: Int }
+struct Q { x: Float }
+enum Box { B(Int) }
+
+fn apply(f: fn(Int) -> Int, n: Int) -> Int { f(n) }
+
+// Counts its calls in c[0] and returns index 0.
+fn bump(mut c: [Int]) -> Int { c[0] = c[0] + 1; 0 }
+
+pub fn field() -> Int { let p: P = #{ x: 7, y: 2 }; p.x / p.y }
+pub fn binder() -> Int { match B(7) { B(n) => n / 2 } }
+pub fn tuple() -> Int { let t = (7, 2); t.0 / t.1 }
+pub fn lambda() -> Int { apply(fn(n: Int) => n / 2, 9) }
+pub fn toward_zero() -> Int { match Some(0 - 9) { Some(n) => n / 2, None => 0 } }
+pub fn float_field() -> Float { let q: Q = #{ x: 7.0 }; q.x / 2.0 }
+pub fn imported_int() -> Int { lib_half(9) }
+pub fn imported_float() -> Float { lib_ratio(7.0, 2.0) }
+pub fn compound_int() -> Int { let mut n = 9; n /= 2; n }
+pub fn compound_float() -> Float { let mut x = 9.0; x /= 2.0; x }
+pub fn compound_index() -> Int { let mut xs = [9, 8]; xs[0] /= 2; xs[0] }
+// The place's index has an effect: it must run once, before the division.
+pub fn compound_once() -> Int {
+  let mut c = [0];
+  let mut xs = [9, 8];
+  xs[bump(c)] /= 2;
+  xs[0] * 10 + c[0]
+}
+pub fn compound_once_float() -> Float {
+  let mut c = [0];
+  let mut ys = [9.0];
+  ys[bump(c)] /= 2.0;
+  ys[0] + float(c[0])
+}

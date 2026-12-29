@@ -128,5 +128,5 @@
              eod_ret_ty = (Some (Ast.TyTuple [])) }
            ]
          })
-    ]
-  }
+    ];
+  prog_typed_div = false }

@@ -27,6 +27,9 @@ type load_error =
 type flatten_error =
   | ImportCollision of string * string list * string list
       (** One flattened name, carried by two different modules' declarations. *)
+  | UncheckedDivision of string list
+      (** A module with no division-elaborated program, flattened into a
+          program whose divisions are typed (#478). *)
   | MutableAlias of string * string * string list
       (** A mutable module binding, the alias it was imported under, and its
           module. An alias is a second declaration, so it would be a second,
@@ -50,6 +53,9 @@ type loaded_module = {
   mod_path : string list;  (** Module path (e.g., ["Math", "Geometry"]) *)
   mod_program : program;  (** Parsed AST *)
   mod_file : string;  (** Source file path *)
+  mutable mod_typed_div : program option;
+    (** #478: [mod_program] as {!Typecheck.elaborate_division} leaves it
+        after the module's own check; [None] until it is checked. *)
 }
 
 (** Module loader state *)
@@ -324,6 +330,7 @@ let rec load_module (loader : t) (mod_path : string list) : (loaded_module, load
             mod_path;
             mod_program = prog;
             mod_file = file_path;
+            mod_typed_div = None;
           } in
 
           (* Cache the loaded module *)
@@ -427,6 +434,10 @@ let flatten_error_message = function
       name
       (match a with [] -> "the root module" | a -> String.concat "::" a)
       (match b with [] -> "the root module" | b -> String.concat "::" b)
+  | UncheckedDivision m ->
+    Printf.sprintf
+      "cannot flatten imports: module %s has not been type-checked, so its \
+       Float and Int divisions are not told apart" (String.concat "::" m)
   | MutableAlias (name, alias, m) ->
     Printf.sprintf
       "cannot import the mutable binding `%s` from %s as `%s`: an alias would \
@@ -654,20 +665,25 @@ let merge (entries : entry list) : entry list =
     of everything it imports (transitively, dependencies first), then its
     own.  [cache] memoises per module for one flattening; [visiting] stops
     an import cycle, whose modules the outer frames carry. *)
-let rec flatten_module cache visiting (loader : t) (mod_path : string list)
-    : entry list =
+let rec flatten_module ~typed cache visiting (loader : t)
+    (mod_path : string list) : entry list =
   match Hashtbl.find_opt cache mod_path with
   | Some es -> es
   | None ->
     (match Hashtbl.find_opt loader.loaded mod_path with
      | None -> []
      | Some lm ->
-       let prog = lm.mod_program in
+       let prog =
+         if not typed then lm.mod_program
+         else match lm.mod_typed_div with
+           | Some p -> p
+           | None -> raise (Flatten_error (UncheckedDivision mod_path))
+       in
        if List.mem mod_path visiting then qualify_module loader mod_path prog
        else begin
          let deps =
            List.concat_map (fun imp ->
-               flatten_module cache (mod_path :: visiting) loader
+               flatten_module ~typed cache (mod_path :: visiting) loader
                  (import_path imp))
              prog.prog_imports
          in
@@ -735,7 +751,8 @@ let flatten_imports (loader : t) (prog : program) : program =
   let pool =
     merge
       (List.concat_map (fun imp ->
-           flatten_module cache visiting loader (import_path imp))
+           flatten_module ~typed:prog.prog_typed_div cache visiting loader
+             (import_path imp))
           prog.prog_imports)
   in
   let local = List.filter_map value_name prog.prog_decls in
