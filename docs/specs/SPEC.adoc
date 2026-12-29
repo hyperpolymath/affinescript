@@ -116,11 +116,25 @@ with its visibility, while its constructors stay private to the declaring
 module. Other modules can name the type and pass, return and store its
 values, but cannot build one or open one: its constructors cannot be imported,
 reached by a glob or a qualified path, written as `T::C`, or used in a pattern.
-The type itself is not yet sealed: types are identified by bare name, so a
-client that declares its own type of the same name can still forge a value.
-Module signatures (#929) will close this. Only the module's
-own functions can, so an invariant they keep holds for every value of the type.
-`opaque` applies only to enums; on a struct or an alias it does not parse.
+Only the module's own functions can, so an invariant they keep holds for every
+value of the type. `opaque` applies only to enums; on a struct or an alias it
+does not parse.
+
+*Type identity* (#929). A nominal type (an enum or an extern type) declared in
+a module is identified by its module path: `T` declared in module `abs` is
+`abs::T`. Two modules' types of the same name are different types, and a type
+declared elsewhere, such as a client's own `enum T`, is never `abs::T`, so it
+cannot stand in for it. A module refers to another module's type only by
+importing it; an import list, a glob and an aliased import (`use abs::{ T as
+U }`) all name the same `abs::T`. The root program and the prelude keep bare
+names (`Option`, `Result`). A root type that takes a builtin-owned name
+(`Array`, `Unit`, `Cmd`) is a different type from the builtin; the keyword
+types (`Int`, `String`, `ScalarText`, ...) cannot be declared at all.
+
+A module's signature is what its `pub` declarations say. `pub enum`, `pub type`
+(an alias) and `pub struct` export their definitions: an imported alias is
+equal to what it names, and an imported struct is its record type. `pub
+opaque` exports the type alone, so it is abstract outside the module.
 
 Struct fields are structural: any record with the same fields already has the
 struct's type, so field visibility cannot be enforced and `pub` on a field has
