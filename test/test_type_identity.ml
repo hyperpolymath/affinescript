@@ -44,7 +44,10 @@ let abs_module =
 let abs2_module =
   "module abs2;\n\
    pub enum Mode { On, Off }\n\
-   pub fn mode2() -> Mode { On }\n"
+   pub fn mode2() -> Mode { On }\n\
+   pub enum T { V }\n\
+   pub enum Shadow<T> { S(T) }\n\
+   pub fn make_t() -> T { V }\n"
 
 type outcome = Passed | Parse_failed | Resolve_failed of string | Type_failed of string
 
@@ -188,4 +191,8 @@ let tests = [
        "enum Colour { Red, Green }\n\
         pub fn f(c: Colour) -> Int { match c { Red => 1, Green => 2 } }\n\
         pub fn main() -> Int { f(Green) }");
+  Alcotest.test_case "an enum parameter named like a declared type keeps its identity" `Quick
+    (passes "shadowed param"
+       "use abs2::{ T, V, make_t };\n\
+        pub fn main() -> Int { match make_t() { V => 1 } }");
 ]

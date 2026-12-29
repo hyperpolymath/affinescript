@@ -2820,6 +2820,11 @@ let register_type_decl (ctx : context) (td : type_decl) : unit result =
       in
       if param_names <> [] then
         Hashtbl.replace ctx.type_arity id (List.length param_names);
+      (* A parameter may share its name with a declared type (`enum T` and
+         `enum Box<T>`); restore that binding afterwards, as function
+         generics do, so the type keeps its identity (#929). *)
+      let saved_params =
+        List.map (fun n -> (n, Hashtbl.find_opt ctx.type_env n)) param_names in
       enter_level ctx;
       let param_tvs = List.map (fun n ->
         let tv = fresh_tyvar ctx.level in
@@ -2846,7 +2851,9 @@ let register_type_decl (ctx : context) (td : type_decl) : unit result =
            List.map (lower_type_expr ctx) vd.vd_fields) variants);
       exit_level ctx;
       (* Don't let this decl's param names leak into sibling type decls. *)
-      List.iter (fun n -> Hashtbl.remove ctx.type_env n) param_names;
+      List.iter (fun (n, old) -> match old with
+        | Some t -> Hashtbl.replace ctx.type_env n t
+        | None -> Hashtbl.remove ctx.type_env n) saved_params;
       List.iter (fun (name, ctor_ty) ->
         let sc = match param_names with
           | [] -> { sc_tyvars = []; sc_effvars = []; sc_rowvars = []; sc_body = ctor_ty }
