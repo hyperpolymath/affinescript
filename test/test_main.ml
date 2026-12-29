@@ -56,6 +56,7 @@ let () =
       ("borrowing match: ref / own binding modes", Test_borrowing_match.tests);
       ("opaque types: hidden constructors (#927)", Test_opaque_types.tests);
       ("type identity by module path (#929)", Test_type_identity.tests);
+      ("stdlib json is JCS on the interpreter", Test_json_jcs.tests);
       ("Unicode strings / UTF-8 octets, cross-backend", Test_unicode_octets.tests);
       ("V1 reference surface withdrawn (ADR-028 option E, #553)", Test_v1_surface.tests);
       ("Extern ref-parameter contract (assumed, #884 p03)", Test_extern_ref_contract.tests);
