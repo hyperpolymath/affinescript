@@ -3160,8 +3160,11 @@ let check_program ?(import_types : (string, scheme) Hashtbl.t option)
       match type_of_def_key name with
       | Some ty_name ->
         (* An imported type's definition. Local declarations, registered in
-           the forward pass below, replace it. *)
-        Hashtbl.replace ctx.type_env ty_name sc.sc_body
+           the forward pass below, replace it. It is kept among this
+           module's definitions too, so a module importing a type from
+           here names the same type (#929). *)
+        Hashtbl.replace ctx.type_env ty_name sc.sc_body;
+        Hashtbl.replace ctx.name_types name sc
       | None ->
         if name_of_arity_key name <> None then
           Hashtbl.replace ctx.name_types name sc  (* re-exported as is *)

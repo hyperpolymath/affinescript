@@ -43,6 +43,8 @@ let abs_module =
 (* A second module with a type of the same name as one in [abs]. *)
 let abs2_module =
   "module abs2;\n\
+   use abs::{ Box, MkBox };\n\
+   pub fn box1() -> Box<Int> { MkBox(1) }\n\
    pub enum Mode { On, Off }\n\
    pub fn mode2() -> Mode { On }\n\
    pub enum T { V }\n\
@@ -195,4 +197,9 @@ let tests = [
     (passes "shadowed param"
        "use abs2::{ T, V, make_t };\n\
         pub fn main() -> Int { match make_t() { V => 1 } }");
+  Alcotest.test_case "a type passed on by an importing module keeps its identity" `Quick
+    (passes "re-exported"
+       "use abs2::{ Box, box1 };\n\
+        use abs::{ unbox };\n\
+        pub fn main() -> Int { let b: Box<Int> = box1(); unbox(b) }");
 ]

@@ -695,7 +695,7 @@ that a module uses without declaring or importing it stays bare (stdlib
 `effects` uses `Ref`, `io` uses `Any`, `result` an undeclared `E`); nothing
 outside those modules can produce such a value today.
 | `fixed`
-| `test/test_type_identity.ml` (16 cases; with `type_identity` returning the
+| `test/test_type_identity.ml` (17 cases; with `type_identity` returning the
 bare name the 7 forging cases are accepted)
 
 |===
