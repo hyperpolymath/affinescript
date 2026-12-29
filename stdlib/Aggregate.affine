@@ -37,6 +37,10 @@
 
 module Aggregate;
 
+// The handle type these aggregators take is Sqlite's own (#929: a type is
+// named by its module, so an unimported `Db` is a different type).
+use Sqlite::{ Db };
+
 // ── Scalar aggregators (single-row result) ─────────────────────────
 //
 // Each extern runs a SQL returning exactly one row with the aggregate

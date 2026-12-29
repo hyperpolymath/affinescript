@@ -4,8 +4,8 @@
 // Freshness stamp — a real main-ancestor commit (survives squash-merge); advance
 // it (and --reseal) in any change that touches a soundness path. See "Keeping
 // this honest" and tools/check-soundness-ledger.sh (property 4).
-:ground-truth-sha: d65258c
-:ground-truth-date: 2026-12-28
+:ground-truth-sha: 500caba
+:ground-truth-date: 2026-12-29
 :stamp-verified-by: tools/check-soundness-ledger.sh
 :toc: macro
 :toclevels: 2
@@ -659,20 +659,44 @@ an import of `Mode` alone, or under an alias. Imports copy only the
 constructors that their own enum makes public (`Typecheck.export_key`), so a
 public enum sharing a constructor name with an opaque one does not expose it. Checking all
 595 `.affine` files in the repository gives the same result as on `main`,
-except the new fixture. Residuals:
-*open:* types are identified by bare name, so a client that declares its own
-`enum Nat2 { MkNat(Int) }` gets values the imported `abs::Nat2` functions accept
-(this predates #927 and applies to every enum). The owner ruled (2026-12-29)
-that it closes through ML-style module signatures with a generative,
-module-qualified type identity, `opaque` becoming sugar for sealing (#929).
-Also:
-`pub` on a struct field is still accepted by `check` and has no effect (lint
-`L005` warns); and the Bun and JS backends still export an opaque type's
-constructors from the emitted module, so host JavaScript can build one. That is
-the FFI boundary, outside the type system.
-| `partial`
+except the new fixture. The last route, a client declaring its own
+`enum Nat2 { MkNat(Int) }` whose values the imported `abs::Nat2` functions
+accepted (types were identified by bare name), is closed by #929 below. Outside
+the type system, at the host boundary: the Bun and JS backends still export an
+opaque type's constructors from the emitted module, so host JavaScript can build
+one, and a client `extern fn` may declare any return type (the extern contract
+is part of the trusted base). `pub` on a struct field is accepted and has no
+effect (lint `L005` warns); it hides nothing, and the spec says so.
+| `fixed`
 | `test/test_opaque_types.ml` (30 cases; with `ctor_vis` returning `td_vis`
 the 11 escape cases are accepted) and `tests/codegen/opaque_enum.affine`
+
+| #929
+| A nominal type (an enum or an extern type) was identified by its bare name, so
+types of the same name unified across modules. A client could forge a value of
+another module's type by declaring a look-alike: `enum Nat2 { MkNat(Int) }`
+passed to the imported `abs::get` was accepted, and so was a client's own
+`extern type Handle` where `abs` wanted its `Handle`. A root program could
+stand in for a builtin the same way: `enum Array<T> { Fake(Int) }` let an `Int`
+be indexed as an array, `enum Unit { Fake(String) }` built a `Unit` from a
+`String`, and `enum Cmd<M>` took the place of the linear builtin `Cmd`. Now a
+type declared in a module is `path::T` (`Typecheck.type_identity`), bound before
+any declaration is lowered, so a forward reference names the same type. The root
+program and the prelude keep bare names; a root type taking a builtin-owned name
+gets the `<root>` path. Constructor entries, arities and the structural-Copy
+tables are keyed by identity, so `T::C`, patterns and imports under an alias or
+a glob name the same type. A glob import now carries the type's definition, as
+an import list already did. Four stdlib modules and two examples had named a
+type they never imported (`Aggregate` and `Transaction` used `Db`, `PixiSound`
+used `Json`, the VS Code extension `ExtensionContext`, the wasm-exports demo
+`WasmValue`); each now imports it. With those imports, checking all 595
+`.affine` files gives the same result as on `main`. Not covered: a type name
+that a module uses without declaring or importing it stays bare (stdlib
+`effects` uses `Ref`, `io` uses `Any`, `result` an undeclared `E`); nothing
+outside those modules can produce such a value today.
+| `fixed`
+| `test/test_type_identity.ml` (17 cases; with `type_identity` returning the
+bare name the 7 forging cases are accepted)
 
 |===
 
@@ -706,15 +730,15 @@ and an index right-hand side.
 * *Move out of a borrowed parameter* (#888, `partial`) — an extern `ref`
 parameter and the match forms named in row #880 are not covered. (A `ref`
 parameter passed by value to a consumer is closed by option A.)
-* *Abstract types* (#927, `partial`) — `pub opaque` hides a type's
-constructors from other AffineScript modules, but it does not yet seal the type:
-a client that declares its own type of the same name can forge a value, because
-types are identified by bare name (closes through module signatures, #929).
-`check` also still accepts `pub` on a struct field (it has no effect; lint `L005` warns), and the Bun and JS
-backends still export the constructors to host JavaScript.
+* *Abstract types at the host boundary* (#927, #929) — inside AffineScript an
+opaque type is sealed: only its module can build or open one, and a type
+declared elsewhere cannot stand in for it. Host JavaScript can still build one,
+because the Bun and JS backends export the constructors, and a client
+`extern fn` may claim to return one; both are the trusted base, not the type
+system.
 
 If you are deciding whether AffineScript is "sound enough" for a use, the
-interpreter non-tail resume row and the #880, #888 and #927 residuals above
+interpreter non-tail resume row and the #880 and #888 residuals above
 are the remaining residuals in this table, and the metatheory caveat below applies to them.
 
 === Pinned-residual discipline

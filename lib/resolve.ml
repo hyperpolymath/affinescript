@@ -636,8 +636,9 @@ let import_type_def ~dest_name_types ~source_name_types
     constructors are never copied, even when a public enum in the same
     module has a constructor of the same name.
     - A type [T] imported as [b] brings each exported constructor [c] under
-      `variant_key b c` (for `b::c`) and `variant_key T c` (patterns are
-      resolved against the scrutinee's type, which keeps the name [T]).
+      `variant_key id c`, where [id] is [T]'s identity (#929): patterns are
+      resolved against the scrutinee's type, and `b::c` through [b]'s
+      binding in the type environment, and both name [id].
     - A constructor [c] imported as [b] brings `variant_key t c` for its
       type [t], and `ctor_key b`. *)
 let import_ctor_entries ~dest_name_types ~source_name_types
@@ -650,8 +651,11 @@ let import_ctor_entries ~dest_name_types ~source_name_types
       let kl = String.length key in
       if kl > epl && String.sub key 0 epl = ep then
         let rest = String.sub key epl (kl - epl) in
-        match String.index_opt rest ':' with
-        | Some i when i + 1 < String.length rest && rest.[i + 1] = ':' ->
+        (* Split at the last `::`: a type identity is itself qualified
+           (`m::T`, #929), and a constructor name never contains `:`. *)
+        match String.rindex_opt rest ':' with
+        | Some j when j >= 1 && rest.[j - 1] = ':' && j + 1 < String.length rest ->
+          let i = j - 1 in
           (String.sub rest 0 i,
            String.sub rest (i + 2) (String.length rest - i - 2), sc) :: acc
         | _ -> acc
@@ -660,12 +664,17 @@ let import_ctor_entries ~dest_name_types ~source_name_types
   let put k sc = Hashtbl.replace dest_name_types k sc in
   match sym.Symbol.sym_kind with
   | Symbol.SKType ->
+    (* Entries are keyed by the type's identity (#929), which the source
+       exported under the type's own name; `b::c` looks [b] up in the type
+       environment, where it names that identity too. *)
     let t = sym.Symbol.sym_name in
+    let id =
+      match Hashtbl.find_opt source_name_types (Typecheck.type_def_key t) with
+      | Some sc ->
+        Option.value (Typecheck.head_tcon sc.Types.sc_body) ~default:t
+      | None -> t in
     List.iter (fun (ty, c, sc) ->
-      if ty = t then begin
-        put (Typecheck.variant_key bound_name c) sc;
-        put (Typecheck.variant_key t c) sc
-      end) exported
+      if ty = id then put (Typecheck.variant_key id c) sc) exported
   | Symbol.SKConstructor ->
     let c = sym.Symbol.sym_name in
     List.iter (fun (ty, c', sc) ->
@@ -790,8 +799,13 @@ let rec resolve_and_typecheck_module
      written into [type_ctx.name_types]; thread them in as [import_types]
      so [check_program]'s fresh context still sees them. (#128 coherence:
      imported modules must check the same way top-level programs do.) *)
+  (* #929: this module's nominal types are named by its path. The prelude
+     keeps bare names, which the builtins (Option, Result) refer to. *)
+  let type_path = match loaded_mod.Module_loader.mod_path with
+    | ["prelude"] -> ""
+    | p -> String.concat "::" p in
   match
-    Typecheck.check_program
+    Typecheck.check_program ~type_path
       ~import_types:type_ctx.Typecheck.name_types symbols prog
   with
   | Ok final_ctx -> Ok (symbols, final_ctx)
@@ -931,11 +945,13 @@ and resolve_imports_with_loader
                             mod_type_ctx.Typecheck.var_types
                             mod_type_ctx.Typecheck.name_types
                             sym);
-                       import_arity_def
+                       (* The definition too, not only the arity: a glob-
+                          imported type must name the source's type identity
+                          (#929), which only its definition carries. *)
+                       import_type_def
                          ~dest_name_types:type_ctx.Typecheck.name_types
                          ~source_name_types:mod_type_ctx.Typecheck.name_types
-                         sym sym.Symbol.sym_name
-;
+                         sym sym.Symbol.sym_name;
                        import_ctor_entries
                          ~dest_name_types:type_ctx.Typecheck.name_types
                          ~source_name_types:mod_type_ctx.Typecheck.name_types

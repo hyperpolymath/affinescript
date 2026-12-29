@@ -55,6 +55,7 @@ let () =
       ("no move through a pattern match (#880/#888)", Test_match_move_888.tests);
       ("borrowing match: ref / own binding modes", Test_borrowing_match.tests);
       ("opaque types: hidden constructors (#927)", Test_opaque_types.tests);
+      ("type identity by module path (#929)", Test_type_identity.tests);
       ("Unicode strings / UTF-8 octets, cross-backend", Test_unicode_octets.tests);
       ("V1 reference surface withdrawn (ADR-028 option E, #553)", Test_v1_surface.tests);
       ("Extern ref-parameter contract (assumed, #884 p03)", Test_extern_ref_contract.tests);

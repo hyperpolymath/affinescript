@@ -13,6 +13,7 @@
 // .ts file in this directory is now blocked by tools/check-no-extension-ts.sh.
 
 use Vscode::{
+  ExtensionContext,
   registerCommand,
   getConfiguration,
   workspaceConfigGetBool,
