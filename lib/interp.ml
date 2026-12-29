@@ -1107,6 +1107,14 @@ let create_initial_env () : env =
       | [VFloat base; VFloat exp] -> Ok (VFloat (Float.pow base exp))
       | _ -> Error (TypeMismatch "pow_float expects (Float, Float)")
     ));
+    (* The type checker binds float : Int -> Float and Bun lowers it to
+       Number(n); the interpreter had no binding, so a call failed with
+       "Unbound variable: float". *)
+    ("float", VBuiltin ("float", fun args ->
+      match args with
+      | [VInt n] -> Ok (VFloat (Float.of_int n))
+      | _ -> Error (TypeMismatch "float expects Int")
+    ));
     ("floor", VBuiltin ("floor", fun args ->
       match args with
       | [VFloat f] -> Ok (VInt (Float.to_int (Float.floor f)))

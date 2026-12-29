@@ -217,7 +217,7 @@ let rec gen_expr ctx (expr : expr) : string =
 and gen_literal (lit : literal) : string =
   match lit with
   | LitInt (n, _) -> string_of_int n
-  | LitFloat (f, _) -> string_of_float f
+  | LitFloat (f, _) -> Float_lit.to_source f
   | LitBool (true, _) -> "true"
   | LitBool (false, _) -> "false"
   | LitString (s, _) -> "\"" ^ String.escaped s ^ "\""

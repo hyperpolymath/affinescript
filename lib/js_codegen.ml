@@ -434,10 +434,7 @@ and gen_literal (lit : literal) : string =
   match lit with
   | LitInt (n, _)        -> string_of_int n
   | LitFloat (f, _)      ->
-      (* OCaml's string_of_float can produce "1." — patch to "1.0" so JS parses
-         identically and the output is stable. *)
-      let s = string_of_float f in
-      if String.length s > 0 && s.[String.length s - 1] = '.' then s ^ "0" else s
+      Float_lit.to_source f
   | LitBool (true, _)    -> "true"
   | LitBool (false, _)   -> "false"
   | LitString (s, _)     -> js_string_lit s

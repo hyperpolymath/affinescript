@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: MPL-2.0
+// Float literals keep every digit in emitted JS: string_of_float kept 12, so
+// these four came out as different numbers.
+
+pub fn max_safe() -> Float { 9007199254740991.0 }
+pub fn twelve_plus() -> Float { 0.1234567890123 }
+pub fn tiny() -> Float { 5.0e-324 }
+pub fn largest() -> Float { 1.7976931348623157e308 }
