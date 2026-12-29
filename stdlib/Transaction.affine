@@ -50,6 +50,10 @@
 
 module Transaction;
 
+// A transaction wraps Sqlite's connection handle (#929: a type is named by
+// its module, so an unimported `Db` is a different type).
+use Sqlite::{ Db };
+
 pub extern type Tx;
 
 // ── Top-level transaction lifecycle ────────────────────────────────

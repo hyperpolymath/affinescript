@@ -467,6 +467,10 @@ type context = {
       restored on exit. Read by [ExprBreak]/[ExprContinue] handlers to
       reject loop-control expressions outside of a loop with
       [NotInLoop]. *)
+  mutable type_path : string;
+  (** #929: the module path that qualifies this module's declared nominal
+      types. Empty for the root program and the prelude; see
+      [type_identity]. *)
 }
 
 type 'a result = ('a, type_error) Result.t
@@ -504,7 +508,29 @@ let create_context (symbols : Symbol.t) : context =
     module_quals = Hashtbl.create 4;
     type_arity = Hashtbl.create 16;
     in_loop = false;
+    type_path = "";
   }
+
+(** Type names the checker gives a meaning of its own: primitives and the
+    builtin types that have no constructor a program could call. *)
+let builtin_owned_type_names =
+  [ "Int"; "Float"; "Bool"; "String"; "Char"; "Unit"; "Never"; "Array";
+    "ScalarText"; "Cmd" ]
+
+(** The identity of a nominal type (enum or extern type) [name] declared in
+    the module being checked (#929). A type declared in a module is
+    [path::name], so two modules' types never unify just because they share
+    a name, and a program cannot build a value of another module's type by
+    declaring a look-alike. The root program and the prelude keep bare
+    names, which builtins such as [Option] and [Result] refer to; a root
+    type that takes a builtin-owned name gets the [<root>] path, so it
+    cannot stand in for the builtin (a root `enum Array<T> { Fake(Int) }`
+    otherwise let an [Int] be indexed as an array). The keyword types
+    ([Int], [String], [ScalarText], ...) cannot be declared at all. *)
+let type_identity (ctx : context) (name : string) : string =
+  if ctx.type_path <> "" then ctx.type_path ^ "::" ^ name
+  else if List.mem name builtin_owned_type_names then "<root>::" ^ name
+  else name
 
 (** ADR-014 / #228. Strip a leading `Mod::` qualifier from a folded
     type/effect name. Returns the unqualified tail when `Mod` was
@@ -1728,8 +1754,14 @@ let rec synth (ctx : context) (expr : expr) : ty result =
     (* `T::C` names a constructor: read only constructor entries, never an
        ordinary value of the same name (a local `fn MkNat` must not build a
        hidden `Nat`). *)
+    (* The written type name may be an alias or an import binding; its
+       entries are keyed by the type's identity (#929). *)
+    let type_id =
+      match Option.bind (Hashtbl.find_opt ctx.type_env type_name) head_tcon with
+      | Some id -> id
+      | None -> type_name in
     begin match
-      (match Hashtbl.find_opt ctx.name_types (variant_key type_name variant_name) with
+      (match Hashtbl.find_opt ctx.name_types (variant_key type_id variant_name) with
        | Some sc -> Some (instantiate ctx.level sc)
        | None ->
          match Hashtbl.find_opt ctx.name_types (ctor_key variant_name) with
@@ -2755,6 +2787,7 @@ let type_of_def_key (key : string) : string option =
     Returns kind-checking errors. Annotation lowering can propagate
     [Module_resolution_error] or [Effect_validation_error]. *)
 let register_type_decl (ctx : context) (td : type_decl) : unit result =
+  let id = type_identity ctx td.td_name.name in
   let* ty = match td.td_body with
     | TyAlias te ->
       let ty = lower_type_expr ctx te in
@@ -2786,7 +2819,7 @@ let register_type_decl (ctx : context) (td : type_decl) : unit result =
         List.map (fun (tp : type_param) -> tp.tp_name.name) td.td_type_params
       in
       if param_names <> [] then
-        Hashtbl.replace ctx.type_arity td.td_name.name (List.length param_names);
+        Hashtbl.replace ctx.type_arity id (List.length param_names);
       enter_level ctx;
       let param_tvs = List.map (fun n ->
         let tv = fresh_tyvar ctx.level in
@@ -2794,8 +2827,8 @@ let register_type_decl (ctx : context) (td : type_decl) : unit result =
         tv
       ) param_names in
       let result_ty = match param_tvs with
-        | [] -> TCon td.td_name.name
-        | tvs -> TApp (TCon td.td_name.name, tvs)
+        | [] -> TCon id
+        | tvs -> TApp (TCon id, tvs)
       in
       let ctors = List.map (fun (vd : variant_decl) ->
         let ctor_ty = List.fold_right (fun field_te acc ->
@@ -2805,7 +2838,7 @@ let register_type_decl (ctx : context) (td : type_decl) : unit result =
       ) variants in
       (* A1: record the fields for structural Copy, in terms of the
          parameter tyvars. *)
-      Hashtbl.replace copy_enum_defs td.td_name.name
+      Hashtbl.replace copy_enum_defs id
         (List.filter_map (fun t ->
            match repr t with TVar { contents = Unbound (v, _) } -> Some v | _ -> None)
            param_tvs,
@@ -2825,31 +2858,34 @@ let register_type_decl (ctx : context) (td : type_decl) : unit result =
         (* Constructor entries (#927): `T::C` and bare `C` for this module,
            and an export entry only when the enum's constructors are public
            (see [Resolve.import_ctor_entries]). *)
-        Hashtbl.replace ctx.name_types (variant_key td.td_name.name name) sc;
+        Hashtbl.replace ctx.name_types (variant_key id name) sc;
         Hashtbl.replace ctx.name_types (ctor_key name) sc;
         (match Ast.ctor_vis td with
          | Ast.Public | Ast.PubCrate ->
-           Hashtbl.replace ctx.name_types (export_key td.td_name.name name) sc
+           Hashtbl.replace ctx.name_types (export_key id name) sc
          | _ -> ())
       ) ctors;
-      Ok (TCon td.td_name.name)
+      Ok (TCon id)
     | TyExtern is_copy ->
       (* A1: `extern type X: copy` (ASSUMED trusted-base contract). *)
-      if is_copy then Hashtbl.replace copy_extern_types td.td_name.name ();
+      if is_copy then Hashtbl.replace copy_extern_types id ();
       (* Opaque host-supplied type. Register a TCon so user code can name it
          in signatures; the body is intentionally absent. A parametric one
          (`extern type Cell<T>`) records its arity for [infer_kind], like a
          parametric enum. *)
       if td.td_type_params <> [] then
-        Hashtbl.replace ctx.type_arity td.td_name.name
+        Hashtbl.replace ctx.type_arity id
           (List.length td.td_type_params);
-      Ok (TCon td.td_name.name)
+      Ok (TCon id)
   in
   Hashtbl.replace ctx.type_env td.td_name.name ty;
-  (* Export the definition for importers (see [type_def_key]). Only
-     monomorphic definitions: a generic struct/alias body mentions its
-     parameters, which have no meaning outside this declaration. *)
-  if td.td_type_params = [] then
+  (* Export the definition for importers (see [type_def_key]). A generic
+     struct/alias body mentions its parameters, which have no meaning
+     outside this declaration, so only monomorphic ones are exported. An
+     enum or extern type exports its identity (#929), generic or not, so an
+     importer names the same type. *)
+  let nominal = match td.td_body with TyEnum _ | TyExtern _ -> true | _ -> false in
+  if td.td_type_params = [] || nominal then
     Hashtbl.replace ctx.name_types (type_def_key td.td_name.name)
       { sc_tyvars = []; sc_effvars = []; sc_rowvars = []; sc_body = ty };
   Ok ()
@@ -3085,6 +3121,7 @@ let rec record_type_arities (ctx : context) (ty : ty) : unit =
     Returns the first error encountered, converting [Effect_validation_error]
     and [Module_resolution_error] to [UnknownEffect] and [UnknownModule]. *)
 let check_program ?(import_types : (string, scheme) Hashtbl.t option)
+    ?(type_path = "")
     (symbols : Symbol.t) (prog : Ast.program)
     : (context, type_error) Result.t =
   try
@@ -3095,6 +3132,7 @@ let check_program ?(import_types : (string, scheme) Hashtbl.t option)
   Hashtbl.reset pattern_binder_types;
   Hashtbl.reset top_fn_arity;
   let ctx = create_context symbols in
+  ctx.type_path <- type_path;
   register_builtins ctx;
   (* ADR-014 / #228: record `use Mod;` qualifiers so qualified type/effect
      references can be stripped & resolved (or rejected with a clear
@@ -3134,6 +3172,15 @@ let check_program ?(import_types : (string, scheme) Hashtbl.t option)
        | Some n, Some fsc -> Hashtbl.replace top_fn_arity fname (fsc, n)
        | _ -> ())
     | _ -> ()) ctx.name_types;
+  (* #929: bind every nominal type this program declares to its identity
+     before anything is lowered, so a reference that comes before the
+     declaration (a later enum named in a constructor field, a signature)
+     names the same type. A local declaration replaces an imported one. *)
+  List.iter (function
+    | TopType ({ td_body = (TyEnum _ | TyExtern _); _ } as td) ->
+      Hashtbl.replace ctx.type_env td.td_name.name
+        (TCon (type_identity ctx td.td_name.name))
+    | _ -> ()) prog.prog_decls;
   (* Forward pass: register all types, effects, traits, impls, and
      function signatures so that mutually recursive declarations resolve. *)
   let* () = List.fold_left (fun acc decl ->

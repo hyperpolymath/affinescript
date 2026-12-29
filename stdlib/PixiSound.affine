@@ -30,6 +30,9 @@
 
 module PixiSound;
 
+// Play options are a host JSON value: Deno's `Json` (#929).
+use Deno::{ Json };
+
 // Opaque handle to a `@pixi/sound` `Sound` instance. The underlying
 // value is the `Sound` object produced by `Sound.from(url)`; treated
 // opaquely at the AS boundary.

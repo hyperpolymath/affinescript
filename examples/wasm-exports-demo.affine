@@ -55,7 +55,7 @@
 //       wv_as_int(result)
 //     }
 
-use Deno::{ WasmExports, wasm_export_call, wv_i32, wv_i64, wv_f32, wv_f64, wv_as_int, wv_as_float, wv_kind };
+use Deno::{ WasmExports, WasmValue, wasm_export_call, wv_i32, wv_i64, wv_f32, wv_f64, wv_as_int, wv_as_float, wv_kind };
 
 // ── Drivers — one per wasm scalar kind ───────────────────────────
 
