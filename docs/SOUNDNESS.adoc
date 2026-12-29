@@ -4,7 +4,7 @@
 // Freshness stamp — a real main-ancestor commit (survives squash-merge); advance
 // it (and --reseal) in any change that touches a soundness path. See "Keeping
 // this honest" and tools/check-soundness-ledger.sh (property 4).
-:ground-truth-sha: 970eedf
+:ground-truth-sha: 2c69ba2
 :ground-truth-date: 2026-12-29
 :stamp-verified-by: tools/check-soundness-ledger.sh
 :toc: macro
@@ -697,6 +697,42 @@ outside those modules can produce such a value today.
 | `fixed`
 | `test/test_type_identity.ml` (17 cases; with `type_identity` returning the
 bare name the 7 forging cases are accepted)
+
+| #933
+| JS has one number type, so the Bun, Deno, JS and userscript backends must
+truncate an Int `/` themselves. They chose which `/` to truncate by the shape
+of its operands (`Int_div_classifier`, #478), and an Int division the
+classifier could not prove was lowered as a floating-point one: a struct field,
+an enum or `Option` binder, a tuple part, a lambda parameter and `n /= 2` all
+gave a fraction from a function typed `-> Int` (`7 / 2` was `3.5` on Bun; the
+interpreter and core wasm give `3`). The type checker already told them apart:
+a `/` whose left operand is not already Float is typed `Int -> Int -> Int`.
+Now `Typecheck.elaborate_division` marks each Float division as
+`ExprFloatBinary` and rewrites `x /= y` as `x = x / y`, binding the impure parts
+of the place first so they run once. It runs on each module right after that
+module is checked, before flattening rebuilds the nodes, and refuses a program
+that `check_program` did not accept. The four backends truncate every other `/`
+and refuse a program that was not elaborated (`prog_typed_div`), as the
+flattener refuses an import that was not, so no path can lower a `/` whose type
+it was not told. The classifier is deleted. A second hole was found on the way:
+compound assignment checked only that its right side had the left side's type,
+never its operator, so `s -= "b"` on a `String` and `b /= false` on a `Bool`
+passed `check`. It is now checked as the binary operation it abbreviates. Not
+covered: the Julia, Lua and Nickel backends also lower `/` to floating-point
+division, and OCaml, ReScript and Gleam need `/.` for Float; an Int result can
+be `-0` on the JS family (`0 - 0`, `-1 * 0`, `Math.trunc(-0.5)`), which
+`float()` makes visible; and an Int division by zero gives `Infinity` on the JS
+family where the interpreter errors and wasm traps.
+| `fixed`
+| `test/test_int_div_typed.ml` (24 cases; with the Bun, JS or userscript
+refusal removed, or `elaborate_division` accepting an unchecked program, a
+refusal case passes the unelaborated `/`; with compound assignment typed by its
+right side alone, the 3 ill-typed cases are accepted and a Float `/=` is
+truncated), the
+`division follows types (#478)` case of `test/test_interp_eval.ml`, and
+`tests/codegen-bun/int_div_typed.affine` (with the Float mark dropped, an
+imported module left unelaborated, or the place not hoisted, the interpreter and
+Bun-ESM disagree)
 
 |===
 

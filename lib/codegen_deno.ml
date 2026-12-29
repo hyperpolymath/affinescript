@@ -72,29 +72,10 @@ type codegen_ctx = {
      `await` it (e.g. `get(u).status` would otherwise read `.status` off
      a pending Promise). Populated in {!generate}. *)
   async_fns : (string, unit) Hashtbl.t;
-  (* Top-level functions whose declared return type is [Int]. Used by
-     {!expr_is_int} so a call like [gcd(a, b)] counts as an integer
-     operand — needed to truncate e.g. [abs(a*b) / gcd(a,b)]. Populated
-     in {!generate}. *)
-  int_fns : (string, unit) Hashtbl.t;
   (* Variant constructors of enums declared in this program; each is
      emitted as a same-named binding (an object when nullary, a factory
      otherwise), so a qualified `Enum::Ctor` lowers to that binding. *)
   ctors : (string, unit) Hashtbl.t;
-  (* Names bound to a provably-[Int] value in the *current function*:
-     [Int]-typed params plus [let]/assignments whose value is an integer
-     expression. Mutated in source order as statements are emitted (the
-     existing per-statement {!List.iter} makes this order-correct), and
-     reset per function so names never leak across functions. Drives the
-     [Int / Int -> Math.trunc(a / b)] lowering (issue #478); an unknown
-     operand keeps plain [/], so float division is never affected. *)
-  mutable int_vars : (string, unit) Hashtbl.t;
-  (* Names provably bound to an [Array<Int>] (i.e. `[Int]`) in the
-     *current function*: array-typed params. Lets a `for x in xs` over an
-     int array seed [x] as [Int], and an `xs[i]` element read count as an
-     integer operand, so divisions over them truncate (#478). Reset per
-     function alongside {!int_vars}. *)
-  int_array_vars : (string, unit) Hashtbl.t;
   (* The current function and its `mut`-mode parameters (#848). A JS
      parameter is a copy, so a callee that reassigns one loses the write the
      caller is owed. {!gen_stmt} records such callees in [mut_reassigners];
@@ -111,16 +92,6 @@ type codegen_ctx = {
      parameter instead of the ref-cell builtin `get`. Reset per function;
      scoped constructs restore it on exit (see {!with_locals}). *)
   locals : (string, unit) Hashtbl.t;
-  (* Locals whose declared type is a function returning [Int] (a parameter
-     `len: fn(String) -> Int`). A call to one is an [Int], like a call to an
-     [Int]-returning intrinsic, but it is classified by its own type: a local
-     shadowing an intrinsic does not inherit the intrinsic's classification.
-     Reset per function alongside {!locals}. *)
-  int_callables : (string, unit) Hashtbl.t;
-  (* Names a statement `let` declared in the block being emitted. On block
-     exit, an [Int] classification gained by an assignment to any other
-     (enclosing) name is kept; see {!with_locals_scope}. *)
-  block_decls : (string, unit) Hashtbl.t;
   (* Source name -> emitted JS name, for a `let` binder emitted under a
      fresh name (see {!let_renames}). Consulted by {!resolve_var}; scoped
      like {!locals}. *)
@@ -160,17 +131,12 @@ let create_ctx host symbols = {
   assoc = Hashtbl.create 32;
   local_fns = Hashtbl.create 64;
   async_fns = Hashtbl.create 32;
-  int_fns = Hashtbl.create 64;
   ctors = Hashtbl.create 32;
-  int_vars = Hashtbl.create 16;
-  int_array_vars = Hashtbl.create 16;
   cur_fn = "";
   mut_params = [];
   mut_reassigners = Hashtbl.create 8;
   called = Hashtbl.create 64;
   locals = Hashtbl.create 16;
-  int_callables = Hashtbl.create 8;
-  block_decls = Hashtbl.create 8;
   renames = Hashtbl.create 8;
   pat_renames = Hashtbl.create 4;
   in_async = false;
@@ -1545,48 +1511,7 @@ let resolve_var ctx (name : string) : string =
        | Some js -> js
        | None -> mangle name)
 
-(* ============================================================================
-   Integer-operand inference for division (issue #478)
-
-   The Deno-ESM backend is type-erased, but JS `/` is floating-point, so a
-   naive `OpDiv -> "/"` turns `255 / 16` into `15.9375`. We lower an
-   `Int / Int` to `Math.trunc(a / b)` (truncate-toward-zero, matching the
-   interpreter's OCaml `/` and wasm's `i32.div_s`) and leave every other
-   `/` as plain float division. The classifier below is deliberately
-   conservative: it reports [true] only when an operand is *provably* an
-   integer, so a value of unknown type keeps `/` and float division is
-   never silently truncated.
-   ============================================================================ *)
-
-(* [Int] head of a (possibly ref/own/mut) type expression. Only the
-   nominal [Int] constructor counts; type variables / applications do not. *)
-let rec type_head_is_int : type_expr -> bool = function
-  | TyCon id -> id.name = "Int"
-  | TyOwn t | TyRef (_, t) | TyMut (_, t) -> type_head_is_int t
-  | _ -> false
-
-(* Is [t] a function type whose result has an [Int] head (`fn(A) -> Int`)?
-   Classifies calls to a callable local by its own declared type. *)
-let rec type_returns_int : type_expr -> bool = function
-  | TyArrow (_, _, ret, _) -> type_head_is_int ret
-  | TyOwn t | TyRef (_, t) | TyMut (_, t) -> type_returns_int t
-  | _ -> false
-
-(* Is [t] an [Array<Int>] (surface `[Int]`, which the parser desugars to
-   `Array[Int]`)? Used to seed for-loop variables and recognise indexed
-   element reads as integers (#478). *)
-let rec type_is_int_array : type_expr -> bool = function
-  | TyApp (id, [ TyArg elem ]) -> id.name = "Array" && type_head_is_int elem
-  | TyOwn t | TyRef (_, t) | TyMut (_, t) -> type_is_int_array t
-  | _ -> false
-
-(* Simple-variable pattern name, if [pat] binds exactly one name. *)
-let pat_var_name : pattern -> string option = function
-  | (PatVar id | PatBind (_, id)) -> Some id.name
-  | _ -> None
-
-(* Builtins whose return type is unambiguously [Int]. Calls to these count
-   as integer operands. (Excludes e.g. [parse_int], which is Option<Int>.) *)
+(* The Bun host's builtins: Deno's, with the Node-API lowerings below. *)
 let bun_builtins :
   (string, string list -> string) Hashtbl.t = Hashtbl.copy deno_builtins
 
@@ -1674,62 +1599,6 @@ let () =
 let builtins_for ctx =
   match ctx.host with Deno -> deno_builtins | Bun -> bun_builtins
 
-let int_returning_builtins =
-  [ "len"; "string_find"; "string_char_code_at"; "char_to_int";
-    "string_length"; "utf8_byte_length" ]
-
-(* Conservative "is this expression provably an [Int]?" Used only to decide
-   whether a `/` should truncate; a [false] is always safe (keeps `/`). *)
-let rec expr_is_int ctx (e : expr) : bool =
-  match e with
-  | ExprLit (LitInt _) -> true
-  | ExprLit _ -> false
-  | ExprSpan (e, _) -> expr_is_int ctx e
-  | ExprVar id -> Hashtbl.mem ctx.int_vars id.name
-  (* Integer-closed arithmetic: result is [Int] iff both operands are.
-     [OpDiv] is included because the emission below makes `Int / Int`
-     truncate, so it too yields an [Int]. *)
-  | ExprBinary (a, (OpAdd | OpSub | OpMul | OpDiv | OpMod), b) ->
-      expr_is_int ctx a && expr_is_int ctx b
-  (* JS bitwise operators coerce to a 32-bit integer regardless of input,
-     so the result is always an integer. *)
-  | ExprBinary (_, (OpBitAnd | OpBitOr | OpBitXor | OpShl | OpShr), _) -> true
-  | ExprUnary (OpNeg, e) -> expr_is_int ctx e
-  | ExprUnary (OpBitNot, _) -> true
-  | ExprIf { ei_then; ei_else = Some e; _ } ->
-      expr_is_int ctx ei_then && expr_is_int ctx e
-  | ExprApp (ExprVar id, _) ->
-      (* A call to a local binding is not the intrinsic or top-level
-         function of the same name (see the intrinsic dispatch in
-         {!gen_expr}): it is an [Int] only by its own declared type. *)
-      if Hashtbl.mem ctx.locals id.name then
-        Hashtbl.mem ctx.int_callables id.name
-      else
-        Hashtbl.mem ctx.int_fns id.name
-        || (not (Hashtbl.mem ctx.local_fns id.name)
-            && List.mem id.name int_returning_builtins)
-  (* An element read from a provably-[Array<Int>] value is an [Int]
-     (covers `xs[i] / 2` where xs: [Int]) — issue #478 finding 2. *)
-  | ExprIndex (arr, _) -> expr_is_int_array ctx arr
-  | _ -> false
-
-(* Conservative "is this expression provably an [Array<Int>]?" Recognises
-   int-array params/locals and array literals whose every element is an
-   integer. As with {!expr_is_int}, a [false] is always safe. *)
-and expr_is_int_array ctx (e : expr) : bool =
-  match e with
-  | ExprSpan (e, _) -> expr_is_int_array ctx e
-  | ExprVar id -> Hashtbl.mem ctx.int_array_vars id.name
-  | ExprArray elems -> elems <> [] && List.for_all (expr_is_int ctx) elems
-  | _ -> false
-
-(* Record/forget whether [name] currently holds an [Int], after a binding
-   or assignment of [value] to it. Keeps {!ctx.int_vars} in sync as a
-   function body is emitted top-to-bottom. *)
-let track_int_binding ctx (name : string) (value : expr) : unit =
-  if expr_is_int ctx value then Hashtbl.replace ctx.int_vars name ()
-  else Hashtbl.remove ctx.int_vars name
-
 (* Fresh temporaries and binder names (`$`-suffixed, so never a source
    identifier) for `let` lowering. *)
 let let_tmp_counter = ref 0
@@ -1770,32 +1639,18 @@ let let_renames ctx (binders : string list) (init_js : string) :
       end else None)
     binders
 
-(* Reset [int_vars] / [int_array_vars] for a new function body and seed
-   them from [Int]- and [Array<Int>]-typed params. Returns [ctx] with the
-   fresh tables installed. *)
+(* A fresh scope for a function body: its parameters are its only locals.
+   Returns [ctx] with the fresh tables installed. *)
 let enter_fn_scope ctx (params : param list) : codegen_ctx =
-  let tbl = Hashtbl.create 16 in
-  let arr_tbl = Hashtbl.create 16 in
-  List.iter
-    (fun (p : param) ->
-      if type_head_is_int p.p_ty then Hashtbl.replace tbl p.p_name.name ()
-      else if type_is_int_array p.p_ty then
-        Hashtbl.replace arr_tbl p.p_name.name ())
-    params;
   let locals = Hashtbl.create 16 in
   List.iter (fun (p : param) -> Hashtbl.replace locals p.p_name.name ()) params;
-  let int_callables = Hashtbl.create 8 in
-  List.iter
-    (fun (p : param) ->
-      if type_returns_int p.p_ty then Hashtbl.replace int_callables p.p_name.name ())
-    params;
-  { ctx with int_vars = tbl; int_array_vars = arr_tbl; locals; int_callables;
+  { ctx with locals;
              mut_params =
                List.filter_map
                  (fun (p : param) ->
                    if p.p_ownership = Some Mut then Some p.p_name.name else None)
                  params;
-             block_decls = Hashtbl.create 8; renames = Hashtbl.create 8 }
+             renames = Hashtbl.create 8 }
 
 (* Run [f] with [names] bound as locals, then restore the previous bindings,
    so a scoped binder (let body, lambda, match arm, loop) cannot shadow an
@@ -1806,26 +1661,20 @@ let with_locals : 'a. codegen_ctx -> string list -> (unit -> 'a) -> 'a =
   let had =
     List.map
       (fun n ->
-        (n, mem ctx.locals n, mem ctx.int_vars n, mem ctx.int_callables n,
-         Hashtbl.find_opt ctx.renames n))
+        (n, mem ctx.locals n, Hashtbl.find_opt ctx.renames n))
       names
   in
-  (* A binder of no declared callable type shadows any [Int]-returning
-     callable of the same name. *)
   List.iter
     (fun n ->
       Hashtbl.replace ctx.locals n ();
-      Hashtbl.remove ctx.int_callables n;
       (* The binder is emitted under its own name. *)
       Hashtbl.remove ctx.renames n)
     names;
   let set t n b = if b then Hashtbl.replace t n () else Hashtbl.remove t n in
-  (* Restore every table the binders could change: an [Int] recorded for a
-     binder inside [f] must not reach a same-named outer binding. *)
   let restore () =
     List.iter
-      (fun (n, l, i, c, r) ->
-        set ctx.locals n l; set ctx.int_vars n i; set ctx.int_callables n c;
+      (fun (n, l, r) ->
+        set ctx.locals n l;
         match r with
         | Some js -> Hashtbl.replace ctx.renames n js
         | None -> Hashtbl.remove ctx.renames n)
@@ -1835,34 +1684,14 @@ let with_locals : 'a. codegen_ctx -> string list -> (unit -> 'a) -> 'a =
   | v -> restore (); v
   | exception e -> restore (); raise e
 
-(* Snapshot locals and integer metadata around [f]: statement `let`s
-   inside a nested block must not change the enclosing bindings.
-
-   An assignment inside the block to a name the block did not declare
-   changes the enclosing variable, so an [Int] classification it gained is
-   kept: the variable's type is static, so it holds after the block too
-   (`let mut n = match ..; { n = 5; } n / 2` truncates). *)
+(* Snapshot locals around [f]: statement `let`s inside a nested block must
+   not change the enclosing bindings. *)
 let with_locals_scope : 'a. codegen_ctx -> (unit -> 'a) -> 'a = fun ctx f ->
   let saved = Hashtbl.copy ctx.locals in
-  let saved_ints = Hashtbl.copy ctx.int_vars in
-  let saved_callables = Hashtbl.copy ctx.int_callables in
-  let saved_decls = Hashtbl.copy ctx.block_decls in
   let saved_renames = Hashtbl.copy ctx.renames in
-  Hashtbl.reset ctx.block_decls;
   let refill t src = Hashtbl.reset t; Hashtbl.iter (Hashtbl.replace t) src in
   let restore () =
-    let gained =
-      Hashtbl.fold
-        (fun n () acc ->
-          if Hashtbl.mem saved_ints n || Hashtbl.mem ctx.block_decls n then acc
-          else n :: acc)
-        ctx.int_vars []
-    in
     refill ctx.locals saved;
-    refill ctx.int_vars saved_ints;
-    List.iter (fun n -> Hashtbl.replace ctx.int_vars n ()) gained;
-    refill ctx.int_callables saved_callables;
-    refill ctx.block_decls saved_decls;
     refill ctx.renames saved_renames
   in
   match f () with
@@ -2048,28 +1877,14 @@ let rec gen_expr ctx (expr : expr) : string =
       let renames = let_renames ctx binders val_str in
       let pat_str = gen_let_pattern ctx renames el_pat in
       let kw = if el_mut then "let" else "const" in
-      (* `let x = v in body` is lexically scoped, so track [x]'s int-ness
-         only for [body] and restore afterward — a leaked binding could
-         wrongly truncate a same-named outer Float (#478). *)
       let body_str =
         match el_body with
         | Some body ->
-            let restore =
-              match pat_var_name el_pat with
-              | Some n ->
-                  let had = Hashtbl.mem ctx.int_vars n in
-                  track_int_binding ctx n el_value;
-                  fun () ->
-                    if had then Hashtbl.replace ctx.int_vars n ()
-                    else Hashtbl.remove ctx.int_vars n
-              | None -> fun () -> ()
-            in
             let b =
               with_locals ctx binders (fun () ->
                 List.iter (fun (n, r) -> Hashtbl.replace ctx.renames n r) renames;
                 gen_expr ctx body)
             in
-            restore ();
             kw ^ " " ^ pat_str ^ " = " ^ val_str ^ "; return " ^ b ^ ";"
         | None -> kw ^ " " ^ pat_str ^ " = " ^ val_str ^ "; return Unit;"
       in
@@ -2115,16 +1930,6 @@ let rec gen_expr ctx (expr : expr) : string =
       let lctx = { ctx with in_async = false } in
       let names = List.map (fun (p : param) -> p.p_name.name) elam_params in
       with_locals lctx names (fun () ->
-        (* Typed parameters are classified by their own types, as in
-           {!enter_fn_scope}; an untyped or non-Int one shadows an outer
-           Int of the same name. *)
-        List.iter
-          (fun (p : param) ->
-            let n = p.p_name.name in
-            if type_head_is_int p.p_ty then Hashtbl.replace lctx.int_vars n ()
-            else Hashtbl.remove lctx.int_vars n;
-            if type_returns_int p.p_ty then Hashtbl.replace lctx.int_callables n ())
-          elam_params;
         with_locals_scope lctx (fun () ->
           if lowers_to_statements elam_body && expr_contains_return elam_body then
             (* A `return` in the body returns from the lambda: emit a block
@@ -2453,7 +2258,7 @@ and gen_tail_to ctx (sink : string -> string) e =
   | ExprBlock blk ->
       (* The block is a JS block scope: its `let`s must not change the
          integer tracking of the code after it (a guard, a later arm). *)
-      with_int_scope ctx (fun () ->
+      with_locals_scope ctx (fun () ->
         with_locals_scope ctx @@ fun () ->
         let b = Buffer.create 64 in
         List.iter (fun s ->
@@ -2498,7 +2303,7 @@ and gen_tail_to ctx (sink : string -> string) e =
            tracking the guard actually runs under. *)
         let guard = Option.map (gen_expr ctx) arm.ma_guard in
         let body =
-          with_int_scope ctx (fun () -> gen_tail_to ctx sink arm.ma_body)
+          with_locals_scope ctx (fun () -> gen_tail_to ctx sink arm.ma_body)
           ^ " break " ^ label ^ ";"
         in
         let guarded = match guard with
@@ -2516,18 +2321,6 @@ and gen_tail_to ctx (sink : string -> string) e =
          (`[{ return 7; 0 }]`). Refuse it rather than drop the return. *)
       if expr_contains_return other then refuse_return "this expression";
       sink (gen_expr ctx other)
-
-(* Run [f] in a nested scope of [ctx]'s integer tracking: bindings it records
-   are dropped afterwards, so they cannot leak into the code that follows. *)
-and with_int_scope : 'a. codegen_ctx -> (unit -> 'a) -> 'a = fun ctx f ->
-  let saved = Hashtbl.copy ctx.int_vars in
-  let restore () =
-    Hashtbl.reset ctx.int_vars;
-    Hashtbl.iter (Hashtbl.replace ctx.int_vars) saved
-  in
-  match with_locals_scope ctx f with
-  | v -> restore (); v
-  | exception e -> restore (); raise e
 
 (* Fail loudly where a `return` would otherwise be compiled into an IIFE and
    leave it instead of the enclosing function. *)
@@ -2581,7 +2374,7 @@ and gen_stmt ctx (stmt : stmt) : string =
         gen_tail_to ctx (fun v -> "void (" ^ v ^ ");") sl_value
       else
         gen_expr ctx sl_value ^ ";"
-  | StmtLet { sl_pat; sl_value; sl_mut; sl_quantity = _; sl_ty } ->
+  | StmtLet { sl_pat; sl_value; sl_mut; sl_quantity = _; sl_ty = _ } ->
       let kw = if sl_mut then "let" else "const" in
       let binders = pattern_binders sl_pat in
       let js =
@@ -2606,11 +2399,6 @@ and gen_stmt ctx (stmt : stmt) : string =
         end
       in
       let js, renames = js in
-      (* Track an [Int]-bound name for the rest of this block (#478).
-         {!with_locals_scope} restores the enclosing binding on exit. *)
-      (match pat_var_name sl_pat with
-       | Some n -> track_int_binding ctx n sl_value
-       | None -> ());
       (* Bound after its initializer is emitted: `let len = len(s);` still
          calls the intrinsic. Lasts to the end of the enclosing scope. *)
       List.iter
@@ -2618,15 +2406,8 @@ and gen_stmt ctx (stmt : stmt) : string =
           (match List.assoc_opt n renames with
            | Some r -> Hashtbl.replace ctx.renames n r
            | None -> Hashtbl.remove ctx.renames n);
-          Hashtbl.replace ctx.locals n ();
-          Hashtbl.replace ctx.block_decls n ();
-          Hashtbl.remove ctx.int_callables n)
+          Hashtbl.replace ctx.locals n ())
         binders;
-      (* `let f: fn(String) -> Int = ...`: calls to [f] are [Int]s. *)
-      (match pat_var_name sl_pat, sl_ty with
-       | Some n, Some t when type_returns_int t ->
-           Hashtbl.replace ctx.int_callables n ()
-       | _ -> ());
       js
   | StmtExpr e -> gen_stmt_expr ctx e
   | StmtAssign (lhs, op, rhs) ->
@@ -2642,31 +2423,16 @@ and gen_stmt ctx (stmt : stmt) : string =
         require_typed_div ctx;
         failwith "internal: a compound division survived elaboration (#478)"
       end;
-      let div_int = false in
-      let js =
-          let op_str = match op with
-            | AssignEq -> "=" | AssignAdd -> "+=" | AssignSub -> "-="
-            | AssignMul -> "*=" | AssignDiv -> "/="
-          in
-          gen_expr ctx lhs ^ " " ^ op_str ^ " " ^ gen_expr ctx rhs ^ ";"
+      let op_str = match op with
+        | AssignEq -> "=" | AssignAdd -> "+=" | AssignSub -> "-="
+        | AssignMul -> "*=" | AssignDiv -> "/="
       in
-      (* Keep int-tracking current across reassignment of a simple var. *)
-      (match lhs, op with
-       | ExprVar id, AssignEq -> track_int_binding ctx id.name rhs
-       | ExprVar id, AssignDiv ->
-           if div_int then Hashtbl.replace ctx.int_vars id.name ()
-           else Hashtbl.remove ctx.int_vars id.name
-       | ExprVar id, (AssignAdd | AssignSub | AssignMul) ->
-           if not (expr_is_int ctx rhs) then
-             Hashtbl.remove ctx.int_vars id.name
-       | _ -> ());
-      js
+      gen_expr ctx lhs ^ " " ^ op_str ^ " " ^ gen_expr ctx rhs ^ ";"
   | StmtWhile (cond, body) ->
       (* Generate strictly in source order: OCaml evaluates `^` operands
-         right to left, which generated the block's tail before its
-         statements — so int-tracking (#478) saw the tail's assignments
-         before the `let`s they depend on, and `(lo + hi) / 2` lost its
-         truncation. *)
+         right to left, which would generate the block's tail before its
+         statements, and emission records state (locals, renames) as it
+         goes. *)
       let cond_js = gen_expr ctx cond in
       let stmts_js, tail_js =
         with_locals_scope ctx (fun () ->
@@ -2680,20 +2446,6 @@ and gen_stmt ctx (stmt : stmt) : string =
       (* The iterable is evaluated in the outer scope, so emit it first. *)
       let iter_str = gen_expr ctx iter in
       let pat_str = gen_pattern ctx pat in
-      (* #478: a `for x in xs` over a provably-[Array<Int>] binds [x] to an
-         [Int] each iteration, so `x / 2` in the body must truncate. The
-         loop variable is loop-scoped, so save/restore its [int_vars] entry
-         to avoid leaking onto a same-named outer binding after the loop. *)
-      let restore =
-        match pat_var_name pat with
-        | Some n when expr_is_int_array ctx iter ->
-            let had = Hashtbl.mem ctx.int_vars n in
-            Hashtbl.replace ctx.int_vars n ();
-            fun () ->
-              if had then Hashtbl.replace ctx.int_vars n ()
-              else Hashtbl.remove ctx.int_vars n
-        | _ -> fun () -> ()
-      in
       let body_js =
         with_locals ctx (pattern_binders pat) @@ fun () ->
         with_locals_scope ctx @@ fun () ->
@@ -2703,7 +2455,6 @@ and gen_stmt ctx (stmt : stmt) : string =
           | Some e -> " " ^ gen_stmt_expr ctx e | None -> "" in
         stmts_js ^ tail_js
       in
-      restore ();
       (* In `for (const x of e)`, `e` runs with `x` already in its temporal
          dead zone, so `for f in f()` threw. Evaluate `e` first. *)
       incr let_tmp_counter;
@@ -3054,13 +2805,7 @@ let generate (host : host_profile) (program : program) (symbols : Symbol.t) : st
     | TopFn fd ->
         Hashtbl.replace ctx.local_fns fd.fd_name.name ();
         if fd_is_async fd then
-          Hashtbl.replace ctx.async_fns fd.fd_name.name ();
-        (* Record [Int]-returning fns so calls to them count as integer
-           operands for the truncating-division lowering (#478). *)
-        (match fd.fd_ret_ty with
-         | Some t when type_head_is_int t ->
-             Hashtbl.replace ctx.int_fns fd.fd_name.name ()
-         | _ -> ())
+          Hashtbl.replace ctx.async_fns fd.fd_name.name ()
     | TopConst { tc_name; _ } ->
         Hashtbl.replace ctx.local_fns tc_name.name ()
     | TopType { td_body = TyEnum variants; td_vis; _ } ->
@@ -3071,11 +2816,7 @@ let generate (host : host_profile) (program : program) (symbols : Symbol.t) : st
     | TopImpl ib ->
         List.iter (function
           | ImplFn fd ->
-              Hashtbl.replace ctx.local_fns fd.fd_name.name ();
-              (match fd.fd_ret_ty with
-               | Some t when type_head_is_int t ->
-                   Hashtbl.replace ctx.int_fns fd.fd_name.name ()
-               | _ -> ())
+              Hashtbl.replace ctx.local_fns fd.fd_name.name ()
           | ImplType _ -> ()) ib.ib_items
     | _ -> ()) program.prog_decls;
 
