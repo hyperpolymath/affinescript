@@ -27,7 +27,7 @@ permissions:
 # 2026-05-28. See hypatia#376 BP008 for the class-level detector.
 jobs:
   spark-theatre-gate:
-    uses: hyperpolymath/standards/.github/workflows/spark-theatre-gate.yml@571cc734cd69fb846032ec77a662aa8ee4fc32cd
+    uses: metadatastician/standards/.github/workflows/spark-theatre-gate.yml@de59a42e2b9ab1ea69209663a09117c4f51dfb70
     with:
       paths: "."
       enforce_zero_contract: false
