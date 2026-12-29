@@ -14,8 +14,8 @@
     and runs the same pipeline as `affinescript check`: parse, resolve
     with the module loader, then type-check against the imported types.
     The cases cover every route by which a constructor could escape:
-    an import list, a glob, a qualified path, a pattern, and a nullary
-    constructor named bare. *)
+    an import list, a glob, a qualified path, `T::C`, a pattern, a nullary
+    constructor named bare, and a local function named like a constructor. *)
 
 open Affinescript
 
@@ -24,6 +24,7 @@ let abs_module =
    pub opaque enum Nat2 { MkNat(Int) }\n\
    pub opaque type Sign = | Neg | Zero | Pos\n\
    pub enum Open { MkOpen(Int) }\n\
+   pub enum Mode { On, Off }\n\
    pub fn nat(n: Int) -> Nat2 { if n < 0 { MkNat(0) } else { MkNat(n) } }\n\
    pub fn get(x: Nat2) -> Int { match x { MkNat(n) => n } }\n\
    pub fn sign(n: Int) -> Sign { if n < 0 { Neg } else { Pos } }\n\
@@ -134,6 +135,21 @@ let tests = [
   Alcotest.test_case "Type::Variant is typed by the constructor (no fresh variable)" `Quick
     (rejects "ill-typed payload" "String"
        "use abs::{ Open };\npub fn f() -> Open { Open::MkOpen(\"s\") }\npub fn main() -> Int { 0 }");
+  Alcotest.test_case "a local function named like a hidden constructor cannot build one (Codex P1)" `Quick
+    (rejects "fn as T::C" "MkNat"
+       "use abs::{ Nat2, nat, get };\nfn MkNat(n: Int) -> Nat2 { nat(n) }\npub fn main() -> Int { get(Nat2::MkNat(-5)) }");
+  Alcotest.test_case "a local function named like a hidden constructor cannot open one" `Quick
+    (rejects "fn as pattern" "MkNat"
+       "use abs::{ Nat2, nat };\nfn MkNat(n: Int) -> Nat2 { nat(n) }\npub fn main() -> Int { match nat(3) { MkNat(n) => n } }");
+  Alcotest.test_case "a qualified pattern works through an import of the type alone (Codex P2)" `Quick
+    (passes "qualified pattern"
+       "use abs::{ Mode };\npub fn flag(x: Mode) -> Int { match x { Mode::On => 1, Mode::Off => 0 } }\npub fn main() -> Int { 0 }");
+  Alcotest.test_case "a bare pattern works through an import of the type alone" `Quick
+    (passes "bare pattern"
+       "use abs::{ Mode };\npub fn flag(x: Mode) -> Int { match x { On => 1, Off => 0 } }\npub fn main() -> Int { 0 }");
+  Alcotest.test_case "a glob brings public constructors for T::C and patterns" `Quick
+    (passes "glob qualified"
+       "use abs::*;\npub fn f() -> Mode { Mode::On }\npub fn g(x: Mode) -> Int { match x { Mode::On => 1, Mode::Off => 0 } }\npub fn main() -> Int { g(f()) }");
   Alcotest.test_case "a pattern naming no constructor is rejected" `Quick
     (rejects "unknown pattern" "Nope" "pub fn main() -> Int { match 3 { Nope => 1 } }");
   Alcotest.test_case "a variant of no type is rejected" `Quick

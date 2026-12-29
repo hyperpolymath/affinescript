@@ -853,6 +853,25 @@ let type_of_unop ?(level = Types.fresh_level) (op : unary_op) : ty * ty =
 
 (** {1 Pattern typing} *)
 
+(** Key in [name_types] for constructor [ctor] of enum [ty], so that a
+    qualified `ty::ctor` can be typed when only [ty] was imported (#927). *)
+let variant_prefix = "\000variant:"
+let variant_key (ty : string) (ctor : string) : string =
+  variant_prefix ^ ty ^ "::" ^ ctor
+
+(** Key in [name_types] for constructor [ctor] in scope by its bare name.
+    Patterns and `T::C` read constructors only through [variant_key] and
+    this key, never through a plain value name, so a function named like a
+    constructor cannot stand in for one (#927). *)
+let ctor_key (ctor : string) : string = "\000ctor:" ^ ctor
+
+(** The type constructor at the head of [ty], if known. *)
+let head_tcon (ty : ty) : string option =
+  match repr ty with
+  | TCon n -> Some n
+  | TApp (t, _) -> (match repr t with TCon n -> Some n | _ -> None)
+  | _ -> None
+
 (** Type-check a pattern and return the list of bindings it introduces.
     Each binding is [(name, ty)].  The pattern is checked against [expected_ty]
     when in checking mode. *)
@@ -885,16 +904,17 @@ let rec check_pattern (ctx : context) (pat : pattern) (expected : ty)
        and wrapped it as a 0-tyvar scheme, so all occurrences *shared* one
        set of variables: two `Ok(_)` patterns in one match then forced both
        payloads to the same type (`Unify ((_ -> _), T)` in result.affine). *)
+    (* #927: only constructor entries count, never an ordinary value of the
+       same name. The scrutinee's type is tried first, so `Mode::On` (the
+       parser drops the qualifier) and bare `On` resolve through an import
+       of `Mode` alone; an opaque type's constructors are not copied there. *)
+    let by_key k = Option.map (instantiate ctx.level)
+        (Hashtbl.find_opt ctx.name_types k) in
     let ctor_ty_opt =
-      match Hashtbl.find_opt ctx.name_types name with
-      | Some sc -> Some (instantiate ctx.level sc)
-      | None ->
-        (match Hashtbl.find_opt ctx.constructor_env name with
-         | Some ctor_ty ->
-           Some (instantiate ctx.level
-             { sc_tyvars = []; sc_effvars = []; sc_rowvars = [];
-               sc_body = ctor_ty })
-         | None -> None)
+      match Option.bind (head_tcon expected)
+              (fun t -> by_key (variant_key t name)) with
+      | Some _ as r -> r
+      | None -> by_key (ctor_key name)
     in
     begin match ctor_ty_opt with
       | Some ctor_ty' ->
@@ -1112,11 +1132,6 @@ let record_cell_layout (row : row) : (string * (int * bool)) list option =
     let is_f t = match repr t with TCon "Float" -> true | _ -> false in
     if not (List.exists (fun (_, t) -> is_f t) sorted) then None
     else Some (List.mapi (fun i (name, t) -> (name, (i * 8, is_f t))) sorted)
-
-(** Key in [name_types] for constructor [ctor] of enum [ty], so that a
-    qualified `ty::ctor` can be typed when only [ty] was imported (#927). *)
-let variant_key (ty : string) (ctor : string) : string =
-  "\000variant:" ^ ty ^ "::" ^ ctor
 
 (** {1 Expression synthesis (mode ⇒)} *)
 
@@ -1702,15 +1717,16 @@ let rec synth (ctx : context) (expr : expr) : ty result =
 
   (* Variant constructor: Type::Variant *)
   | ExprVariant ({ name = type_name; _ }, { name = variant_name; _ }) ->
-    (* As [PatCon] does: an imported constructor is a scheme in [name_types]
-       (instantiated per use), a local one may only be in [constructor_env]. *)
+    (* `T::C` names a constructor: read only constructor entries, never an
+       ordinary value of the same name (a local `fn MkNat` must not build a
+       hidden `Nat`). *)
     begin match
       (match Hashtbl.find_opt ctx.name_types (variant_key type_name variant_name) with
        | Some sc -> Some (instantiate ctx.level sc)
        | None ->
-         match Hashtbl.find_opt ctx.name_types variant_name with
+         match Hashtbl.find_opt ctx.name_types (ctor_key variant_name) with
          | Some sc -> Some (instantiate ctx.level sc)
-         | None -> Hashtbl.find_opt ctx.constructor_env variant_name)
+         | None -> None)
     with
       | Some ctor_ty -> Ok ctor_ty
       | None ->
@@ -2410,6 +2426,9 @@ let register_builtins (ctx : context) : unit =
     { sc_tyvars = [(v_rte, Types.KType)]; sc_effvars = []; sc_rowvars = [];
       sc_body = rte_ty };
   Hashtbl.replace ctx.constructor_env "RuntimeError" rte_ty;
+  Hashtbl.replace ctx.name_types (ctor_key "RuntimeError")
+    { sc_tyvars = [(v_rte, Types.KType)]; sc_effvars = []; sc_rowvars = [];
+      sc_body = rte_ty };
   bind_var ctx "string_get"
     (TArrow (ty_string, QOmega, TArrow (ty_int, QOmega, ty_char, EPure), EPure));
   bind_var ctx "string_sub"
@@ -2798,6 +2817,8 @@ let register_type_decl (ctx : context) (td : type_decl) : unit result =
         (* Also under `T::C`, for a qualified `T::C` reached through an
            import of the type alone (see [Resolve.import_specific_items]). *)
         Hashtbl.replace ctx.name_types (variant_key td.td_name.name name) sc
+        ;
+        Hashtbl.replace ctx.name_types (ctor_key name) sc
       ) ctors;
       Ok (TCon td.td_name.name)
     | TyExtern is_copy ->

@@ -650,16 +650,21 @@ as `T::C`. Two type-checker fallbacks that let a constructor through are
 closed too: a pattern naming an unknown nullary constructor was accepted as a
 bare tag (`match 3 { Nope => 1 }` checked), and an unknown `T::C` got a fresh
 type variable (`Bogus::Thing` checked, and `Open::MkOpen("s")` was accepted
-for an `Int` payload). Both are now unbound-variable errors, and `T::C` is
-typed from the constructor's scheme, reached through an import of `T`
-alone. Residuals:
+for an `Int` payload). Both are now unbound-variable errors. Patterns and
+`T::C` now read only constructor entries (`Typecheck.ctor_key`,
+`variant_key`), never an ordinary value of the same name, so a local
+`fn MkNat` cannot stand in for a hidden constructor. A pattern is resolved
+against its scrutinee's type, so `Mode::On` and bare `On` still match through
+an import of `Mode` alone; imports copy only public constructors. Checking all
+595 `.affine` files in the repository gives the same result as on `main`,
+except the new fixture. Residuals:
 `pub` on a struct field is still accepted by `check` and has no effect (lint
 `L005` warns); and the Bun and JS backends still export an opaque type's
 constructors from the emitted module, so host JavaScript can build one. That is
 the FFI boundary, outside the type system.
 | `partial`
-| `test/test_opaque_types.ml` (22 cases; with `ctor_vis` returning `td_vis`
-the 8 escape cases are accepted) and `tests/codegen/opaque_enum.affine`
+| `test/test_opaque_types.ml` (27 cases; with `ctor_vis` returning `td_vis`
+the 10 escape cases are accepted) and `tests/codegen/opaque_enum.affine`
 
 |===
 
