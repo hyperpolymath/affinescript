@@ -511,6 +511,11 @@ type program = {
   prog_module : module_path option;
   prog_imports : import_decl list;
   prog_decls : top_level list;
+  prog_typed_div : bool;
+    (** #478: set by {!Typecheck.elaborate_division}. When true, every
+        Float `/` is an [ExprFloatBinary] and every [ExprBinary] `/` is an
+        Int division. A parsed program starts false, and a backend whose
+        target divides in floating point refuses to lower a `/` in it. *)
 }
 [@@deriving show, eq]
 

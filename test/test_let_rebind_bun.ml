@@ -17,6 +17,11 @@ let emit src =
     | Ok (ctx, _) -> ctx
     | Error (e, _) -> Alcotest.fail (Resolve.show_resolve_error e)
   in
+  (* #478: divisions are told apart by type, as the compiler does it. *)
+  (match Typecheck.check_program ctx.symbols prog with
+   | Ok _ -> ()
+   | Error e -> Alcotest.fail (Typecheck.format_type_error e));
+  let prog = Typecheck.elaborate_division prog in
   match Codegen_deno.codegen_bun prog ctx.symbols with
   | Error e -> Alcotest.fail e
   | Ok js -> js

@@ -45,7 +45,7 @@ let compile_js (src : string) : (string, string) result =
     | Ok _ -> Ok ()
     | Error e -> Error ("Type error: " ^ Typecheck.format_type_error e)
   in
-  Js_codegen.codegen_js prog resolve_ctx.symbols
+  Js_codegen.codegen_js (Typecheck.elaborate_division prog) resolve_ctx.symbols
 
 let contains ~needle s =
   let nl = String.length needle and sl = String.length s in

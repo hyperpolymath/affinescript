@@ -37,6 +37,7 @@ let () =
       ("Module mut (#548)", Test_module_mut.tests);
       ("Interpreter runs what the checker accepts (#833)", Test_interp_eval.tests);
       ("Int-div on JS-text backend (#478)", Test_int_div_js.tests);
+      ("Division follows types (#478)", Test_int_div_typed.tests);
       ("JS-text backend refuses unprovided builtins (#832)", Test_js_builtin_refusal.tests);
       ("Bun-ESM let rebinding (#827)", Test_let_rebind_bun.tests);
       ("Deno builtins ↔ stdlib decls consistency", Test_deno_builtins_consistency.tests);

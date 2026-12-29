@@ -1,8 +1,9 @@
 (* SPDX-License-Identifier: MPL-2.0 *)
 open Affinescript
 
-(* Exercise emission directly: the frontend currently rejects nested
-   statement bindings that shadow an enclosing binding with another type. *)
+(* Division under shadowing and nested scopes (#478). The type checker
+   decides which divisions are Int, so each program is checked and its
+   divisions elaborated, as the compiler does, before emission. *)
 let count_truncs src =
   let prog = Parse_driver.parse_string ~file:"<int_scope>" src in
   let loader = Module_loader.create (Module_loader.default_config ()) in
@@ -10,6 +11,10 @@ let count_truncs src =
     | Ok (ctx, _) -> ctx
     | Error (e, _) -> Alcotest.fail (Resolve.show_resolve_error e)
   in
+  (match Typecheck.check_program ctx.symbols prog with
+   | Ok _ -> ()
+   | Error e -> Alcotest.fail (Typecheck.format_type_error e));
+  let prog = Typecheck.elaborate_division prog in
   match Codegen_deno.codegen_bun prog ctx.symbols with
   | Error e -> Alcotest.fail e
   | Ok js -> Test_int_div_js.count_occurrences ~needle:"Math.trunc(" js
@@ -46,7 +51,7 @@ let tests = [
     expect_truncs "the outer Float division does not truncate" 0
       {|pub fn f() -> Float {
         let mut n = 7.0;
-        { let mut n = 0.0; n = 5; };
+        { let mut n = 0; n = 5; };
         n / 2.0
       }|});
   (* A lambda parameter is scoped to the lambda: an Int assigned to it does

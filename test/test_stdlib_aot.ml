@@ -56,7 +56,8 @@ let pipeline_to_deno (prog : Ast.program) : (string, string) result =
         | Error e ->
           Error (Printf.sprintf "borrow: %s" (Borrow.format_borrow_error e))
         | Ok () ->
-          let flat = Module_loader.flatten_imports ld prog in
+          let flat =
+            Module_loader.flatten_imports ld (Typecheck.elaborate_division prog) in
           (match Codegen_deno.codegen_deno flat rctx.symbols with
            | Error e -> Error (Printf.sprintf "deno-codegen: %s" e)
            | Ok js -> Ok js)))
@@ -81,7 +82,8 @@ let pipeline_to_js (prog : Ast.program) : (string, string) result =
         | Error e ->
           Error (Printf.sprintf "borrow: %s" (Borrow.format_borrow_error e))
         | Ok () ->
-          let flat = Module_loader.flatten_imports ld prog in
+          let flat =
+            Module_loader.flatten_imports ld (Typecheck.elaborate_division prog) in
           (match Js_codegen.codegen_js flat rctx.symbols with
            | Error e -> Error (Printf.sprintf "js-codegen: %s" e)
            | Ok js -> Ok js)))

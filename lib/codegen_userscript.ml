@@ -769,10 +769,12 @@ let prelude_for (prog : program) : string =
 type ctx = {
   output : Buffer.t;                (** top-level output *)
   symbols : Symbol.t;
-  idc : Int_div_classifier.state;
+  typed_div : bool;
+    (** #478: the program's [prog_typed_div]; an [ExprBinary] `/` is an
+        Int division only when it is true. *)
 }
 
-let create_ctx symbols = { output = Buffer.create 4096; symbols; idc = Int_div_classifier.create () }
+let create_ctx symbols = { output = Buffer.create 4096; symbols; typed_div = false }
 
 let emit ctx str = Buffer.add_string ctx.output str
 let emit_line ctx str = emit ctx (str ^ "\n")
@@ -915,9 +917,11 @@ let rec gen_expr ctx (expr : expr) : string =
           failwith (Printf.sprintf
                       "userscript target: no lowering for extern `%s`" id.name))
      | _ -> gen_expr ctx func ^ "(" ^ String.concat ", " arg_strs ^ ")")
-  | ExprBinary (e1, OpDiv, e2)
-    when Int_div_classifier.expr_is_int ctx.idc e1
-      && Int_div_classifier.expr_is_int ctx.idc e2 ->
+  | ExprBinary (e1, OpDiv, e2) ->
+    (* #478: an unmarked `/` in a typed program is an Int division. *)
+    if not ctx.typed_div then
+      failwith "userscript target: a division needs a type-checked program \
+                (Typecheck.elaborate_division, #478)";
     "Math.trunc((" ^ gen_expr ctx e1 ^ ") / (" ^ gen_expr ctx e2 ^ "))"
   | ExprBinary (e1, op, e2) ->
     let op_str = match op with
@@ -1196,27 +1200,19 @@ and gen_stmt ctx (stmt : stmt) : string =
   | StmtLet { sl_pat; sl_value; sl_mut; _ } ->
     let kw = if sl_mut then "let" else "const" in
     let js = kw ^ " " ^ gen_pattern ctx sl_pat ^ " = " ^ gen_expr ctx sl_value ^ ";" in
-    (match Int_div_classifier.pat_var_name sl_pat with
-     | Some n ->
-       Int_div_classifier.track_int_binding ctx.idc n sl_value;
-       Int_div_classifier.track_int_array_binding ctx.idc n sl_value
-     | None -> ());
     js
   | StmtExpr e -> gen_stmt_expr ctx e
+  | StmtAssign (_, AssignDiv, _) ->
+    (* #478: {!Typecheck.elaborate_division} rewrites `x /= y` to `x = x / y`;
+       one that is left was never elaborated. *)
+    failwith "userscript target: a compound division needs a type-checked \
+              program (Typecheck.elaborate_division, #478)"
   | StmtAssign (lhs, op, rhs) ->
-    let div_int = op = AssignDiv
-                  && Int_div_classifier.expr_is_int ctx.idc lhs
-                  && Int_div_classifier.expr_is_int ctx.idc rhs in
-    if div_int then begin
-      let t = gen_expr ctx lhs in
-      t ^ " = Math.trunc(" ^ t ^ " / (" ^ gen_expr ctx rhs ^ "));"
-    end else begin
-      let op_str = match op with
-        | AssignEq -> "=" | AssignAdd -> "+=" | AssignSub -> "-="
-        | AssignMul -> "*=" | AssignDiv -> "/="
-      in
-      gen_expr ctx lhs ^ " " ^ op_str ^ " " ^ gen_expr ctx rhs ^ ";"
-    end
+    let op_str = match op with
+      | AssignEq -> "=" | AssignAdd -> "+=" | AssignSub -> "-="
+      | AssignMul -> "*=" | AssignDiv -> "/="
+    in
+    gen_expr ctx lhs ^ " " ^ op_str ^ " " ^ gen_expr ctx rhs ^ ";"
   | StmtWhile (cond, body) ->
     let cond_js = gen_expr ctx cond in
     let body_js = gen_stmt_seq ctx body in
@@ -1242,7 +1238,6 @@ let gen_function ctx (fd : fn_decl) : unit =
       (if is_async then "async " else "") name (String.concat ", " params)
   in
   emit_line ctx header;
-  Int_div_classifier.enter_fn_scope ctx.idc fd.fd_params;
   (match fd.fd_body with
    | FnExpr body ->
      emit_line ctx ("  return " ^ gen_expr ctx body ^ ";")
@@ -1333,24 +1328,7 @@ try {
                    with module provenance). *)
 let generate ?(banner = "") (program : program) (symbols : Symbol.t) : string =
   let program = prune_to_entry program in
-  let ctx = create_ctx symbols in
-  (* Register every Int-returning fn before any body is emitted so a forward
-     or self-recursive call counts as an integer operand (#478). *)
-  List.iter (function
-      | TopFn fd ->
-        (match fd.fd_ret_ty with
-         | Some t when Int_div_classifier.type_head_is_int t ->
-           Int_div_classifier.register_int_fn ctx.idc fd.fd_name.name
-         | _ -> ())
-      | TopImpl ib ->
-        List.iter (function
-            | ImplFn fd ->
-              (match fd.fd_ret_ty with
-               | Some t when Int_div_classifier.type_head_is_int t ->
-                 Int_div_classifier.register_int_fn ctx.idc fd.fd_name.name
-               | _ -> ())
-            | ImplType _ -> ()) ib.ib_items
-      | _ -> ()) program.prog_decls;
+  let ctx = { (create_ctx symbols) with typed_div = program.prog_typed_div } in
 
   if banner <> "" then begin
     emit ctx banner;

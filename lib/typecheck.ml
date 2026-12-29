@@ -1112,6 +1112,35 @@ let poly_builtin_sites : (expr * ty) list ref = ref []
 
 let reset_poly_builtin_sites () : unit = poly_builtin_sites := []
 
+(** #478. Physical-identity record of the left-hand side of every compound
+    assignment (`x += y`, `x /= y`, ...) whose operands are `Float`. A
+    compound assignment is checked as the binary operation it abbreviates,
+    so its `Float` case is decided by the same rule as {!float_binop_sites};
+    {!elaborate_division} reads it to split `/=` into Float and Int
+    division. *)
+let float_assign_sites : expr list ref = ref []
+
+(** #478. The division sites of each program {!check_program} accepted,
+    keyed by the physical identity of its declaration list: its Float
+    binary-operation sites and its Float compound-assignment sites. A
+    program with no entry was not checked, or was rebuilt after it was, and
+    {!elaborate_division} refuses it rather than call every `/` Int. *)
+module Checked_divisions = Ephemeron.K1.Make (struct
+  type t = top_level list
+  let equal = ( == )
+  let hash = Hashtbl.hash  (* structural, so consistent with [==] *)
+end)
+
+let checked_divisions : (expr list * expr list) Checked_divisions.t =
+  Checked_divisions.create 16
+
+(** True while {!elaborate_division} walks a program: the walker then
+    rewrites only division and leaves every core-WASM rewrite out. *)
+let division_only : bool ref = ref false
+
+(** The core-WASM site list [l], or none while {!elaborate_division} runs. *)
+let wasm_sites (l : 'a list ref) : 'a list = if !division_only then [] else !l
+
 (** The schemes [register_builtins] binds for `slice` / `show` / `len`. A
     call is recorded in {!poly_builtin_sites} only when its callee still
     resolves to the builtin's own scheme (physical identity), so a local or
@@ -1975,11 +2004,28 @@ and check_stmt (ctx : context) (stmt : stmt) : unit result =
   | StmtExpr e ->
     let* _ty = synth ctx e in
     Ok ()
-  | StmtAssign (lhs, _op, rhs) ->
+  | StmtAssign (lhs, AssignEq, rhs) ->
     let* lhs_ty = synth ctx lhs in
     let* () = check ctx rhs lhs_ty in
     (* ISO-1: `b = a` copies or moves `a` exactly as `let b = a` does. *)
     note_let_var_rhs rhs lhs_ty;
+    Ok ()
+  | StmtAssign (lhs, op, rhs) ->
+    (* #478: `x op= y` is `x = x op y`, so it is checked as that binary
+       operation: `s -= "b"` on a String and `b /= c` on a Bool are type
+       errors, as `s - "b"` and `b / c` are. The node built here is checked
+       and then dropped; its Float case is recorded against [lhs], which
+       stays in the program. *)
+    let bop = match op with
+      | AssignAdd -> OpAdd | AssignSub -> OpSub | AssignMul -> OpMul
+      | AssignDiv | AssignEq -> OpDiv
+    in
+    let node = ExprBinary (lhs, bop, rhs) in
+    let* _result_ty = synth ctx node in
+    if List.memq node !float_binop_sites then begin
+      float_binop_sites := List.filter (fun e -> e != node) !float_binop_sites;
+      float_assign_sites := lhs :: !float_assign_sites
+    end;
     Ok ()
   | StmtWhile (cond, body) ->
     let* () = check ctx cond ty_bool in
@@ -2133,12 +2179,59 @@ let elab_poly_builtin (id : ident) (fty : ty) (args : expr list) : expr =
     call ("__show_unsupported:" ^ tname)
   | _ -> ExprApp (ExprVar id, args)
 
+(** #478. An expression whose evaluation has no effect and gives the same
+    value each time, so reading it twice is reading it once. *)
+let rec pure_expr (e : expr) : bool =
+  match e with
+  | ExprVar _ | ExprLit _ | ExprVariant _ -> true
+  | ExprSpan (e', _) | ExprField (e', _) | ExprTupleIndex (e', _) -> pure_expr e'
+  | ExprIndex (a, i) -> pure_expr a && pure_expr i
+  | ExprUnary ((OpNeg | OpNot | OpBitNot), e') -> pure_expr e'
+  | ExprBinary (a, (OpAdd | OpSub | OpMul | OpEq | OpNe | OpLt | OpLe
+                   | OpGt | OpGe | OpBitAnd | OpBitOr | OpBitXor), b) ->
+    pure_expr a && pure_expr b
+  | _ -> false
+
+let hoist_counter = ref 0
+
+(** Bind [e] to a fresh name unless it is pure. The name cannot be written
+    in a program: source identifiers do not contain `$`. *)
+let hoist_value (e : expr) : stmt list * expr =
+  if pure_expr e then ([], e)
+  else begin
+    incr hoist_counter;
+    let id = { name = Printf.sprintf "__div$%d" !hoist_counter; span = Span.dummy } in
+    ([ StmtLet { sl_mut = false; sl_quantity = None; sl_pat = PatVar id;
+                 sl_ty = None; sl_value = e } ],
+     ExprVar id)
+  end
+
+(** Split an assignment place into the bindings of its impure parts, in
+    source order, and a pure place. Bases are bound by reference (arrays
+    and records are shared on the JS backends this serves), so a write
+    through the bound name is a write to the original. *)
+let rec hoist_place (p : expr) : stmt list * expr =
+  match p with
+  | ExprSpan (p', sp) -> let (s, q) = hoist_place p' in (s, ExprSpan (q, sp))
+  | ExprField (b, f) -> let (s, b') = hoist_value b in (s, ExprField (b', f))
+  | ExprTupleIndex (b, i) ->
+    let (s, b') = hoist_value b in (s, ExprTupleIndex (b', i))
+  | ExprIndex (b, i) ->
+    let (s1, b') = hoist_value b in
+    let (s2, i') = hoist_value i in
+    (s1 @ s2, ExprIndex (b', i'))
+  | _ -> ([], p)
+
 let rec elab_expr (e : expr) : expr =
   match e with
   | ExprBinary (l, op, r) ->
     let l' = elab_expr l in
     let r' = elab_expr r in
-    if List.memq e !string_concat_sites
+    if !division_only then
+      (if op = OpDiv && List.memq e !float_binop_sites
+       then ExprFloatBinary (l', op, r')
+       else ExprBinary (l', op, r'))
+    else if List.memq e !string_concat_sites
     then ExprStringConcat (l', r')
     else if List.memq e !string_eq_sites
     then ExprStringEq (l', r', (match op with OpNe -> true | _ -> false))
@@ -2155,7 +2248,7 @@ let rec elab_expr (e : expr) : expr =
   | ExprLit _ | ExprVar _ | ExprVariant _ -> e
   | ExprField (base, fld) ->
     (* Float heap wall: rewrite `r.f` on a closed float-bearing record. *)
-    (match List.assq_opt e !cell_field_sites with
+    (match List.assq_opt e (wasm_sites cell_field_sites) with
      | Some (offset, is_f64) -> ExprCellField (elab_expr base, offset, is_f64)
      | None -> ExprField (elab_expr base, fld))
   | ExprCellField (base, off, k) -> ExprCellField (elab_expr base, off, k)
@@ -2172,38 +2265,38 @@ let rec elab_expr (e : expr) : expr =
   | ExprLambda r -> ExprLambda { r with elam_body = elab_expr r.elam_body }
   | ExprApp (f, args) ->
     let args' = List.map elab_expr args in
-    (match List.assq_opt e !poly_builtin_sites, f with
+    (match List.assq_opt e (wasm_sites poly_builtin_sites), f with
      | Some fty, ExprVar ({ name; _ } as id)
        when not (List.mem name !poly_builtin_shadowed) ->
        elab_poly_builtin id fty args'
      | _ -> ExprApp (elab_expr f, args'))
   | ExprTupleIndex (e1, i) ->
     (* Float heap wall: rewrite a float-bearing tuple's `t.i` into the cell load. *)
-    (match List.assq_opt e !cell_tuple_index_sites with
+    (match List.assq_opt e (wasm_sites cell_tuple_index_sites) with
      | Some is_f64 -> ExprCellTupleIndex (elab_expr e1, i, is_f64)
      | None -> ExprTupleIndex (elab_expr e1, i))
   | ExprCellTupleIndex (e1, i, k) -> ExprCellTupleIndex (elab_expr e1, i, k)
   | ExprIndex (a, i) ->
     (* Float heap wall: rewrite a `Float`-yielding index into the f64 load. *)
-    if List.memq e !float_heap_sites
+    if List.memq e (wasm_sites float_heap_sites)
     then ExprFloatIndex (elab_expr a, elab_expr i)
     else ExprIndex (elab_expr a, elab_expr i)
   | ExprFloatIndex (a, i) -> ExprFloatIndex (elab_expr a, elab_expr i)
   | ExprTuple es ->
     (* Float heap wall: rewrite a float-bearing tuple into uniform 8-byte cells. *)
-    (match List.assq_opt e !cell_tuple_sites with
+    (match List.assq_opt e (wasm_sites cell_tuple_sites) with
      | Some kinds -> ExprCellTuple (List.map2 (fun el k -> (elab_expr el, k)) es kinds)
      | None -> ExprTuple (List.map elab_expr es))
   | ExprCellTuple kes -> ExprCellTuple (List.map (fun (el, k) -> (elab_expr el, k)) kes)
   | ExprArray es ->
     (* Float heap wall: rewrite an [Float]-element array into 8-byte f64 cells. *)
-    if List.memq e !float_heap_sites
+    if List.memq e (wasm_sites float_heap_sites)
     then ExprFloatArray (List.map elab_expr es)
     else ExprArray (List.map elab_expr es)
   | ExprFloatArray es -> ExprFloatArray (List.map elab_expr es)
   | ExprRecord r ->
     (* Float heap wall: rewrite a closed float-bearing record literal. *)
-    (match List.assq_opt e !cell_record_sites with
+    (match List.assq_opt e (wasm_sites cell_record_sites) with
      | Some kinds ->
        ExprCellRecord (List.map (fun (id, eo) ->
          let v = match eo with Some ex -> elab_expr ex | None -> ExprVar id in
@@ -2247,15 +2340,26 @@ and elab_unsafe = function
   | UnsafeForget e -> UnsafeForget (elab_expr e)
 
 and elab_block b =
-  { blk_stmts = List.map elab_stmt b.blk_stmts;
+  { blk_stmts = List.concat_map elab_stmt b.blk_stmts;
     blk_expr = Option.map elab_expr b.blk_expr }
 
 and elab_stmt = function
-  | StmtLet r -> StmtLet { r with sl_value = elab_expr r.sl_value }
-  | StmtExpr e -> StmtExpr (elab_expr e)
-  | StmtAssign (a, op, b) -> StmtAssign (elab_expr a, op, elab_expr b)
-  | StmtWhile (e, b) -> StmtWhile (elab_expr e, elab_block b)
-  | StmtFor (p, e, b) -> StmtFor (p, elab_expr e, elab_block b)
+  | StmtLet r -> [ StmtLet { r with sl_value = elab_expr r.sl_value } ]
+  | StmtExpr e -> [ StmtExpr (elab_expr e) ]
+  | StmtAssign (a, AssignDiv, b) when !division_only ->
+    (* #478: `x /= y` becomes `x = x / y`, its division marked Float or
+       left Int like any other. The place's subexpressions that are not
+       pure are bound first, in source order, so each is evaluated once:
+       place, then the read of it, then [b], then the write. *)
+    let float = List.memq a !float_assign_sites in
+    let (pre, place) = hoist_place (elab_expr a) in
+    let b' = elab_expr b in
+    pre @ [ StmtAssign (place, AssignEq,
+                        if float then ExprFloatBinary (place, OpDiv, b')
+                        else ExprBinary (place, OpDiv, b')) ]
+  | StmtAssign (a, op, b) -> [ StmtAssign (elab_expr a, op, elab_expr b) ]
+  | StmtWhile (e, b) -> [ StmtWhile (elab_expr e, elab_block b) ]
+  | StmtFor (p, e, b) -> [ StmtFor (p, elab_expr e, elab_block b) ]
 
 let elab_fn_body = function
   | FnBlock b -> FnBlock (elab_block b)
@@ -2314,7 +2418,41 @@ let elaborate_string_concat (program : program) : program =
   reset_cell_record_sites ();
   reset_cell_field_sites ();
   reset_poly_builtin_sites ();
+  float_assign_sites := [];
   result
+
+(** #478. Mark, in a program {!check_program} has just accepted, which
+    divisions are Float: a Float `/` becomes {!Ast.ExprFloatBinary} with
+    [OpDiv], and `x /= y` becomes `x = x / y` with its division marked the
+    same way. Every `/` left unmarked is then an Int division. That is a
+    fact of typing, not a guess: a `/` whose left operand is not already
+    `Float` is checked as `Int -> Int -> Int`. Backends whose target divides
+    in floating point (Bun, Deno, JS, userscript) truncate every unmarked
+    `/`, and refuse a program whose [prog_typed_div] is false.
+
+    Run it after each module's check and before flattening: flattening
+    rebuilds declarations, which loses the physical identity the sites are
+    keyed by. It rewrites nothing else, and clears the division sites. *)
+let elaborate_division (program : program) : program =
+  let decls = program.prog_decls in
+  match Checked_divisions.find_opt checked_divisions decls with
+  | None ->
+    invalid_arg
+      "Typecheck.elaborate_division: the program was not accepted by \
+       check_program, or was rebuilt after it (#478)"
+  | Some (binops, assigns) ->
+    let saved = (!float_binop_sites, !float_assign_sites) in
+    float_binop_sites := binops;
+    float_assign_sites := assigns;
+    division_only := true;
+    Fun.protect
+      ~finally:(fun () ->
+          division_only := false;
+          float_binop_sites := fst saved;
+          float_assign_sites := snd saved)
+      (fun () ->
+         { program with prog_decls = List.map elab_top decls;
+                        prog_typed_div = true })
 
 (** {1 Declaration checking} *)
 
@@ -3133,6 +3271,10 @@ let check_program ?(import_types : (string, scheme) Hashtbl.t option)
     : (context, type_error) Result.t =
   try
   copy_obligations := [];
+  (* #478: this check's division sites start empty; on success they are
+     kept for {!elaborate_division}, keyed by this program. *)
+  reset_float_binop_sites ();
+  float_assign_sites := [];
   Hashtbl.reset forward_placeholders;
   Hashtbl.reset let_var_rhs_types;
   Hashtbl.reset occurrence_types;
@@ -3331,6 +3473,8 @@ let check_program ?(import_types : (string, scheme) Hashtbl.t option)
         Hashtbl.replace ctx.name_types (arity_def_key name)
           { sc_tyvars = []; sc_effvars = []; sc_rowvars = [];
             sc_body = TCon (string_of_int n) }) top_fn_arity;
+      Checked_divisions.replace checked_divisions prog.prog_decls
+        (!float_binop_sites, !float_assign_sites);
       Ok ctx
     | Error (qerr, span) ->
       Error (QuantityError (qerr, span))

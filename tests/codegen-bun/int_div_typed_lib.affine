@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: MPL-2.0
+// Imported half of int_div_typed (#478): this module's own check decides
+// which of its divisions are Int, before it is flattened into the importer.
+pub fn lib_half(n: Int) -> Int { n / 2 }
+pub fn lib_ratio(a: Float, b: Float) -> Float { a / b }

@@ -23,5 +23,5 @@
                            file = "test/golden/hello.affine" })))
              })
         })
-    ]
-  }
+    ];
+  prog_typed_div = false }

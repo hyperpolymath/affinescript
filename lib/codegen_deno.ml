@@ -142,6 +142,10 @@ type codegen_ctx = {
   (* Constructor names some public enum declares: a constructor shared by a
      private and a public enum is emitted once, exported (#801). *)
   public_ctors : (string, unit) Hashtbl.t;
+  (* #478: the program's [prog_typed_div]. When true every [ExprBinary]
+     `/` is an Int division and every Float one is an [ExprFloatBinary];
+     when false a `/` cannot be lowered, so it is refused. *)
+  typed_div : bool;
 }
 
 (** Create an empty emission context for [host], sharing [symbols] and
@@ -172,7 +176,17 @@ let create_ctx host symbols = {
   in_async = false;
   top_names = Hashtbl.create 128;
   public_ctors = Hashtbl.create 32;
+  typed_div = false;
 }
+
+(* #478: refuse a `/` in a program whose divisions are not typed. JS has one
+   number type, so nothing at this point tells `7 / 2` on Int (3) from
+   `7.0 / 2.0` on Float (3.5); only {!Typecheck.elaborate_division} does. *)
+let require_typed_div ctx =
+  if not ctx.typed_div then
+    failwith
+      "a division needs a type-checked program: run \
+       Typecheck.elaborate_division on it before code generation (#478)"
 
 (* Expression-position IIFE wrapper. In an async method body it must be
    `(await (async () => { ... })())` so a contained `await` is legal;
@@ -1994,12 +2008,13 @@ let rec gen_expr ctx (expr : expr) : string =
       (* `++` is string- OR array-concat; dispatch on shape at runtime so
          `a ++ b` (string) and `acc ++ [x]` (array) are both correct. *)
       "__as_concat(" ^ gen_expr ctx e1 ^ ", " ^ gen_expr ctx e2 ^ ")"
-  | ExprBinary (e1, OpDiv, e2) when expr_is_int ctx e1 && expr_is_int ctx e2 ->
-      (* Issue #478: integer `/` truncates toward zero; JS `/` is float.
-         Both operands are provably [Int] here, so emit a truncating
-         divide that matches the interpreter and wasm backends. *)
+  | ExprBinary (e1, OpDiv, e2) ->
+      (* #478: in a program whose divisions are typed, an unmarked `/` is
+         an Int division. It truncates toward zero, as the interpreter's
+         OCaml `/` and wasm's `i32.div_s` do; JS `/` alone is Float. *)
+      require_typed_div ctx;
       "Math.trunc((" ^ gen_expr ctx e1 ^ ") / (" ^ gen_expr ctx e2 ^ "))"
-  | ExprBinary (e1, op, e2) ->
+  | ExprFloatBinary (e1, op, e2) | ExprBinary (e1, op, e2) ->
       let op_str = match op with
         | OpAdd -> "+" | OpSub -> "-" | OpMul -> "*" | OpDiv -> "/"
         | OpMod -> "%" | OpEq -> "===" | OpNe -> "!==" | OpLt -> "<"
@@ -2621,14 +2636,14 @@ and gen_stmt ctx (stmt : stmt) : string =
               && not (Hashtbl.mem ctx.mut_reassigners ctx.cur_fn) ->
            Hashtbl.replace ctx.mut_reassigners ctx.cur_fn id.name
        | _ -> ());
-      (* #478: `x /= y` over integers must truncate, like `x = x / y`. *)
-      let div_int =
-        op = AssignDiv && expr_is_int ctx lhs && expr_is_int ctx rhs in
+      (* #478: {!Typecheck.elaborate_division} rewrites every `x /= y` to
+         `x = x / y`, so one that is left was never elaborated. *)
+      if op = AssignDiv then begin
+        require_typed_div ctx;
+        failwith "internal: a compound division survived elaboration (#478)"
+      end;
+      let div_int = false in
       let js =
-        if div_int then
-          let t = gen_expr ctx lhs in
-          t ^ " = Math.trunc(" ^ t ^ " / (" ^ gen_expr ctx rhs ^ "));"
-        else
           let op_str = match op with
             | AssignEq -> "=" | AssignAdd -> "+=" | AssignSub -> "-="
             | AssignMul -> "*=" | AssignDiv -> "/="
@@ -3028,7 +3043,7 @@ let prune_runtime (runtime : string) ~(body : string) : string =
   String.concat "\n" out ^ "\n"
 
 let generate (host : host_profile) (program : program) (symbols : Symbol.t) : string =
-  let ctx = create_ctx host symbols in
+  let ctx = { (create_ctx host symbols) with typed_div = program.prog_typed_div } in
   (* Register extern names so calls lower via the builtin table, and
      user-defined top-level names so they shadow host intrinsics. *)
   List.iter (function

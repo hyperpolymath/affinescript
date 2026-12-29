@@ -808,7 +808,12 @@ let rec resolve_and_typecheck_module
     Typecheck.check_program ~type_path
       ~import_types:type_ctx.Typecheck.name_types symbols prog
   with
-  | Ok final_ctx -> Ok (symbols, final_ctx)
+  | Ok final_ctx ->
+    (* #478: mark this module's Float divisions now, while its checked
+       nodes are still the ones the type checker saw. *)
+    loaded_mod.Module_loader.mod_typed_div <-
+      Some (Typecheck.elaborate_division prog);
+    Ok (symbols, final_ctx)
   | Error type_err ->
     let msg = Typecheck.show_type_error type_err in
     Error (ImportError ("Type checking failed: " ^ msg), Span.dummy)
