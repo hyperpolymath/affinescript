@@ -662,8 +662,10 @@ public enum sharing a constructor name with an opaque one does not expose it. Ch
 except the new fixture. Residuals:
 *open:* types are identified by bare name, so a client that declares its own
 `enum Nat2 { MkNat(Int) }` gets values the imported `abs::Nat2` functions accept
-(this predates #927 and applies to every enum); the fix, a module-qualified
-identity, is pending an owner decision. Also:
+(this predates #927 and applies to every enum). The owner ruled (2026-12-29)
+that it closes through ML-style module signatures with a generative,
+module-qualified type identity, `opaque` becoming sugar for sealing (#929).
+Also:
 `pub` on a struct field is still accepted by `check` and has no effect (lint
 `L005` warns); and the Bun and JS backends still export an opaque type's
 constructors from the emitted module, so host JavaScript can build one. That is
@@ -705,8 +707,10 @@ and an index right-hand side.
 parameter and the match forms named in row #880 are not covered. (A `ref`
 parameter passed by value to a consumer is closed by option A.)
 * *Abstract types* (#927, `partial`) — `pub opaque` hides a type's
-constructors from other AffineScript modules, but `check` still accepts `pub` on
-a struct field (it has no effect; lint `L005` warns), and the Bun and JS
+constructors from other AffineScript modules, but it does not yet seal the type:
+a client that declares its own type of the same name can forge a value, because
+types are identified by bare name (closes through module signatures, #929).
+`check` also still accepts `pub` on a struct field (it has no effect; lint `L005` warns), and the Bun and JS
 backends still export the constructors to host JavaScript.
 
 If you are deciding whether AffineScript is "sound enough" for a use, the
