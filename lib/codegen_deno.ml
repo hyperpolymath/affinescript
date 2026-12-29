@@ -2154,8 +2154,7 @@ and gen_literal (lit : literal) : string =
   match lit with
   | LitInt (n, _)      -> string_of_int n
   | LitFloat (f, _)    ->
-      let s = string_of_float f in
-      if String.length s > 0 && s.[String.length s - 1] = '.' then s ^ "0" else s
+      Float_lit.to_source f
   | LitBool (true, _)  -> "true"
   | LitBool (false, _) -> "false"
   | LitString (s, _)   -> Js_codegen.js_string_lit s

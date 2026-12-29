@@ -1,50 +1,129 @@
 // SPDX-License-Identifier: MPL-2.0
 // SPDX-FileCopyrightText: 2025 hyperpolymath
 //
-// Json - JSON value type, decoders, encoders, and serialisation (echidna#63)
+// Json - canonical JSON values: I-JSON (RFC 7493) by construction, written
+// as JCS (RFC 8785) (echidna#63, affinescript#929 follow-up).
 //
-// Backs the ReScript->AffineScript migration's `Json` requirement
-// (echidna `[migration-roadmap.rescript-to-affinescript]`, Client.res):
-// request bodies are built with the encoders + `stringify`, and backend
-// responses are inspected with the decoders.
+// `Json` is opaque: outside this module a value can only be built by the
+// encoders below, and each encoder checks what I-JSON requires before it
+// returns a value:
 //
-// `Json` is a pure recursive sum type (not the opaque `Deno.Json`
-// host handle): the decoders need an inspectable structure, and a pure
-// ADT keeps the module self-contained and exercised by the #136 AOT
-// gate. Object payloads use the assoc-list shape `[(String, Json)]` —
-// the same representation as `dict.affine` (echidna#64), so a decoded
-// object feeds `dict::get` directly.
+//   * numbers are finite, and an Int is within +/-(2^53 - 1), so every
+//     number is exactly an IEEE double (`encode_int`, `encode_float`);
+//   * strings and keys are sequences of Unicode scalar values with no
+//     noncharacter: no lone surrogate, no U+FDD0..U+FDEF and no U+xFFFE or
+//     U+xFFFF (RFC 7493 2.1; `encode_string`, `encode_text`);
+//   * object keys are unique, and an object keeps its members in JCS order,
+//     sorted by UTF-16 code units (`encode_object`).
 //
-// Scope (echidna#63 "What is needed"): the `Json` type, the decode_*
-// and encode_* combinators, and `stringify`.
+// So every `Json` value has exactly one canonical text, and `stringify` is
+// total: it writes that text, the bytes RFC 8785 specifies (ECMAScript
+// string escaping, ECMAScript `Number::toString`, no whitespace). Two values
+// are equal exactly when their texts are.
 //
-// v0.3 (this revision) — adds the `parse` bridge as a thin wrapper
-// over the `hyperpolymath/hpm-json-rsr` Zig FFI surface (11 exports).
-// The wrapper does NOT hand-roll a JSON parser: `hpm_json_parse`
-// owns parsing + arena allocation, and AffineScript-side functions
-// tree-walk the resulting opaque `HpmJsonValue` handle into the AS
-// `Json` sum type. Object members are enumerated through
-// `hpm_json_object_len` / `hpm_json_object_key` (v0.4). Those two are
-// lowered on the ESM backend; the matching hpm-json-rsr Zig exports are
-// not merged yet, so native targets cannot link them until they are.
+// `Json` is a pure recursive sum type (not the opaque `Deno.Json` host
+// handle). Object members use the assoc-list shape `[(String, Json)]`, the
+// same representation as `dict.affine` (echidna#64), so a decoded object
+// feeds `dict::get` directly.
+//
+// Parsing goes through the `hyperpolymath/hpm-json-rsr` FFI surface
+// (`parse`, then `to_json`), which builds values through the same checks.
+// One gap stays: the host parser keeps the last of two members with the
+// same key, so `to_json` cannot see a duplicate in the source text.
+//
+// A `Json` is a value: the encoders copy the arrays they are given and the
+// decoders return copies, so no array a caller holds is part of one.
 
 module json;
 
-use prelude::{ Option, Some, None };
+use prelude::{ Option, Some, None, Result, Ok, Err };
 use string::{ join };
 
 // ============================================================================
 // The JSON value
 // ============================================================================
 
-pub type Json =
-    JNull
-  | JBool(Bool)
-  | JInt(Int)
-  | JFloat(Float)
-  | JString(String)
-  | JArray([Json])
-  | JObject([(String, Json)])
+pub opaque enum Json {
+  JNull,
+  JBool(Bool),
+  JInt(Int),
+  JFloat(Float),
+  JString(String),
+  JArray([Json]),
+  JObject([(String, Json)])
+}
+
+/// Why a value is not I-JSON, so has no canonical text.
+pub enum JsonError {
+  /// NaN or an infinity: JSON has no spelling for either.
+  NonFiniteNumber,
+  /// An Int outside +/-(2^53 - 1), which an IEEE double cannot hold
+  /// exactly (owner ruling: reject, never round).
+  UnsafeInteger(Int),
+  /// A string or key that is not a sequence of Unicode scalar values.
+  IllFormedText,
+  /// A string or key holding this noncharacter code point.
+  Noncharacter(Int),
+  /// Two members of one object with this key.
+  DuplicateKey(String),
+  /// A parsed handle that does not describe a JSON value.
+  NotJson
+}
+
+/// A one-line description of the error.
+pub fn error_message(e: JsonError) -> String {
+  match e {
+    NonFiniteNumber => "NaN and Infinity have no JSON form",
+    UnsafeInteger(n) => "integer " ++ int_to_string(n) ++ " is outside +/-(2^53 - 1)",
+    IllFormedText => "text is not a sequence of Unicode scalar values",
+    Noncharacter(c) => "text holds the Unicode noncharacter at code point " ++ int_to_string(c),
+    DuplicateKey(k) => "duplicate object key " ++ quote(k),
+    NotJson => "the parsed value is not JSON"
+  }
+}
+
+/// The largest integer an IEEE double holds exactly, 2^53 - 1. A Float,
+/// because an Int is 32 bits on core WASM.
+pub const MAX_SAFE_INTEGER: Float = 9007199254740991.0;
+
+/// Within +/-(2^53 - 1). Compared in Float: where Int is wider than 53
+/// bits, float(n) rounds an Int beyond 2^53 to at least 2^53, still outside.
+fn is_safe_int(n: Int) -> Bool {
+  let x = float(n);
+  x >= 0.0 - MAX_SAFE_INTEGER && x <= MAX_SAFE_INTEGER
+}
+
+/// U+FDD0..U+FDEF, or one of the last two code points of a plane.
+fn is_noncharacter(c: Int) -> Bool {
+  if c >= 64976 && c <= 65007 {
+    return true;
+  }
+  let mut plane_end = 65534;
+  while plane_end <= 1114110 {
+    if c == plane_end || c == plane_end + 1 {
+      return true;
+    }
+    plane_end = plane_end + 65536;
+  }
+  false
+}
+
+fn noncharacter_in(s: String) -> Option<JsonError> {
+  for c in code_points(s) {
+    if is_noncharacter(c) {
+      return Some(Noncharacter(c));
+    }
+  }
+  None
+}
+
+/// Why `s` cannot be a JSON string or key, if it cannot.
+fn text_error(s: String) -> Option<JsonError> {
+  match scalar_text(s) {
+    Some(_t) => noncharacter_in(s),
+    None => Some(IllFormedText)
+  }
+}
 
 // ============================================================================
 // Encoders (typed value -> Json)
@@ -59,25 +138,64 @@ pub fn encode_bool(b: Bool) -> Json {
   JBool(b)
 }
 
-pub fn encode_int(n: Int) -> Json {
-  JInt(n)
+/// An integer, if it is within +/-(2^53 - 1).
+pub fn encode_int(n: Int) -> Result<Json, JsonError> {
+  if is_safe_int(n) {
+    Ok(JInt(n))
+  } else {
+    Err(UnsafeInteger(n))
+  }
 }
 
-pub fn encode_float(f: Float) -> Json {
-  JFloat(f)
+/// A float, if it is finite.
+pub fn encode_float(f: Float) -> Result<Json, JsonError> {
+  if is_finite(f) { Ok(JFloat(f)) } else { Err(NonFiniteNumber) }
 }
 
-pub fn encode_string(s: String) -> Json {
-  JString(s)
+/// A string, if it is a sequence of Unicode scalar values with no
+/// noncharacter. A String from a JS host may hold a lone surrogate.
+pub fn encode_string(s: String) -> Result<Json, JsonError> {
+  match text_error(s) {
+    Some(e) => Err(e),
+    None => Ok(JString(s))
+  }
+}
+
+/// A string already known to hold no lone surrogate: only the noncharacter
+/// check is left.
+pub fn encode_text(t: ScalarText) -> Result<Json, JsonError> {
+  let s = scalar_text_to_string(t);
+  match noncharacter_in(s) {
+    Some(e) => Err(e),
+    None => Ok(JString(s))
+  }
 }
 
 pub fn encode_array(xs: [Json]) -> Json {
-  JArray(xs)
+  JArray(xs[0:len(xs)])
 }
 
-/// Build an object from `(key, Json)` pairs (same shape as `dict`).
-pub fn encode_object(fields: [(String, Json)]) -> Json {
-  JObject(fields)
+/// An object from `(key, Json)` pairs, in any order. The members are kept
+/// sorted by UTF-16 code units of their keys (JCS order). Two members with
+/// the same key, or an ill-formed key, are an error.
+pub fn encode_object(fields: [(String, Json)]) -> Result<Json, JsonError> {
+  for (k, _v) in fields {
+    match text_error(k) {
+      Some(e) => { return Err(e); },
+      None => {}
+    }
+  }
+  let sorted = sort_members(fields);
+  let mut i = 1;
+  while i < len(sorted) {
+    let (a, _x) = sorted[i - 1];
+    let (b, _y) = sorted[i];
+    if a == b {
+      return Err(DuplicateKey(b));
+    }
+    i = i + 1;
+  }
+  Ok(JObject(sorted))
 }
 
 // ============================================================================
@@ -87,7 +205,7 @@ pub fn encode_object(fields: [(String, Json)]) -> Json {
 // malformed backend data (Client.res pattern).
 // ============================================================================
 
-/// `Some(())`-style null check: `true` iff the value is JSON `null`.
+/// `true` iff the value is JSON `null`.
 pub fn decode_null(j: Json) -> Bool {
   match j {
     JNull => true,
@@ -102,6 +220,9 @@ pub fn decode_bool(j: Json) -> Option<Bool> {
   }
 }
 
+/// An integer. A float with no fractional part is not one: JSON numbers
+/// are doubles, but this decoder answers only for values built as Int (a
+/// parsed number with no fractional part is built as Int).
 pub fn decode_int(j: Json) -> Option<Int> {
   match j {
     JInt(n) => Some(n),
@@ -109,9 +230,11 @@ pub fn decode_int(j: Json) -> Option<Int> {
   }
 }
 
+/// A number, Int or Float, as a Float.
 pub fn decode_float(j: Json) -> Option<Float> {
   match j {
     JFloat(f) => Some(f),
+    JInt(n) => Some(float(n)),
     _ => None
   }
 }
@@ -125,16 +248,16 @@ pub fn decode_string(j: Json) -> Option<String> {
 
 pub fn decode_array(j: Json) -> Option<[Json]> {
   match j {
-    JArray(xs) => Some(xs),
+    JArray(xs) => Some(xs[0:len(xs)]),
     _ => None
   }
 }
 
-/// Decode an object to its `(key, Json)` pairs — feed straight into
+/// An object's `(key, Json)` pairs, in JCS order: feed straight into
 /// `dict::get` for field lookup.
 pub fn decode_object(j: Json) -> Option<[(String, Json)]> {
   match j {
-    JObject(fields) => Some(fields),
+    JObject(fields) => Some(fields[0:len(fields)]),
     _ => None
   }
 }
@@ -156,57 +279,157 @@ pub fn get_field(j: Json, key: String) -> Option<Json> {
 }
 
 // ============================================================================
-// Serialisation (Json -> String)
+// JCS order: UTF-16 code units
+// ============================================================================
+
+/// `f` is neither NaN nor an infinity (both make `f - f` NaN).
+fn is_finite(f: Float) -> Bool {
+  f - f == 0.0
+}
+
+/// Compare two code points by the UTF-16 code units that encode them. A
+/// code point above U+FFFF starts with a high surrogate (U+D800..U+DBFF),
+/// so it sorts after U+0000..U+D7FF and before U+E000..U+FFFF; two such
+/// code points, or two in the BMP, keep code point order. A well-formed
+/// string holds no surrogate code point, so the two never tie.
+fn cmp_unit(a: Int, b: Int) -> Int {
+  let a_astral = a > 65535;
+  let b_astral = b > 65535;
+  let ka = if a_astral && !b_astral { 55296 } else { a };
+  let kb = if b_astral && !a_astral { 55296 } else { b };
+  if ka < kb { 0 - 1 } else if ka > kb { 1 } else { 0 }
+}
+
+/// Order two well-formed keys by UTF-16 code units (RFC 8785 3.2.3).
+/// Comparing code point by code point gives the same answer: at the first
+/// code point that differs, the code units differ too (see `cmp_unit`), and
+/// a key that is a prefix in code points is a prefix in code units.
+pub fn compare_keys(a: String, b: String) -> Int {
+  let ca = code_points(a);
+  let cb = code_points(b);
+  let na = len(ca);
+  let nb = len(cb);
+  let mut i = 0;
+  while i < na && i < nb {
+    let c = cmp_unit(ca[i], cb[i]);
+    if c != 0 {
+      return c;
+    }
+    i = i + 1;
+  }
+  if na < nb { 0 - 1 } else if na > nb { 1 } else { 0 }
+}
+
+/// Merge sort of members by key: stable, n log n comparisons.
+fn sort_members(xs: [(String, Json)]) -> [(String, Json)] {
+  let n = len(xs);
+  if n <= 1 {
+    xs[0:n]
+  } else {
+    let mid = n / 2;
+    let left = sort_members(xs[0:mid]);
+    let right = sort_members(xs[mid:n]);
+    let mut out = [];
+    let mut i = 0;
+    let mut j = 0;
+    while i < len(left) && j < len(right) {
+      let (ka, va) = left[i];
+      let (kb, vb) = right[j];
+      if compare_keys(kb, ka) < 0 {
+        out = out ++ [(kb, vb)];
+        j = j + 1;
+      } else {
+        out = out ++ [(ka, va)];
+        i = i + 1;
+      }
+    }
+    out ++ left[i:len(left)] ++ right[j:len(right)]
+  }
+}
+
+// ============================================================================
+// Serialisation (Json -> String): JCS
 // ============================================================================
 
 /// Map a nibble (0-15) to its lowercase hex digit.
-fn hex_digit(n: Int) -> String {
-  let table = "0123456789abcdef";
-  if n >= 0 && n < 16 {
-    string_sub(table, n, 1)
+fn hex_digit(n: Int) -> Int {
+  if n < 10 { 48 + n } else { 87 + n }
+}
+
+/// The code point needs an escape in a JSON string (RFC 8785 3.2.2.2:
+/// quote, backslash and C0 controls; everything else is written as is).
+fn needs_escape(c: Int) -> Bool {
+  c < 32 || c == 34 || c == 92
+}
+
+/// Quote and escape a well-formed string as ECMAScript `JSON.stringify`
+/// does: `\"`, `\\`, the five short control escapes, `\u00xx` (lower-case
+/// hex) for the rest of C0, and every other code point verbatim.
+fn quote(s: String) -> String {
+  let cps = code_points(s);
+  let mut plain = true;
+  for c in cps {
+    if needs_escape(c) {
+      plain = false;
+    }
+  }
+  if plain {
+    "\"" ++ s ++ "\""
   } else {
-    "0"
+    let mut out = [34];
+    for c in cps {
+      if c == 34 {
+        out = out ++ [92, 34];
+      } else if c == 92 {
+        out = out ++ [92, 92];
+      } else if c == 8 {
+        out = out ++ [92, 98];
+      } else if c == 12 {
+        out = out ++ [92, 102];
+      } else if c == 10 {
+        out = out ++ [92, 110];
+      } else if c == 13 {
+        out = out ++ [92, 114];
+      } else if c == 9 {
+        out = out ++ [92, 116];
+      } else if c < 32 {
+        // c < 32, so the high nibble is 0 or 1.
+        let hi = if c >= 16 { 1 } else { 0 };
+        out = out ++ [92, 117, 48, 48, hex_digit(hi), hex_digit(c - hi * 16)];
+      } else {
+        out = out ++ [c];
+      }
+    }
+    string_from_code_points(out ++ [34])
   }
 }
 
-/// Escape one source character (given by its code point) for inclusion
-/// in a JSON string literal. Handles the JSON-mandatory escapes plus
-/// `\u00XX` for the remaining C0 control characters.
-fn escape_char(s: String, i: Int) -> String {
-  let code = char_to_int(string_get(s, i));
-  if code == 34 {
-    "\\\""
-  } else if code == 92 {
-    "\\\\"
-  } else if code == 8 {
-    "\\b"
-  } else if code == 12 {
-    "\\f"
-  } else if code == 10 {
-    "\\n"
-  } else if code == 13 {
-    "\\r"
-  } else if code == 9 {
-    "\\t"
-  } else if code < 32 {
-    let hi = code / 16;
-    let lo = code - hi * 16;
-    "\\u00" ++ hex_digit(hi) ++ hex_digit(lo)
-  } else {
-    string_sub(s, i, 1)
+/// The canonical text of a value: RFC 8785 JCS, no whitespace. Total,
+/// because every `Json` is I-JSON by construction. An Int prints as its
+/// digits, which for |n| <= 2^53 - 1 is what ECMAScript prints for the
+/// same double; a Float prints with ECMAScript `Number::toString`.
+pub fn stringify(j: Json) -> String {
+  match j {
+    JNull => "null",
+    JBool(b) => if b { "true" } else { "false" },
+    JInt(n) => int_to_string(n),
+    JFloat(f) => float_to_string(f),
+    JString(s) => quote(s),
+    JArray(xs) => {
+      let mut parts = [];
+      for x in xs {
+        parts = parts ++ [stringify(x)];
+      }
+      "[" ++ join(parts, ",") ++ "]"
+    },
+    JObject(fields) => {
+      let mut parts = [];
+      for (k, v) in fields {
+        parts = parts ++ [quote(k) ++ ":" ++ stringify(v)];
+      }
+      "{" ++ join(parts, ",") ++ "}"
+    }
   }
-}
-
-/// Quote and escape a string as a JSON string literal.
-fn escape_string(s: String) -> String {
-  let n = len(s);
-  let mut out = "\"";
-  let mut i = 0;
-  while i < n {
-    out = out ++ escape_char(s, i);
-    i = i + 1;
-  }
-  out ++ "\""
 }
 
 // ============================================================================
@@ -266,27 +489,35 @@ pub fn parse(src: String) -> Option<HpmJsonValue> {
   hpm_json_parse(src)
 }
 
-/// Tree-walk an `HpmJsonValue` into the AS `Json` sum. Objects keep their
-/// members in the order `hpm_json_object_key` reports them.
+/// Tree-walk an `HpmJsonValue` into a `Json`, through the same checks as
+/// the encoders: a number that parsed to an infinity (`1e400`), a string or
+/// key with a lone surrogate (`"\ud800"`), or a handle that is not JSON is
+/// an error. A number with no fractional part is an Int when it is within
+/// +/-(2^53 - 1) and a Float otherwise (`1e300` is a double, not an Int).
+/// Objects are put in JCS order. The host parser has already kept the last
+/// of two members with the same key, so a duplicate in the source text is
+/// not seen here.
 ///
 /// Recursively `hpm_json_free`s every child handle the walk allocates;
 /// the root handle is the caller's responsibility (matches the parse
 /// ownership contract).
-pub fn to_json(val: HpmJsonValue) -> Option<Json> {
+pub fn to_json(val: HpmJsonValue) -> Result<Json, JsonError> {
   let t = hpm_json_type(val);
   if t == 0 {
-    Some(JNull)
+    Ok(JNull)
   } else if t == 1 {
-    Some(JBool(hpm_json_bool(val) == 1))
+    Ok(JBool(hpm_json_bool(val) == 1))
   } else if t == 2 {
-    Some(JInt(hpm_json_int(val)))
+    let n = hpm_json_int(val);
+    if is_safe_int(n) {
+      Ok(JInt(n))
+    } else {
+      encode_float(hpm_json_float(val))
+    }
   } else if t == 3 {
-    // JSON has no Infinity or NaN: a value that parsed to one (`1e400`)
-    // has no JSON form, so it does not convert.
-    let f = hpm_json_float(val);
-    if f - f == 0.0 { Some(JFloat(f)) } else { None }
+    encode_float(hpm_json_float(val))
   } else if t == 4 {
-    Some(JString(hpm_json_string(val)))
+    encode_string(hpm_json_string(val))
   } else if t == 5 {
     let n = hpm_json_array_len(val);
     let mut acc = [];
@@ -294,24 +525,20 @@ pub fn to_json(val: HpmJsonValue) -> Option<Json> {
     while i < n {
       match hpm_json_array_get(val, i) {
         Some(child) => {
-          match to_json(child) {
-            Some(j) => {
-              acc = acc ++ [j];
-              hpm_json_free(child);
-            },
-            None => {
-              hpm_json_free(child);
-              return None;
-            }
+          let r = to_json(child);
+          hpm_json_free(child);
+          match r {
+            Ok(j) => { acc = acc ++ [j]; },
+            Err(e) => { return Err(e); }
           }
         },
         None => {
-          return None;
+          return Err(NotJson);
         }
       };
       i = i + 1;
     }
-    Some(JArray(acc))
+    Ok(JArray(acc))
   } else if t == 6 {
     let n = hpm_json_object_len(val);
     let mut fields = [];
@@ -321,56 +548,40 @@ pub fn to_json(val: HpmJsonValue) -> Option<Json> {
         Some(k) => {
           match hpm_json_object_get(val, k) {
             Some(child) => {
-              match to_json(child) {
-                Some(j) => {
-                  fields = fields ++ [(k, j)];
-                  hpm_json_free(child);
-                },
-                None => {
-                  hpm_json_free(child);
-                  return None;
-                }
+              let r = to_json(child);
+              hpm_json_free(child);
+              match r {
+                Ok(j) => { fields = fields ++ [(k, j)]; },
+                Err(e) => { return Err(e); }
               }
             },
             None => {
-              return None;
+              return Err(NotJson);
             }
           }
         },
         None => {
-          return None;
+          return Err(NotJson);
         }
       };
       i = i + 1;
     }
-    Some(JObject(fields))
+    encode_object(fields)
   } else {
     // tag -1 (null val) — defensive: shouldn't reach here.
-    None
+    Err(NotJson)
   }
 }
 
-/// Serialise a `Json` value to a compact JSON string.
-pub fn stringify(j: Json) -> String {
-  match j {
-    JNull => "null",
-    JBool(b) => if b { "true" } else { "false" },
-    JInt(n) => int_to_string(n),
-    JFloat(f) => float_to_string(f),
-    JString(s) => escape_string(s),
-    JArray(xs) => {
-      let mut parts = [];
-      for x in xs {
-        parts = parts ++ [stringify(x)];
-      }
-      "[" ++ join(parts, ",") ++ "]"
+/// Parse `src` and convert it in one step, freeing the handle: `None` for
+/// text that does not parse, `Some(Err(e))` for JSON that is not I-JSON.
+pub fn parse_json(src: String) -> Option<Result<Json, JsonError>> {
+  match parse(src) {
+    Some(h) => {
+      let r = to_json(h);
+      hpm_json_free(h);
+      Some(r)
     },
-    JObject(fields) => {
-      let mut parts = [];
-      for (k, v) in fields {
-        parts = parts ++ [escape_string(k) ++ ":" ++ stringify(v)];
-      }
-      "{" ++ join(parts, ",") ++ "}"
-    }
+    None => None
   }
 }

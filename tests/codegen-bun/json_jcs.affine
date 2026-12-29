@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: MPL-2.0
+// stdlib json is canonical by construction: every Json is I-JSON, and
+// stringify writes its RFC 8785 (JCS) text. The harness compares the bytes
+// with an independent JCS (in the harness) and checks every rejection.
+
+use prelude::{ Option, Some, None, Result, Ok, Err };
+use json::{ Json, JsonError, parse_json, stringify, error_message, encode_int,
+            encode_float, encode_string, encode_object, encode_array,
+            encode_null, decode_object, compare_keys };
+
+fn show(r: Result<Json, JsonError>) -> String {
+  match r {
+    Ok(j) => stringify(j),
+    Err(e) => "!" ++ error_message(e)
+  }
+}
+
+/// Parse, convert and write; "?" for text that does not parse.
+pub fn canon(src: String) -> String {
+  match parse_json(src) {
+    Some(r) => show(r),
+    None => "?"
+  }
+}
+
+pub fn int_text(n: Int) -> String { show(encode_int(n)) }
+
+pub fn float_text(f: Float) -> String { show(encode_float(f)) }
+
+pub fn string_text(s: String) -> String { show(encode_string(s)) }
+
+/// An object of two null members, keys in the order given.
+pub fn object2(a: String, b: String) -> String {
+  show(encode_object([(a, encode_null()), (b, encode_null())]))
+}
+
+/// An array holding an object with one member whose key is `k`.
+pub fn nested_key(k: String) -> String {
+  match encode_object([(k, encode_null())]) {
+    Ok(o) => stringify(encode_array([o])),
+    Err(e) => "!" ++ error_message(e)
+  }
+}
+
+pub fn cmp(a: String, b: String) -> Int { compare_keys(a, b) }
+
+/// A checked object stays as it was after the caller mutates the array it
+/// passed in, and after mutating the array `decode_object` returned.
+pub fn after_input_mutation() -> String {
+  let mut fields = [("a", encode_null())];
+  match encode_object(fields) {
+    Ok(j) => { fields[0] = ("a", encode_array([])); stringify(j) },
+    Err(e) => "!" ++ error_message(e)
+  }
+}
+
+pub fn after_decode_mutation() -> String {
+  match encode_object([("a", encode_null()), ("b", encode_null())]) {
+    Ok(j) => match decode_object(j) {
+      Some(fs) => { let mut fields = fs; fields[1] = fields[0]; stringify(j) },
+      None => "?"
+    },
+    Err(e) => "!" ++ error_message(e)
+  }
+}

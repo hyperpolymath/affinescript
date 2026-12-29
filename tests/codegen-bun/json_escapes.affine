@@ -3,14 +3,21 @@
 // quote, backslash and control characters), and to_json must reject numbers
 // JSON cannot represent.
 
-use prelude::{ Option, Some, None };
-use json::{ Json, JArray, JString, parse, to_json, stringify };
+use prelude::{ Option, Some, None, Result, Ok, Err };
+use json::{ Json, JsonError, parse_json, encode_array, encode_string, stringify,
+            error_message };
 
 pub fn roundtrip(src: String) -> String {
-  match parse(src) {
-    Some(h) => match to_json(h) { Some(j) => stringify(j), None => "<none>" },
+  match parse_json(src) {
+    Some(Ok(j)) => stringify(j),
+    Some(Err(_e)) => "<none>",
     None => "<parse-fail>"
   }
 }
 
-pub fn quote(s: String) -> String { stringify(JArray([JString(s)])) }
+pub fn quote(s: String) -> String {
+  match encode_string(s) {
+    Ok(j) => stringify(encode_array([j])),
+    Err(e) => "<" ++ error_message(e) ++ ">"
+  }
+}

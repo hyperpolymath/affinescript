@@ -1,5 +1,21 @@
 // SPDX-License-Identifier: MPL-2.0
 import * as subject from "./json_object_keys.bun.js";
+// Reference JCS (RFC 8785): the algorithm the RFC specifies, written with the
+// ECMAScript built-ins it is defined by. JSON.stringify gives the string
+// escaping (3.2.2.2) and Number::toString (3.2.2.3); the default
+// Array.prototype.sort compares UTF-16 code units (3.2.3). It shares no code
+// with stdlib/json.affine, so it is an independent oracle.
+function byCodeUnits(a, b) {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+function canonicalize(v) {
+  if (v === null || typeof v !== "object") return JSON.stringify(v);
+  if (Array.isArray(v)) return "[" + v.map(canonicalize).join(",") + "]";
+  return "{" + Object.keys(v).sort(byCodeUnits)
+    .map((k) => JSON.stringify(k) + ":" + canonicalize(v[k])).join(",") + "}";
+}
 
 const expect = (label, got, want) => {
   const g = JSON.stringify(got), w = JSON.stringify(want);
@@ -24,7 +40,8 @@ for (const v of ["q\"uote", "back\\slash", "nl\nx", "cr\rtab\t", "bs\bff\f", "c\
   const out = subject.roundtrip(src);
   let back;
   try { back = JSON.parse(out); } catch (e) { throw new Error(`invalid JSON for ${JSON.stringify(v)}: ${out}`); }
-  expect(`string escapes ${JSON.stringify(v)}`, back, JSON.parse(src));
+  expect(`string escapes ${JSON.stringify(v)}`, canonicalize(back), canonicalize(JSON.parse(src)));
+  expect(`JCS bytes ${JSON.stringify(v)}`, out, canonicalize(JSON.parse(src)));
 }
 // Inherited enumerable keys are not members.
 Object.prototype.inheritedProbe = 1;

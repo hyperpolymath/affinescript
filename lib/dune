@@ -41,6 +41,7 @@
   face_pragma
   formatter
   int_div_classifier
+  float_lit
   jcs
   bash_codegen
   cuda_codegen
