@@ -2194,10 +2194,10 @@ let rec pure_expr (e : expr) : bool =
 
 let hoist_counter = ref 0
 
-(** Bind [e] to a fresh name unless it is pure. The name cannot be written
-    in a program: source identifiers do not contain `$`. *)
-let hoist_value (e : expr) : stmt list * expr =
-  if pure_expr e then ([], e)
+(** Bind [e] to a fresh name unless it is pure and not [force]d. The name
+    cannot be written in a program: source identifiers do not contain `$`. *)
+let hoist_value ?(force = false) (e : expr) : stmt list * expr =
+  if (not force) && pure_expr e then ([], e)
   else begin
     incr hoist_counter;
     let id = { name = Printf.sprintf "__div$%d" !hoist_counter; span = Span.dummy } in
@@ -2217,7 +2217,11 @@ let rec hoist_place (p : expr) : stmt list * expr =
   | ExprTupleIndex (b, i) ->
     let (s, b') = hoist_value b in (s, ExprTupleIndex (b', i))
   | ExprIndex (b, i) ->
-    let (s1, b') = hoist_value b in
+    (* A pure base is not a stable one: an index with an effect can replace
+       what the base reads (`rows[0][f(rows)]`, where [f] reassigns
+       `rows[0]`). JS reads the base first, so when the index has an effect
+       the base is bound first, pure or not. *)
+    let (s1, b') = hoist_value ~force:(not (pure_expr i)) b in
     let (s2, i') = hoist_value i in
     (s1 @ s2, ExprIndex (b', i'))
   | _ -> ([], p)

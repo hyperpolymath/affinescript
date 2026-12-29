@@ -545,7 +545,8 @@ let rec expr_contains_return (e : expr) : bool =
   | ExprLet { el_value; el_body; _ } ->
     expr_contains_return el_value
     || (match el_body with Some e -> expr_contains_return e | None -> false)
-  | ExprBinary (a, _, b) -> expr_contains_return a || expr_contains_return b
+  | ExprBinary (a, _, b) | ExprFloatBinary (a, _, b) ->
+    expr_contains_return a || expr_contains_return b
   | ExprUnary (_, x) -> expr_contains_return x
   | ExprApp (f, args) ->
     expr_contains_return f || List.exists expr_contains_return args

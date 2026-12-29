@@ -724,11 +724,14 @@ be `-0` on the JS family (`0 - 0`, `-1 * 0`, `Math.trunc(-0.5)`), which
 `float()` makes visible; and an Int division by zero gives `Infinity` on the JS
 family where the interpreter errors and wasm traps.
 | `fixed`
-| `test/test_int_div_typed.ml` (24 cases; with the Bun, JS or userscript
+| `test/test_int_div_typed.ml` (27 cases; with the Bun, JS or userscript
 refusal removed, or `elaborate_division` accepting an unchecked program, a
 refusal case passes the unelaborated `/`; with compound assignment typed by its
 right side alone, the 3 ill-typed cases are accepted and a Float `/=` is
-truncated), the
+truncated; with `expr_contains_return` blind to `ExprFloatBinary`, a
+`return` inside a Float division is lowered into an IIFE instead of refused;
+with a pure base left unbound before an effectful index, `rows[0][f(rows)] /=`
+writes the row `f` installed), the
 `division follows types (#478)` case of `test/test_interp_eval.ml`, and
 `tests/codegen-bun/int_div_typed.affine` (with the Float mark dropped, an
 imported module left unelaborated, or the place not hoisted, the interpreter and

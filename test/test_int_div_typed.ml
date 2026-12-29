@@ -107,13 +107,15 @@ let run_js js =
   List.filter (( <> ) "") (String.split_on_char '\n' out)
 
 (* The checked, elaborated, flattened program, as the CLI builds it. *)
-let typed_flat () =
-  let prog, ctx, loader, r = check program in
+let typed_flat_of src =
+  let prog, ctx, loader, r = check src in
   (match r with
    | Ok _ -> ()
    | Error e -> Alcotest.fail (Typecheck.format_type_error e));
   (Module_loader.flatten_imports loader (Typecheck.elaborate_division prog),
    ctx.symbols)
+
+let typed_flat () = typed_flat_of program
 
 let runs_like_interp what emit () =
   if not (bun_available ()) then
@@ -140,6 +142,51 @@ let userscript_divides_by_type () =
       (Test_int_div_js.count_occurrences ~needle:"Math.trunc(" js);
     Alcotest.(check int) "two Float divisions stay Float" 2
       (Test_int_div_js.count_occurrences ~needle:" / 2.0)" js)
+
+(* ---- elaboration keeps what the backends rely on --------------------- *)
+
+(* A `return` inside a Float division is refused as one inside an Int
+   division is. [Ast.expr_contains_return] did not look inside an
+   [ExprFloatBinary], so the Bun backend lowered the return into an IIFE and
+   [f] returned 1.0. *)
+let return_in_division_refused what src () =
+  let flat, symbols = typed_flat_of src in
+  match Codegen_deno.codegen_bun flat symbols with
+  | Ok _ -> Alcotest.failf "%s: a return inside a division was lowered" what
+  | Error msg ->
+    Alcotest.(check bool) (what ^ ": " ^ msg) true
+      (Test_int_div_js.contains ~needle:"return" msg)
+
+(* A place's base is read before its index runs, as JS reads it: here the
+   index replaces `rows[0]`, and the division must land in the row it
+   replaced, leaving the new row's 20 (the interpreter gives 20). Binding
+   only the impure index read the new row and gave 10. *)
+let place_order = {|
+fn replace_first(mut rows: [[Float]]) -> Int { rows[0] = [20.0]; 0 }
+fn replace_first_int(mut rows: [[Int]]) -> Int { rows[0] = [20]; 0 }
+pub fn g() -> Float {
+  let mut rows = [[9.0]];
+  rows[0][replace_first(rows)] /= 2.0;
+  rows[0][0]
+}
+pub fn h() -> Int {
+  let mut rows = [[9]];
+  rows[0][replace_first_int(rows)] /= 2;
+  rows[0][0]
+}
+|}
+
+let base_read_before_index () =
+  if not (bun_available ()) then
+    Printf.printf "SKIP base_read_before_index: bun not installed\n%!"
+  else begin
+    let flat, symbols = typed_flat_of place_order in
+    match Codegen_deno.codegen_bun flat symbols with
+    | Error e -> Alcotest.fail e
+    | Ok js ->
+      Alcotest.(check (list string)) "g() h()" [ "20 20" ]
+        (run_js (js ^ "\nconsole.log(g(), h());\n"))
+  end
 
 (* ---- an unelaborated program is refused ------------------------------- *)
 
@@ -192,7 +239,15 @@ let tests =
       Alcotest.test_case "elaborate_division refuses an unchecked program" `Quick
         elaborate_refuses_unchecked;
       Alcotest.test_case "elaborate_division refuses a rebuilt program" `Quick
-        elaborate_refuses_rebuilt ]
+        elaborate_refuses_rebuilt;
+      Alcotest.test_case "a return inside a Float division is refused" `Quick
+        (return_in_division_refused "Float"
+           "pub fn f() -> Float { let _ = { 8.0 / { return 6.0; 2.0 } }; 1.0 }\n");
+      Alcotest.test_case "a return inside an Int division is refused" `Quick
+        (return_in_division_refused "Int"
+           "pub fn f() -> Int { let _ = { 8 / { return 6; 2 } }; 1 }\n");
+      Alcotest.test_case "a place's base is read before its index runs" `Quick
+        base_read_before_index ]
   @ List.concat_map (fun (name, emit) ->
       [ Alcotest.test_case (name ^ " refuses an unelaborated /") `Quick
           (refuses name emit division);
