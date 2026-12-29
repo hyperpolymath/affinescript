@@ -70,7 +70,7 @@ let rec expr_of (v : Yojson.Basic.t) : string =
 let prelude =
   "use prelude::{ Option, Some, None, Result, Ok, Err };\n\
    use json::{ Json, JsonError, stringify, error_message, encode_null, encode_bool,\n\
-  \            encode_int, encode_float, encode_string, encode_array, encode_object };\n\
+  \            encode_int, encode_float, encode_string, encode_array, encode_object, decode_object };\n\
    fn un(r: Result<Json, JsonError>) -> Json {\n\
   \  match r { Ok(j) => j, Err(e) => match encode_string(\"!\" ++ error_message(e)) { Ok(j) => j, Err(_e) => encode_null() } }\n\
    }\n\
@@ -87,8 +87,8 @@ let prelude =
 let palette =
   [| "a"; "Z"; "0"; " "; "\""; "\\"; "/"; "\n"; "\t"; "\r"; "\001"; "\031";
      "\127"; "\194\128"; "\195\169"; "\226\128\168"; "\237\159\191";
-     "\238\128\128"; "\239\191\191"; "\240\159\152\128"; "\240\144\128\128";
-     "\244\143\191\191"; "\226\130\172"; "\239\172\179" |]
+     "\238\128\128"; "\239\191\189"; "\240\159\152\128"; "\240\144\128\128";
+     "\244\143\191\189"; "\226\130\172"; "\239\172\179" |]
 
 let rand_string () =
   String.concat "" (List.init (Random.int 6) (fun _ -> palette.(Random.int (Array.length palette))))
@@ -167,6 +167,19 @@ let test_rejections () =
       ("dup", "err(encode_object([(\"k\", encode_null()), (\"j\", encode_null()), (\"k\", encode_null())]))",
        "!duplicate object key \"k\"");
       ("sorted", "err(encode_object([(\"b\", encode_null()), (\"a\", encode_null())]))",
+       "{\"a\":null,\"b\":null}");
+      ("nonchar_ffff", "err(encode_string(\"a\\xEF\\xBF\\xBF\"))",
+       "!text holds the Unicode noncharacter at code point 65535");
+      ("nonchar_fdd0", "err(encode_string(\"\\xEF\\xB7\\x90\"))",
+       "!text holds the Unicode noncharacter at code point 64976");
+      ("nonchar_10ffff_key", "err(encode_object([(\"\\xF4\\x8F\\xBF\\xBF\", encode_null())]))",
+       "!text holds the Unicode noncharacter at code point 1114111");
+      ("neighbour_fffd", "err(encode_string(\"\\xEF\\xBF\\xBD\"))", "\"\239\191\189\"");
+      ("mutate_input",
+       "{ let mut ms = [(\"a\", encode_null())]; match encode_object(ms) { Ok(j) => { ms[0] = (\"a\", encode_array([])); stringify(j) }, Err(e) => \"!\" } }",
+       "{\"a\":null}");
+      ("mutate_decoded",
+       "match encode_object([(\"a\", encode_null()), (\"b\", encode_null())]) { Ok(j) => match decode_object(j) { Some(fs) => { let mut ms = fs; ms[1] = ms[0]; stringify(j) }, None => \"?\" }, Err(e) => \"!\" }",
        "{\"a\":null,\"b\":null}") ]
   in
   let fns = List.map (fun (n, e, _) -> Printf.sprintf "pub fn %s() -> String { %s }\n" n e) cases in

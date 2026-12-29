@@ -10,9 +10,9 @@
 //
 //   * numbers are finite, and an Int is within +/-(2^53 - 1), so every
 //     number is exactly an IEEE double (`encode_int`, `encode_float`);
-//   * strings and keys are sequences of Unicode scalar values, so no lone
-//     surrogate (`encode_string` checks; `encode_text` takes text that is
-//     already checked);
+//   * strings and keys are sequences of Unicode scalar values with no
+//     noncharacter: no lone surrogate, no U+FDD0..U+FDEF and no U+xFFFE or
+//     U+xFFFF (RFC 7493 2.1; `encode_string`, `encode_text`);
 //   * object keys are unique, and an object keeps its members in JCS order,
 //     sorted by UTF-16 code units (`encode_object`).
 //
@@ -30,6 +30,9 @@
 // (`parse`, then `to_json`), which builds values through the same checks.
 // One gap stays: the host parser keeps the last of two members with the
 // same key, so `to_json` cannot see a duplicate in the source text.
+//
+// A `Json` is a value: the encoders copy the arrays they are given and the
+// decoders return copies, so no array a caller holds is part of one.
 
 module json;
 
@@ -59,6 +62,8 @@ pub enum JsonError {
   UnsafeInteger(Int),
   /// A string or key that is not a sequence of Unicode scalar values.
   IllFormedText,
+  /// A string or key holding this noncharacter code point.
+  Noncharacter(Int),
   /// Two members of one object with this key.
   DuplicateKey(String),
   /// A parsed handle that does not describe a JSON value.
@@ -71,13 +76,54 @@ pub fn error_message(e: JsonError) -> String {
     NonFiniteNumber => "NaN and Infinity have no JSON form",
     UnsafeInteger(n) => "integer " ++ int_to_string(n) ++ " is outside +/-(2^53 - 1)",
     IllFormedText => "text is not a sequence of Unicode scalar values",
+    Noncharacter(c) => "text holds the Unicode noncharacter at code point " ++ int_to_string(c),
     DuplicateKey(k) => "duplicate object key " ++ quote(k),
     NotJson => "the parsed value is not JSON"
   }
 }
 
-/// The largest Int an IEEE double holds exactly, 2^53 - 1.
-pub const MAX_SAFE_INT: Int = 9007199254740991;
+/// The largest integer an IEEE double holds exactly, 2^53 - 1. A Float,
+/// because an Int is 32 bits on core WASM.
+pub const MAX_SAFE_INTEGER: Float = 9007199254740991.0;
+
+/// Within +/-(2^53 - 1). Compared in Float: where Int is wider than 53
+/// bits, float(n) rounds an Int beyond 2^53 to at least 2^53, still outside.
+fn is_safe_int(n: Int) -> Bool {
+  let x = float(n);
+  x >= 0.0 - MAX_SAFE_INTEGER && x <= MAX_SAFE_INTEGER
+}
+
+/// U+FDD0..U+FDEF, or one of the last two code points of a plane.
+fn is_noncharacter(c: Int) -> Bool {
+  if c >= 64976 && c <= 65007 {
+    return true;
+  }
+  let mut plane_end = 65534;
+  while plane_end <= 1114110 {
+    if c == plane_end || c == plane_end + 1 {
+      return true;
+    }
+    plane_end = plane_end + 65536;
+  }
+  false
+}
+
+fn noncharacter_in(s: String) -> Option<JsonError> {
+  for c in code_points(s) {
+    if is_noncharacter(c) {
+      return Some(Noncharacter(c));
+    }
+  }
+  None
+}
+
+/// Why `s` cannot be a JSON string or key, if it cannot.
+fn text_error(s: String) -> Option<JsonError> {
+  match scalar_text(s) {
+    Some(_t) => noncharacter_in(s),
+    None => Some(IllFormedText)
+  }
+}
 
 // ============================================================================
 // Encoders (typed value -> Json)
@@ -94,7 +140,7 @@ pub fn encode_bool(b: Bool) -> Json {
 
 /// An integer, if it is within +/-(2^53 - 1).
 pub fn encode_int(n: Int) -> Result<Json, JsonError> {
-  if n >= 0 - MAX_SAFE_INT && n <= MAX_SAFE_INT {
+  if is_safe_int(n) {
     Ok(JInt(n))
   } else {
     Err(UnsafeInteger(n))
@@ -106,23 +152,27 @@ pub fn encode_float(f: Float) -> Result<Json, JsonError> {
   if is_finite(f) { Ok(JFloat(f)) } else { Err(NonFiniteNumber) }
 }
 
-/// A string, if it is a sequence of Unicode scalar values. A String the
-/// program built itself always is; one from a JS host may hold a lone
-/// surrogate.
+/// A string, if it is a sequence of Unicode scalar values with no
+/// noncharacter. A String from a JS host may hold a lone surrogate.
 pub fn encode_string(s: String) -> Result<Json, JsonError> {
-  match scalar_text(s) {
-    Some(t) => Ok(JString(scalar_text_to_string(t))),
-    None => Err(IllFormedText)
+  match text_error(s) {
+    Some(e) => Err(e),
+    None => Ok(JString(s))
   }
 }
 
-/// A string that is already checked.
-pub fn encode_text(t: ScalarText) -> Json {
-  JString(scalar_text_to_string(t))
+/// A string already known to hold no lone surrogate: only the noncharacter
+/// check is left.
+pub fn encode_text(t: ScalarText) -> Result<Json, JsonError> {
+  let s = scalar_text_to_string(t);
+  match noncharacter_in(s) {
+    Some(e) => Err(e),
+    None => Ok(JString(s))
+  }
 }
 
 pub fn encode_array(xs: [Json]) -> Json {
-  JArray(xs)
+  JArray(xs[0:len(xs)])
 }
 
 /// An object from `(key, Json)` pairs, in any order. The members are kept
@@ -130,9 +180,9 @@ pub fn encode_array(xs: [Json]) -> Json {
 /// the same key, or an ill-formed key, are an error.
 pub fn encode_object(fields: [(String, Json)]) -> Result<Json, JsonError> {
   for (k, _v) in fields {
-    match scalar_text(k) {
-      Some(_t) => {},
-      None => { return Err(IllFormedText); }
+    match text_error(k) {
+      Some(e) => { return Err(e); },
+      None => {}
     }
   }
   let sorted = sort_members(fields);
@@ -198,7 +248,7 @@ pub fn decode_string(j: Json) -> Option<String> {
 
 pub fn decode_array(j: Json) -> Option<[Json]> {
   match j {
-    JArray(xs) => Some(xs),
+    JArray(xs) => Some(xs[0:len(xs)]),
     _ => None
   }
 }
@@ -207,7 +257,7 @@ pub fn decode_array(j: Json) -> Option<[Json]> {
 /// `dict::get` for field lookup.
 pub fn decode_object(j: Json) -> Option<[(String, Json)]> {
   match j {
-    JObject(fields) => Some(fields),
+    JObject(fields) => Some(fields[0:len(fields)]),
     _ => None
   }
 }
@@ -274,7 +324,7 @@ pub fn compare_keys(a: String, b: String) -> Int {
 fn sort_members(xs: [(String, Json)]) -> [(String, Json)] {
   let n = len(xs);
   if n <= 1 {
-    xs
+    xs[0:n]
   } else {
     let mid = n / 2;
     let left = sort_members(xs[0:mid]);
@@ -459,7 +509,7 @@ pub fn to_json(val: HpmJsonValue) -> Result<Json, JsonError> {
     Ok(JBool(hpm_json_bool(val) == 1))
   } else if t == 2 {
     let n = hpm_json_int(val);
-    if n >= 0 - MAX_SAFE_INT && n <= MAX_SAFE_INT {
+    if is_safe_int(n) {
       Ok(JInt(n))
     } else {
       encode_float(hpm_json_float(val))

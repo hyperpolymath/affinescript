@@ -5,10 +5,15 @@ import * as subject from "./json_object_keys.bun.js";
 // escaping (3.2.2.2) and Number::toString (3.2.2.3); the default
 // Array.prototype.sort compares UTF-16 code units (3.2.3). It shares no code
 // with stdlib/json.affine, so it is an independent oracle.
+function byCodeUnits(a, b) {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
 function canonicalize(v) {
   if (v === null || typeof v !== "object") return JSON.stringify(v);
   if (Array.isArray(v)) return "[" + v.map(canonicalize).join(",") + "]";
-  return "{" + Object.keys(v).sort()
+  return "{" + Object.keys(v).sort(byCodeUnits)
     .map((k) => JSON.stringify(k) + ":" + canonicalize(v[k])).join(",") + "}";
 }
 

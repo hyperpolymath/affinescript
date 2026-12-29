@@ -5,10 +5,15 @@ import * as subject from "./json_jcs.bun.js";
 // escaping (3.2.2.2) and Number::toString (3.2.2.3); the default
 // Array.prototype.sort compares UTF-16 code units (3.2.3). It shares no code
 // with stdlib/json.affine, so it is an independent oracle.
+function byCodeUnits(a, b) {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
 function canonicalize(v) {
   if (v === null || typeof v !== "object") return JSON.stringify(v);
   if (Array.isArray(v)) return "[" + v.map(canonicalize).join(",") + "]";
-  return "{" + Object.keys(v).sort()
+  return "{" + Object.keys(v).sort(byCodeUnits)
     .map((k) => JSON.stringify(k) + ":" + canonicalize(v[k])).join(",") + "}";
 }
 
@@ -35,9 +40,9 @@ agree("nested reshaping", '{"nested":{"k2":[true,"x"],"k1":{"z":1,"y":[null]}}}'
 agree("integral beyond 2^53 is a double", "[9007199254740993, -1e300, 1e300]");
 
 // compare_keys is UTF-16 order, the order Array.prototype.sort uses.
-const keys = ["", "a", "A", "aa", "b", "\u0080", "\u00f6", "\u20ac", "\ud83d\ude00", "\ue000", "\ufb33", "\uffff", "\u{10000}", "\u{10ffff}", "\r", "1"];
+const keys = ["", "a", "A", "aa", "b", "\u0080", "\u00f6", "\u20ac", "\ud83d\ude00", "\ue000", "\ufb33", "\ufffd", "\uffff", "\u{10000}", "\u{10ffff}", "\r", "1"];
 for (const a of keys) for (const b of keys) {
-  const want = a < b ? -1 : a > b ? 1 : 0;
+  const want = byCodeUnits(a, b);
   expect(`compare_keys(${JSON.stringify(a)}, ${JSON.stringify(b)})`, subject.cmp(a, b), want);
 }
 
@@ -45,8 +50,8 @@ for (const a of keys) for (const b of keys) {
 let seed = 0x9e3779b9;
 const rnd = () => { seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5; return (seed >>> 0) / 4294967296; };
 const pick = (xs) => xs[Math.floor(rnd() * xs.length)];
-const chars = ["a", "Z", "0", " ", "\"", "\\", "/", "\n", "\t", "\u0000", "\u001f", "\u007f", "\u0080", "\u00e9", "\u2028", "\ud7ff", "\ue000", "\uffff", "\u{1f600}", "\u{10000}", "\u{10ffff}"];
-const str = () => { let s = ""; const n = Math.floor(rnd() * 6); for (let i = 0; i < n; i++) s += pick(chars); return s; };
+const chars = ["a", "Z", "0", " ", "\"", "\\", "/", "\n", "\t", "\u0000", "\u001f", "\u007f", "\u0080", "\u00e9", "\u2028", "\ud7ff", "\ue000", "\ufffd", "\u{1f600}", "\u{10000}", "\u{10fffd}"];
+const str = () => { let s = ""; const n = Math.floor(rnd() * 6); for (let i = 0; i < n; i++) { s += pick(chars); } return s; };
 const num = () => pick([
   () => Math.floor(rnd() * 2000) - 1000,
   () => (rnd() - 0.5) * 10 ** Math.floor(rnd() * 40 - 20),
@@ -76,7 +81,7 @@ bad("lone surrogate string", subject.canon('["\\ud800"]'), "text is not");
 bad("lone surrogate key", subject.canon('{"\\udc00":1}'), "text is not");
 bad("number parsed to Infinity", subject.canon("[1e400]"), "NaN and Infinity");
 bad("encode_string lone surrogate", subject.string_text("a\ud800"), "text is not");
-bad("encode_float NaN", subject.float_text(NaN), "NaN and Infinity");
+bad("encode_float NaN", subject.float_text(Number.NaN), "NaN and Infinity");
 bad("encode_float Infinity", subject.float_text(-Infinity), "NaN and Infinity");
 bad("encode_int 2^53", subject.int_text(2 ** 53), "integer ");
 bad("encode_int -2^53", subject.int_text(-(2 ** 53)), "integer ");
@@ -88,4 +93,18 @@ expect("encode_float -0", subject.float_text(-0), "0");
 expect("encode_object sorts", subject.object2("b", "a"), '{"a":null,"b":null}');
 expect("encode_string escapes", subject.string_text("\u0001\"\\\u2028"), '"\\u0001\\"\\\\\u2028"');
 expect("not JSON", subject.canon("{"), "?");
+// Noncharacters (RFC 7493 2.1) are refused in strings and keys, from every
+// entry point; their neighbours are not.
+for (const c of ["\ufdd0", "\ufdef", "\ufffe", "\uffff", "\u{1fffe}", "\u{1ffff}", "\u{10fffe}", "\u{10ffff}"]) {
+  const cp = c.codePointAt(0);
+  bad(`string U+${cp.toString(16)}`, subject.string_text("x" + c), "text holds the Unicode noncharacter at code point " + cp);
+  bad(`key U+${cp.toString(16)}`, subject.nested_key(c), "text holds the Unicode noncharacter");
+  bad(`parsed U+${cp.toString(16)}`, subject.canon(JSON.stringify([c])), "text holds the Unicode noncharacter");
+}
+for (const c of ["\ufdcf", "\ufdf0", "\ufffd", "\u{1fffd}", "\u{20000}", "\u{10fffd}"]) {
+  expect(`neighbour U+${c.codePointAt(0).toString(16)}`, subject.string_text(c), JSON.stringify(c));
+}
+// A Json is a value: mutating an array the caller holds does not change it.
+expect("mutate the encoder input", subject.after_input_mutation(), '{"a":null}');
+expect("mutate the decoded members", subject.after_decode_mutation(), '{"a":null,"b":null}');
 console.log("json_jcs: ok");
