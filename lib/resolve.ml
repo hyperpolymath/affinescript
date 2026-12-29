@@ -485,7 +485,7 @@ let rec resolve_decl (ctx : context) (decl : top_level) : unit result =
      | TyEnum variants ->
        List.iter (fun (vd : variant_decl) ->
          let _ = Symbol.define ctx.symbols vd.vd_name.name
-             Symbol.SKConstructor vd.vd_name.span td.td_vis in
+             Symbol.SKConstructor vd.vd_name.span (Ast.ctor_vis td) in
          ()
        ) variants
      | TyAlias _ | TyStruct _ | TyExtern _ -> ());
@@ -551,7 +551,7 @@ let pre_register_decl (ctx : context) (decl : top_level) : unit =
      | TyEnum variants ->
        List.iter (fun (vd : variant_decl) ->
          ignore (Symbol.define ctx.symbols vd.vd_name.name
-                   Symbol.SKConstructor vd.vd_name.span td.td_vis)
+                   Symbol.SKConstructor vd.vd_name.span (Ast.ctor_vis td))
        ) variants
      | TyAlias _ | TyStruct _ | TyExtern _ -> ())
   | TopEffect ed ->
@@ -627,6 +627,54 @@ let import_type_def ~dest_name_types ~source_name_types
       (Hashtbl.find_opt source_name_types
          (Typecheck.type_def_key sym.Symbol.sym_name))
 
+(** Copy the constructor entries that [sym] brings into scope (#927).
+    Patterns and `T::C` read constructors only through
+    [Typecheck.variant_key] and [Typecheck.ctor_key], never through an
+    ordinary value of the same name. Only [Typecheck.export_key] entries are
+    copied, and the source module writes one only when the constructor's
+    own enum makes it public ([Ast.ctor_vis]); so an `opaque` enum's
+    constructors are never copied, even when a public enum in the same
+    module has a constructor of the same name.
+    - A type [T] imported as [b] brings each exported constructor [c] under
+      `variant_key b c` (for `b::c`) and `variant_key T c` (patterns are
+      resolved against the scrutinee's type, which keeps the name [T]).
+    - A constructor [c] imported as [b] brings `variant_key t c` for its
+      type [t], and `ctor_key b`. *)
+let import_ctor_entries ~dest_name_types ~source_name_types
+    (sym : Symbol.symbol) (bound_name : string) : unit =
+  let ep = Typecheck.export_prefix in
+  let epl = String.length ep in
+  (* Every exported (type, constructor) pair of the source module. *)
+  let exported =
+    Hashtbl.fold (fun key sc acc ->
+      let kl = String.length key in
+      if kl > epl && String.sub key 0 epl = ep then
+        let rest = String.sub key epl (kl - epl) in
+        match String.index_opt rest ':' with
+        | Some i when i + 1 < String.length rest && rest.[i + 1] = ':' ->
+          (String.sub rest 0 i,
+           String.sub rest (i + 2) (String.length rest - i - 2), sc) :: acc
+        | _ -> acc
+      else acc) source_name_types []
+  in
+  let put k sc = Hashtbl.replace dest_name_types k sc in
+  match sym.Symbol.sym_kind with
+  | Symbol.SKType ->
+    let t = sym.Symbol.sym_name in
+    List.iter (fun (ty, c, sc) ->
+      if ty = t then begin
+        put (Typecheck.variant_key bound_name c) sc;
+        put (Typecheck.variant_key t c) sc
+      end) exported
+  | Symbol.SKConstructor ->
+    let c = sym.Symbol.sym_name in
+    List.iter (fun (ty, c', sc) ->
+      if c' = c then begin
+        put (Typecheck.variant_key ty c) sc;
+        put (Typecheck.ctor_key bound_name) sc
+      end) exported
+  | _ -> ()
+
 (** Import symbols from a resolved module into the current context.
 
     [dest_name_types] is the destination type checker's name-keyed scheme map;
@@ -655,6 +703,9 @@ let import_resolved_symbols
       ) (lookup_source_scheme source_types source_name_types sym);
       import_type_def ~dest_name_types ~source_name_types sym
         sym.Symbol.sym_name
+;
+      import_ctor_entries ~dest_name_types
+        ~source_name_types sym sym.Symbol.sym_name
     | _ -> ()  (* Private symbols not imported *)
   ) source_symbols.all_symbols
 
@@ -683,6 +734,8 @@ let import_specific_items
           let _ = Symbol.register_import dest_symbols sym alias in
           let bound_name = Option.value alias ~default:sym.Symbol.sym_name in
           import_type_def ~dest_name_types ~source_name_types sym bound_name;
+          import_ctor_entries ~dest_name_types
+            ~source_name_types sym bound_name;
           Option.iter (fun scheme ->
             Hashtbl.replace dest_types sym.Symbol.sym_id scheme;
             Hashtbl.replace dest_name_types bound_name scheme
@@ -764,7 +817,9 @@ and resolve_imports_with_loader
         [fd.fd_name.name]
       | TopType td when td.td_vis = Public || td.td_vis = PubCrate ->
         let variants = match td.td_body with
-          | TyEnum vs -> List.map (fun v -> v.vd_name.name) vs
+          | TyEnum vs when Ast.ctor_vis td = Public || Ast.ctor_vis td = PubCrate ->
+            List.map (fun v -> v.vd_name.name) vs
+          | TyEnum _ (* opaque: constructors are not exported, #927 *) -> []
           | TyAlias _ | TyStruct _ | TyExtern _ -> []
         in
         td.td_name.name :: variants
@@ -877,6 +932,11 @@ and resolve_imports_with_loader
                             mod_type_ctx.Typecheck.name_types
                             sym);
                        import_arity_def
+                         ~dest_name_types:type_ctx.Typecheck.name_types
+                         ~source_name_types:mod_type_ctx.Typecheck.name_types
+                         sym sym.Symbol.sym_name
+;
+                       import_ctor_entries
                          ~dest_name_types:type_ctx.Typecheck.name_types
                          ~source_name_types:mod_type_ctx.Typecheck.name_types
                          sym sym.Symbol.sym_name

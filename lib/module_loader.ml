@@ -531,8 +531,10 @@ let exports_of (mod_path : string list) (prog : program)
       | TopType ({ td_body = TyEnum variants; _ } as td)
         when exported_vis td.td_vis && carried_enum td ->
         (td.td_name.name, XEnum td.td_name.name)
-        :: List.map (fun (vd : variant_decl) ->
-            (vd.vd_name.name, XEnum td.td_name.name)) variants
+        :: (if exported_vis (ctor_vis td) then
+              List.map (fun (vd : variant_decl) ->
+                  (vd.vd_name.name, XEnum td.td_name.name)) variants
+            else [] (* opaque: constructors stay private, #927 *))
       | _ -> [])
     prog.prog_decls
 

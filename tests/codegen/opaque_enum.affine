@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: MPL-2.0
+// #927: an `opaque` enum is an ordinary enum inside its own module. Both
+// declaration forms (`opaque enum` and `opaque type .. = | ..`) lower to the
+// same constructors, tags and match code as a plain enum.
+//
+// Self-contained so the wasm-codegen harness needs no AFFINESCRIPT_STDLIB.
+module opaque_enum;
+
+pub opaque enum Nat2 { MkNat(Int) }
+pub opaque type Sign = | Neg | Zero | Pos
+
+fn nat(n: Int) -> Nat2 { if n < 0 { MkNat(0) } else { MkNat(n) } }
+fn get(x: Nat2) -> Int { match x { MkNat(n) => n } }
+fn sign(n: Int) -> Sign { if n < 0 { Neg } else { if n == 0 { Zero } else { Pos } } }
+fn sign_int(s: Sign) -> Int { match s { Neg => 1, Zero => 2, Pos => 3 } }
+
+// nat clamps at 0, so get(nat(-5)) = 0 and get(nat(7)) = 7. The sign codes
+// are 1, 2 and 3 for -3, 0 and 4. Expected:
+// (0 + 7) * 1000 + sign_int(sign(-3)) * 100
+//   + sign_int(sign(0)) * 10 + sign_int(sign(4)) = 7123.
+pub fn main() -> Int {
+  (get(nat(-5)) + get(nat(7))) * 1000
+    + sign_int(sign(-3)) * 100 + sign_int(sign(0)) * 10 + sign_int(sign(4))
+}

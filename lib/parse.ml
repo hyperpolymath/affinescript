@@ -78,6 +78,7 @@ let next_token state () =
     | Token.IN -> Parser.IN
     | Token.WHERE -> Parser.WHERE
     | Token.TOTAL -> Parser.TOTAL
+    | Token.OPAQUE -> Parser.OPAQUE
     | Token.MODULE -> Parser.MODULE
     | Token.USE -> Parser.USE
     | Token.PUB -> Parser.PUB
