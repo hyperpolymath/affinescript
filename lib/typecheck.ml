@@ -865,6 +865,14 @@ let variant_key (ty : string) (ctor : string) : string =
     constructor cannot stand in for one (#927). *)
 let ctor_key (ctor : string) : string = "\000ctor:" ^ ctor
 
+(** Key under which an enum's *exportable* constructor is kept: written only
+    when [Ast.ctor_vis] of the owning enum is public, so imports decide
+    publicness by the constructor's own type, not by whichever symbol holds
+    its bare name (two enums may share a constructor name). *)
+let export_prefix = "\000export:"
+let export_key (ty : string) (ctor : string) : string =
+  export_prefix ^ ty ^ "::" ^ ctor
+
 (** The type constructor at the head of [ty], if known. *)
 let head_tcon (ty : ty) : string option =
   match repr ty with
@@ -2814,11 +2822,15 @@ let register_type_decl (ctx : context) (td : type_decl) : unit result =
         Hashtbl.replace ctx.constructor_env name ctor_ty;
         bind_scheme ctx name sc
         ;
-        (* Also under `T::C`, for a qualified `T::C` reached through an
-           import of the type alone (see [Resolve.import_specific_items]). *)
-        Hashtbl.replace ctx.name_types (variant_key td.td_name.name name) sc
-        ;
-        Hashtbl.replace ctx.name_types (ctor_key name) sc
+        (* Constructor entries (#927): `T::C` and bare `C` for this module,
+           and an export entry only when the enum's constructors are public
+           (see [Resolve.import_ctor_entries]). *)
+        Hashtbl.replace ctx.name_types (variant_key td.td_name.name name) sc;
+        Hashtbl.replace ctx.name_types (ctor_key name) sc;
+        (match Ast.ctor_vis td with
+         | Ast.Public | Ast.PubCrate ->
+           Hashtbl.replace ctx.name_types (export_key td.td_name.name name) sc
+         | _ -> ())
       ) ctors;
       Ok (TCon td.td_name.name)
     | TyExtern is_copy ->

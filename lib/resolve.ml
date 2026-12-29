@@ -630,48 +630,49 @@ let import_type_def ~dest_name_types ~source_name_types
 (** Copy the constructor entries that [sym] brings into scope (#927).
     Patterns and `T::C` read constructors only through
     [Typecheck.variant_key] and [Typecheck.ctor_key], never through an
-    ordinary value of the same name.
-    - A type brings each of its *public* constructors under
-      `variant_key bound_name c`, so `T::C`, and a pattern against a value of
-      type [T], work when only [T] was imported.
-    - A public constructor brings itself under `ctor_key bound_name` and
-      `variant_key t c` for its type [t].
-    The constructors of an `opaque` type are private in [source_symbols]
-    (see [Ast.ctor_vis]), so neither route copies them. *)
-let import_ctor_entries ~dest_name_types ~source_symbols ~source_name_types
+    ordinary value of the same name. Only [Typecheck.export_key] entries are
+    copied, and the source module writes one only when the constructor's
+    own enum makes it public ([Ast.ctor_vis]); so an `opaque` enum's
+    constructors are never copied, even when a public enum in the same
+    module has a constructor of the same name.
+    - A type [T] imported as [b] brings each exported constructor [c] under
+      `variant_key b c` (for `b::c`) and `variant_key T c` (patterns are
+      resolved against the scrutinee's type, which keeps the name [T]).
+    - A constructor [c] imported as [b] brings `variant_key t c` for its
+      type [t], and `ctor_key b`. *)
+let import_ctor_entries ~dest_name_types ~source_name_types
     (sym : Symbol.symbol) (bound_name : string) : unit =
-  let public_ctor c =
-    match Symbol.lookup source_symbols c with
-    | Some s -> s.Symbol.sym_kind = Symbol.SKConstructor
-                && (s.Symbol.sym_visibility = Public
-                    || s.Symbol.sym_visibility = PubCrate)
-    | None -> false
+  let ep = Typecheck.export_prefix in
+  let epl = String.length ep in
+  (* Every exported (type, constructor) pair of the source module. *)
+  let exported =
+    Hashtbl.fold (fun key sc acc ->
+      let kl = String.length key in
+      if kl > epl && String.sub key 0 epl = ep then
+        let rest = String.sub key epl (kl - epl) in
+        match String.index_opt rest ':' with
+        | Some i when i + 1 < String.length rest && rest.[i + 1] = ':' ->
+          (String.sub rest 0 i,
+           String.sub rest (i + 2) (String.length rest - i - 2), sc) :: acc
+        | _ -> acc
+      else acc) source_name_types []
   in
-  let vprefix = Typecheck.variant_prefix in
-  let vp = String.length vprefix in
+  let put k sc = Hashtbl.replace dest_name_types k sc in
   match sym.Symbol.sym_kind with
   | Symbol.SKType ->
-    let prefix = Typecheck.variant_key sym.Symbol.sym_name "" in
-    let n = String.length prefix in
-    Hashtbl.iter (fun key sc ->
-      if String.length key > n && String.sub key 0 n = prefix then begin
-        let ctor = String.sub key n (String.length key - n) in
-        if public_ctor ctor then
-          Hashtbl.replace dest_name_types
-            (Typecheck.variant_key bound_name ctor) sc
-      end) source_name_types
-  | Symbol.SKConstructor when public_ctor sym.Symbol.sym_name ->
+    let t = sym.Symbol.sym_name in
+    List.iter (fun (ty, c, sc) ->
+      if ty = t then begin
+        put (Typecheck.variant_key bound_name c) sc;
+        put (Typecheck.variant_key t c) sc
+      end) exported
+  | Symbol.SKConstructor ->
     let c = sym.Symbol.sym_name in
-    Option.iter (fun sc ->
-      Hashtbl.replace dest_name_types (Typecheck.ctor_key bound_name) sc)
-      (Hashtbl.find_opt source_name_types (Typecheck.ctor_key c));
-    let suffix = "::" ^ c in
-    let sl = String.length suffix in
-    Hashtbl.iter (fun key sc ->
-      let kl = String.length key in
-      if kl > vp + sl && String.sub key 0 vp = vprefix
-         && String.sub key (kl - sl) sl = suffix then
-        Hashtbl.replace dest_name_types key sc) source_name_types
+    List.iter (fun (ty, c', sc) ->
+      if c' = c then begin
+        put (Typecheck.variant_key ty c) sc;
+        put (Typecheck.ctor_key bound_name) sc
+      end) exported
   | _ -> ()
 
 (** Import symbols from a resolved module into the current context.
@@ -703,7 +704,7 @@ let import_resolved_symbols
       import_type_def ~dest_name_types ~source_name_types sym
         sym.Symbol.sym_name
 ;
-      import_ctor_entries ~dest_name_types ~source_symbols
+      import_ctor_entries ~dest_name_types
         ~source_name_types sym sym.Symbol.sym_name
     | _ -> ()  (* Private symbols not imported *)
   ) source_symbols.all_symbols
@@ -733,7 +734,7 @@ let import_specific_items
           let _ = Symbol.register_import dest_symbols sym alias in
           let bound_name = Option.value alias ~default:sym.Symbol.sym_name in
           import_type_def ~dest_name_types ~source_name_types sym bound_name;
-          import_ctor_entries ~dest_name_types ~source_symbols
+          import_ctor_entries ~dest_name_types
             ~source_name_types sym bound_name;
           Option.iter (fun scheme ->
             Hashtbl.replace dest_types sym.Symbol.sym_id scheme;
@@ -937,7 +938,6 @@ and resolve_imports_with_loader
 ;
                        import_ctor_entries
                          ~dest_name_types:type_ctx.Typecheck.name_types
-                         ~source_symbols:mod_symbols
                          ~source_name_types:mod_type_ctx.Typecheck.name_types
                          sym sym.Symbol.sym_name
                      | _ -> ()

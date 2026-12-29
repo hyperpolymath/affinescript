@@ -655,16 +655,22 @@ for an `Int` payload). Both are now unbound-variable errors. Patterns and
 `variant_key`), never an ordinary value of the same name, so a local
 `fn MkNat` cannot stand in for a hidden constructor. A pattern is resolved
 against its scrutinee's type, so `Mode::On` and bare `On` still match through
-an import of `Mode` alone; imports copy only public constructors. Checking all
+an import of `Mode` alone, or under an alias. Imports copy only the
+constructors that their own enum makes public (`Typecheck.export_key`), so a
+public enum sharing a constructor name with an opaque one does not expose it. Checking all
 595 `.affine` files in the repository gives the same result as on `main`,
 except the new fixture. Residuals:
+*open:* types are identified by bare name, so a client that declares its own
+`enum Nat2 { MkNat(Int) }` gets values the imported `abs::Nat2` functions accept
+(this predates #927 and applies to every enum); the fix, a module-qualified
+identity, is pending an owner decision. Also:
 `pub` on a struct field is still accepted by `check` and has no effect (lint
 `L005` warns); and the Bun and JS backends still export an opaque type's
 constructors from the emitted module, so host JavaScript can build one. That is
 the FFI boundary, outside the type system.
 | `partial`
-| `test/test_opaque_types.ml` (27 cases; with `ctor_vis` returning `td_vis`
-the 10 escape cases are accepted) and `tests/codegen/opaque_enum.affine`
+| `test/test_opaque_types.ml` (30 cases; with `ctor_vis` returning `td_vis`
+the 11 escape cases are accepted) and `tests/codegen/opaque_enum.affine`
 
 |===
 

@@ -25,6 +25,9 @@ let abs_module =
    pub opaque type Sign = | Neg | Zero | Pos\n\
    pub enum Open { MkOpen(Int) }\n\
    pub enum Mode { On, Off }\n\
+   pub opaque enum Secret { Make(Int) }\n\
+   pub enum Open4 { Make(Int) }\n\
+   pub fn reveal(s: Secret) -> Int { match s { Make(n) => n } }\n\
    pub fn nat(n: Int) -> Nat2 { if n < 0 { MkNat(0) } else { MkNat(n) } }\n\
    pub fn get(x: Nat2) -> Int { match x { MkNat(n) => n } }\n\
    pub fn sign(n: Int) -> Sign { if n < 0 { Neg } else { Pos } }\n\
@@ -150,6 +153,15 @@ let tests = [
   Alcotest.test_case "a glob brings public constructors for T::C and patterns" `Quick
     (passes "glob qualified"
        "use abs::*;\npub fn f() -> Mode { Mode::On }\npub fn g(x: Mode) -> Int { match x { Mode::On => 1, Mode::Off => 0 } }\npub fn main() -> Int { g(f()) }");
+  Alcotest.test_case "publicness comes from the constructor's own enum (Codex P1, shared name)" `Quick
+    (rejects "shared ctor name" "Make"
+       "use abs::{ Secret, reveal };\npub fn forge() -> Secret { Secret::Make(-5) }\npub fn main() -> Int { reveal(forge()) }");
+  Alcotest.test_case "the public twin of a shared constructor name still works" `Quick
+    (passes "public twin"
+       "use abs::{ Open4 };\npub fn f() -> Open4 { Open4::Make(1) }\npub fn g(x: Open4) -> Int { match x { Make(n) => n } }\npub fn main() -> Int { g(f()) }");
+  Alcotest.test_case "patterns work through an aliased type import (Codex P2)" `Quick
+    (passes "aliased type"
+       "use abs::{ Mode as Switch };\npub fn flag(x: Switch) -> Int { match x { Switch::On => 1, Switch::Off => 0 } }\npub fn main() -> Int { 0 }");
   Alcotest.test_case "a pattern naming no constructor is rejected" `Quick
     (rejects "unknown pattern" "Nope" "pub fn main() -> Int { match 3 { Nope => 1 } }");
   Alcotest.test_case "a variant of no type is rejected" `Quick
