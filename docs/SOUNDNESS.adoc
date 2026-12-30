@@ -744,7 +744,8 @@ none of them has AffineScript's Int division natively. Julia's `/` on two
 its `//` rounds down (`-7 // 2` is `-4`); Nickel's numbers are exact rationals
 (`7 / 2` was `7/2`). The interpreter truncates toward zero. They now get the
 elaborated program the JS backends get (#933): a Float `/` stays `/`, and every
-other `/` is an Int division, lowered as Julia `Base.div`, a Lua prelude helper
+other `/` is an Int division, lowered as Julia `Base.div` (bound once at the top
+of the file as `__div_div`), a Lua prelude helper
 `__div_trunc` (floor division corrected toward zero) and Nickel
 `std.number.truncate`, which is exact because the quotient is. Each refuses a
 program whose divisions were not elaborated, and a surviving `/=`. The
@@ -752,22 +753,27 @@ temporaries elaboration binds for `/=` were named `__div$N`, which is not a
 name in Lua, Julia or Nickel; they are now `__div_N`, and the lexer reserves the
 `__div_` prefix beside `__mod_` (#801), so no source name can capture one or the
 Lua helper. A user function named `div` or `std` cannot capture Julia's
-`div` or Nickel's `std` either: Julia qualifies it, and Nickel renames `std`, as it
+`div` or Nickel's `std` either: Julia's is bound under the reserved
+prefix, so a parameter named `Base` cannot capture it either, and Nickel
+renames `std`, as it
 renames each Nickel keyword, under the reserved `__div_` prefix (appending `_`,
 as it did, made `std` and `std_` one name, so `f(std, std_)` added `std_` to
 itself). An Int division by zero fails on all three, as in the interpreter.
-Not covered: the Nickel backend's fallback `(error "...")` is not a Nickel
-function. Three Lua holes found here (`%`, compound assignment, indexing) are
-#943.
+Not covered: the Julia backend renames no name at all, so a top-level
+function named `Base`, or a Julia keyword used as a name, does not run; and the
+Nickel backend's fallback `(error "...")` is not a Nickel function. Three Lua
+holes found here (`%`, compound assignment, indexing) are #943.
 | `fixed`
-| `test/test_int_div_backends.ml` (23 cases; the run cases execute the output
+| `test/test_int_div_backends.ml` (24 cases; the run cases execute the output
 with Julia, Lua and Nickel and print SKIP when one is not installed. With Julia
 or Lua emitting `/`, or Nickel not truncating, the run and text cases fail;
 with the Lua helper rounding down as `//` does, the Lua run case fails; with
 the `__div_` prefix not reserved, the prefix case fails; with Julia's `div`
 unqualified or Nickel's `std` not renamed, a user function of that name
 captures the division and its case fails; with Nickel renaming by
-appending `_`, the `std`/`std_` case fails, without Nickel too; with a backend's
+appending `_`, the `std`/`std_` case fails, without Nickel too; with Julia
+writing `Base.div` at the division, the `Base` parameter case and the Julia text
+case fail, without Julia too; with a backend's
 refusal removed, its refusal case passes the unelaborated `/`)
 | #943
 | The Lua backend computed three things differently from the interpreter.

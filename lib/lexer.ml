@@ -252,7 +252,8 @@ let rec token state buf =
        when it splits a compound `/=` (#478) and for the arithmetic helpers
        of the Lua runtime. The second is spelt so that it
        is a legal name in every target language (JS, Lua, Julia, Nickel). The
-       Lua and Nickel backends also rename their own keywords under it. *)
+       Lua and Nickel backends also rename their own keywords under it, and the
+       Julia backend binds `Base.div` under it. *)
     List.iter (fun prefix ->
         let n = String.length prefix in
         if String.length s >= n && String.sub s 0 n = prefix then
