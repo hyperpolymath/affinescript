@@ -251,7 +251,8 @@ let rec token state buf =
        and `__div_` for the temporaries [Typecheck.elaborate_division] binds
        when it splits a compound `/=` (#478). The second is spelt so that it
        is a legal name in every target language (JS, Lua, Julia, Nickel). The
-       Nickel backend also renames a Nickel keyword under it. *)
+       Nickel backend also renames a Nickel keyword under it, and the Julia
+       backend binds `Base.div` under it. *)
     List.iter (fun prefix ->
         let n = String.length prefix in
         if String.length s >= n && String.sub s 0 n = prefix then

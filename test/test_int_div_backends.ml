@@ -197,7 +197,9 @@ let count = Test_int_div_js.count_occurrences
 let julia_text () =
   let flat, symbols = typed_flat program in
   let code = ok "Julia" (Julia_codegen.codegen_julia flat symbols) in
-  Alcotest.(check int) "six Int divisions are div" 6 (count ~needle:"div(" code);
+  Alcotest.(check int) "six Int divisions are __div_div" 6 (count ~needle:"__div_div(" code);
+  Alcotest.(check int) "bound once, to Base.div" 1
+    (count ~needle:"const __div_div = Base.div" code);
   Alcotest.(check int) "two Float divisions stay /" 2 (count ~needle:" / 2.0)" code)
 
 let lua_text () =
@@ -223,7 +225,8 @@ let backends = [
 ]
 
 (* A user function named like the name an Int division lowers to does not
-   capture it: Julia writes `Base.div`, and Nickel renames a top-level `std`
+   capture it: Julia binds `Base.div` under a reserved name, and Nickel
+   renames a top-level `std`
    (the interpreter gives 17 and 3). *)
 let julia_user_div () =
   match tool "julia" "AFFINESCRIPT_JULIA" with
@@ -239,6 +242,26 @@ let julia_user_div () =
                      (Filename.quote julia) (Filename.quote main)) with
         | Unix.WEXITED 0, out ->
           Alcotest.(check (list string)) "r()" [ "17" ] (lines out)
+        | _, out -> Alcotest.failf "julia failed:\n%s" out)
+
+(* A parameter named `Base` does not capture Julia's `Base.div` (the
+   interpreter gives 4). *)
+let julia_param_base () =
+  let flat, symbols =
+    typed_flat "pub fn f(Base: Int) -> Int { Base / 2 }\npub fn r() -> Int { f(8) }\n" in
+  let code = ok "Julia" (Julia_codegen.codegen_julia flat symbols) in
+  Alcotest.(check bool) "the division does not name Base" false
+    (Test_int_div_js.contains ~needle:"Base.div(" code);
+  match tool "julia" "AFFINESCRIPT_JULIA" with
+  | None -> print_endline "SKIP julia_param_base: julia not installed"
+  | Some julia ->
+    in_temp_dir (fun dir ->
+        let lib = write dir "r.jl" code in
+        let main = write dir "main.jl" (Printf.sprintf "include(%S)\nprintln(r())\n" lib) in
+        match run (Printf.sprintf "%s --startup-file=no %s"
+                     (Filename.quote julia) (Filename.quote main)) with
+        | Unix.WEXITED 0, out ->
+          Alcotest.(check (list string)) "r()" [ "4" ] (lines out)
         | _, out -> Alcotest.failf "julia failed:\n%s" out)
 
 let nickel_user_std () =
@@ -303,6 +326,8 @@ let tests =
     Alcotest.test_case "Nickel truncates Int division" `Quick nickel_text;
     Alcotest.test_case "a user function named div does not capture Julia's" `Quick
       julia_user_div;
+    Alcotest.test_case "a parameter named Base does not capture Julia's div" `Quick
+      julia_param_base;
     Alcotest.test_case "a user function named std does not capture Nickel's" `Quick
       nickel_user_std;
     Alcotest.test_case "Nickel keeps std and std_ distinct" `Quick nickel_std_distinct;
