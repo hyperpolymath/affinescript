@@ -257,6 +257,27 @@ let nickel_user_std () =
           Alcotest.(check (list string)) "r" [ "3" ] (lines out)
         | _, out -> Alcotest.failf "nickel failed:\n%s" out)
 
+(* A renamed reserved word does not collide with a source name: `std` and
+   `std_` stay two parameters (the interpreter gives 5). *)
+let std_collision = "pub fn f(std: Int, std_: Int) -> Int { std + std_ }\npub fn r() -> Int { f(2, 3) }\n"
+
+let nickel_std_distinct () =
+  let flat, symbols = typed_flat std_collision in
+  let code = ok "Nickel" (Nickel_codegen.codegen_nickel flat symbols) in
+  Alcotest.(check bool) "two distinct parameters" true
+    (Test_int_div_js.contains ~needle:"fun __div_std => fun std_ =>" code);
+  match tool "nickel" "AFFINESCRIPT_NICKEL" with
+  | None -> print_endline "SKIP nickel_std_distinct: nickel not installed"
+  | Some nickel ->
+    in_temp_dir (fun dir ->
+        let _ = write dir "r.ncl" code in
+        let main = write dir "main.ncl" "(import \"r.ncl\").r\n" in
+        match run (Printf.sprintf "%s export %s"
+                     (Filename.quote nickel) (Filename.quote main)) with
+        | Unix.WEXITED 0, out ->
+          Alcotest.(check (list string)) "r" [ "5" ] (lines out)
+        | _, out -> Alcotest.failf "nickel failed:\n%s" out)
+
 let reserved_prefix () =
   match Parse_driver.parse_string ~file:"<r>" "fn f() -> Int { let __div_1 = 2; __div_1 }\n" with
   | _ -> Alcotest.fail "an identifier starting with `__div_` must be refused"
@@ -284,6 +305,7 @@ let tests =
       julia_user_div;
     Alcotest.test_case "a user function named std does not capture Nickel's" `Quick
       nickel_user_std;
+    Alcotest.test_case "Nickel keeps std and std_ distinct" `Quick nickel_std_distinct;
     Alcotest.test_case "the __div_ prefix is reserved" `Quick reserved_prefix ]
   @ List.concat_map (fun (name, emit) ->
       [ Alcotest.test_case (name ^ " refuses an unelaborated /") `Quick
