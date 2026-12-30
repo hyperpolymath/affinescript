@@ -621,8 +621,59 @@ let shadow (look : string -> string option) (names : string list) =
   if names = [] then look
   else fun n -> if List.mem n names then None else look n
 
-let rec map_free (look : string -> string option) (e : expr) : expr =
-  let r = map_free look in
+(** [p] with each binder that [ren] names renamed. A record shorthand
+    `#{ x }` becomes `#{ x: x' }`. *)
+let rec rename_pattern (ren : (string * string) list) (p : pattern) : pattern =
+  let id (i : ident) =
+    match List.assoc_opt i.name ren with
+    | Some n -> { i with name = n }
+    | None -> i
+  in
+  let r = rename_pattern ren in
+  if ren = [] then p else
+  match p with
+  | PatWildcard _ | PatLit _ -> p
+  | PatVar i -> PatVar (id i)
+  | PatBind (mode, i) -> PatBind (mode, id i)
+  | PatCon (c, ps) -> PatCon (c, List.map r ps)
+  | PatTuple ps -> PatTuple (List.map r ps)
+  | PatRecord (fs, rest) ->
+    PatRecord (List.map (fun ((f : ident), po) ->
+        match po with
+        | Some q -> (f, Some (r q))
+        | None when List.mem_assoc f.name ren -> (f, Some (PatVar (id f)))
+        | None -> (f, None)) fs, rest)
+  | PatOr (a, b) -> PatOr (r a, r b)
+  | PatAs (i, q) -> PatAs (id i, r q)
+
+(** Enter the scope of the binders [names]: the renaming [fresh] gives them,
+    and the [look] of their scope, in which they hide the outer names. *)
+let enter fresh look (names : string list) =
+  let ren =
+    List.filter_map (fun n -> Option.map (fun n' -> (n, n')) (fresh n))
+      (List.sort_uniq compare names)
+  in
+  let outer = shadow look names in
+  (ren,
+   if ren = [] then outer
+   else fun n ->
+     match List.assoc_opt n ren with Some _ as r -> r | None -> outer n)
+
+(** {!enter} for the parameters of a function or lambda. *)
+let enter_params fresh look (params : param list) =
+  let ren, inner =
+    enter fresh look (List.map (fun (p : param) -> p.p_name.name) params) in
+  (List.map (fun (p : param) ->
+       match List.assoc_opt p.p_name.name ren with
+       | Some n -> { p with p_name = { p.p_name with name = n } }
+       | None -> p) params, inner)
+
+(** The walker behind {!map_free} and {!unique_binders}. [fresh] is asked once
+    for each name a scope binds: [Some n'] renames that binder, with every
+    occurrence it binds, to [n']; [None] leaves it alone. *)
+let rec map_scoped (fresh : string -> string option)
+    (look : string -> string option) (e : expr) : expr =
+  let r = map_scoped fresh look in
   let ro = Option.map r in
   match e with
   | ExprLit _ | ExprBreak _ | ExprContinue _ -> e
@@ -632,20 +683,20 @@ let rec map_free (look : string -> string option) (e : expr) : expr =
      | Some n -> ExprVar { id with name = n }
      | None -> e)
   | ExprLet lb ->
-    let inner = shadow look (pattern_binders lb.el_pat) in
-    ExprLet { lb with el_value = r lb.el_value;
-                      el_body = Option.map (map_free inner) lb.el_body }
+    let ren, inner = enter fresh look (pattern_binders lb.el_pat) in
+    ExprLet { lb with el_pat = rename_pattern ren lb.el_pat;
+                      el_value = r lb.el_value;
+                      el_body = Option.map (map_scoped fresh inner) lb.el_body }
   | ExprIf ei ->
     ExprIf { ei_cond = r ei.ei_cond; ei_then = r ei.ei_then;
              ei_else = ro ei.ei_else }
   | ExprMatch m ->
     ExprMatch { em_scrutinee = r m.em_scrutinee;
-                em_arms = List.map (map_arm look) m.em_arms }
+                em_arms = List.map (map_arm fresh look) m.em_arms }
   | ExprLambda lam ->
-    let inner =
-      shadow look (List.map (fun (p : param) -> p.p_name.name)
-                     lam.elam_params) in
-    ExprLambda { lam with elam_body = map_free inner lam.elam_body }
+    let params, inner = enter_params fresh look lam.elam_params in
+    ExprLambda { lam with elam_params = params;
+                          elam_body = map_scoped fresh inner lam.elam_body }
   | ExprApp (f, args) -> ExprApp (r f, List.map r args)
   | ExprField (x, f) -> ExprField (r x, f)
   | ExprTupleIndex (x, i) -> ExprTupleIndex (r x, i)
@@ -677,20 +728,22 @@ let rec map_free (look : string -> string option) (e : expr) : expr =
     ExprCellRecord (List.map (fun (n, x, f) -> (n, r x, f)) fs)
   | ExprCellField (x, i, f) -> ExprCellField (r x, i, f)
   | ExprUnary (op, x) -> ExprUnary (op, r x)
-  | ExprBlock b -> ExprBlock (map_block look b)
+  | ExprBlock b -> ExprBlock (map_block_scoped fresh look b)
   | ExprReturn eo -> ExprReturn (ro eo)
   | ExprTry t ->
-    ExprTry { et_body = map_block look t.et_body;
-              et_catch = Option.map (List.map (map_arm look)) t.et_catch;
-              et_finally = Option.map (map_block look) t.et_finally }
+    ExprTry { et_body = map_block_scoped fresh look t.et_body;
+              et_catch = Option.map (List.map (map_arm fresh look)) t.et_catch;
+              et_finally = Option.map (map_block_scoped fresh look) t.et_finally }
   | ExprHandle h ->
     let handler = function
       | HandlerReturn (p, x) ->
-        HandlerReturn (p, map_free (shadow look (pattern_binders p)) x)
+        let ren, inner = enter fresh look (pattern_binders p) in
+        HandlerReturn (rename_pattern ren p, map_scoped fresh inner x)
       | HandlerOp (op, ps, x) ->
-        HandlerOp (op, ps,
-                   map_free
-                     (shadow look (List.concat_map pattern_binders ps)) x)
+        let ren, inner =
+          enter fresh look (List.concat_map pattern_binders ps) in
+        HandlerOp (op, List.map (rename_pattern ren) ps,
+                   map_scoped fresh inner x)
     in
     ExprHandle { eh_body = r h.eh_body;
                  eh_handlers = List.map handler h.eh_handlers }
@@ -704,29 +757,73 @@ let rec map_free (look : string -> string option) (e : expr) : expr =
         | UnsafeForget x -> UnsafeForget (r x)) ops)
   | ExprSpan (x, sp) -> ExprSpan (r x, sp)
 
-and map_arm look (arm : match_arm) : match_arm =
-  let inner = shadow look (pattern_binders arm.ma_pat) in
-  { arm with ma_guard = Option.map (map_free inner) arm.ma_guard;
-             ma_body = map_free inner arm.ma_body }
+and map_arm fresh look (arm : match_arm) : match_arm =
+  let ren, inner = enter fresh look (pattern_binders arm.ma_pat) in
+  { ma_pat = rename_pattern ren arm.ma_pat;
+    ma_guard = Option.map (map_scoped fresh inner) arm.ma_guard;
+    ma_body = map_scoped fresh inner arm.ma_body }
 
-and map_block look (blk : block) : block =
+and map_block_scoped fresh look (blk : block) : block =
+  let e look = map_scoped fresh look in
   let rec go look acc = function
     | [] -> (List.rev acc, look)
     | StmtLet sl :: rest ->
-      let s = StmtLet { sl with sl_value = map_free look sl.sl_value } in
-      go (shadow look (pattern_binders sl.sl_pat)) (s :: acc) rest
-    | StmtExpr x :: rest -> go look (StmtExpr (map_free look x) :: acc) rest
+      let ren, inner = enter fresh look (pattern_binders sl.sl_pat) in
+      let s = StmtLet { sl with sl_pat = rename_pattern ren sl.sl_pat;
+                                sl_value = e look sl.sl_value } in
+      go inner (s :: acc) rest
+    | StmtExpr x :: rest -> go look (StmtExpr (e look x) :: acc) rest
     | StmtAssign (a, op, b) :: rest ->
-      go look (StmtAssign (map_free look a, op, map_free look b) :: acc) rest
+      go look (StmtAssign (e look a, op, e look b) :: acc) rest
     | StmtWhile (c, b) :: rest ->
-      go look (StmtWhile (map_free look c, map_block look b) :: acc) rest
+      go look (StmtWhile (e look c, map_block_scoped fresh look b) :: acc) rest
     | StmtFor (p, it, b) :: rest ->
-      let s = StmtFor (p, map_free look it,
-                       map_block (shadow look (pattern_binders p)) b) in
+      let ren, inner = enter fresh look (pattern_binders p) in
+      let s = StmtFor (rename_pattern ren p, e look it,
+                       map_block_scoped fresh inner b) in
       go look (s :: acc) rest
   in
   let stmts, look_after = go look [] blk.blk_stmts in
-  { blk_stmts = stmts; blk_expr = Option.map (map_free look_after) blk.blk_expr }
+  { blk_stmts = stmts; blk_expr = Option.map (e look_after) blk.blk_expr }
+
+let map_free look e = map_scoped (fun _ -> None) look e
+let map_block look b = map_block_scoped (fun _ -> None) look b
+
+(** Separates a source name from the number {!unique_binders} adds. It cannot
+    occur in an identifier. *)
+let unique_mark = '#'
+
+(** The name as the program wrote it, without what {!unique_binders} added. *)
+let source_name (n : string) : string =
+  match String.index_opt n unique_mark with
+  | Some i -> String.sub n 0 i
+  | None -> n
+
+(** [fd] with every binder under a name of its own, and the new names, each
+    with the span of nothing but its spelling: a binder whose name is already
+    bound elsewhere in [fd], or is in [taken] (the module's top-level names),
+    becomes `x#1`, `x#2`, ... The meaning is unchanged. For passes that look
+    variables up by name: afterwards one name is one variable. *)
+let unique_binders ~(taken : string -> bool) (fd : fn_decl) : fn_decl * string list =
+  let seen = Hashtbl.create 16 in
+  let added = ref [] in
+  let fresh n =
+    match Hashtbl.find_opt seen n with
+    | None when not (taken n) -> Hashtbl.replace seen n 0; None
+    | k ->
+      let k = 1 + Option.value k ~default:0 in
+      Hashtbl.replace seen n k;
+      let n' = Printf.sprintf "%s%c%d" n unique_mark k in
+      added := n' :: !added;
+      Some n'
+  in
+  let params, look = enter_params fresh (fun _ -> None) fd.fd_params in
+  let body = match fd.fd_body with
+    | FnBlock b -> FnBlock (map_block_scoped fresh look b)
+    | FnExpr e -> FnExpr (map_scoped fresh look e)
+    | FnExtern -> FnExtern
+  in
+  ({ fd with fd_params = params; fd_body = body }, !added)
 
 (** Rename free occurrences of variables: [ren] maps old names to new ones,
     with the capture rules of {!map_free}.  Used by import flattening to

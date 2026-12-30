@@ -171,6 +171,11 @@ pure-extern semantics (Closes #332) (#338)
 
 ==== Fixed
 
+* Borrow checker: variables that share a name are now separate variables. An
+assignment to an inner variable no longer makes a moved outer one usable again
+(a use after move was accepted), and valid programs are no longer refused, such
+as two closures in a row with a parameter of the same name. A closure may also
+reassign and return its own local variables (Closes #935)
 * WASM: a write to a `mut` parameter now reaches the caller. Each `mut`
 parameter is copied out to a write-back global on every return path, and the
 caller stores it into the argument variable; before, the caller kept its old

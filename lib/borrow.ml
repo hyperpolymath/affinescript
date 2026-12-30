@@ -1257,8 +1257,7 @@ let is_mutable (state : state) (place : place) : bool =
     (conservative). A binder of a temporary has no place behind it and keeps
     its own. *)
 let rebase_binder_place (state : state) (place : place) : place =
-  (* [seen] guards a cycle of loans between binders, which name-based symbol
-     lookup can build when a nested binder shadows an outer scrutinee *)
+  (* [seen] guards against a cycle of loans between binders *)
   let rec go seen place =
     match root_var place with
     | Some s when List.mem s state.borrowed_binders && not (List.mem s seen) ->
@@ -1339,7 +1338,7 @@ let check_use (state : state) (place : place) (span : Span.t) : unit result =
 (** Format a place for display in error messages. *)
 let rec format_place (p : place) : string =
   match p with
-  | PlaceVar (name, _)        -> name
+  | PlaceVar (name, _)        -> source_name name
   | PlaceField (base, f)      -> format_place base ^ "." ^ f
   | PlaceIndex (base, Some i) -> format_place base ^ "[" ^ string_of_int i ^ "]"
   | PlaceIndex (base, None)   -> format_place base ^ "[_]"
@@ -1393,7 +1392,7 @@ let format_borrow_error (e : borrow_error) : string =
        a closure may be called zero or many times, so capturing a \
        @linear binding makes its consumption count unprovable. \
        Inline the use, or move the binding into the closure body."
-      name (format_span lam_span)
+      (source_name name) (format_span lam_span)
   | BindingModeOutsideMatch span ->
     Printf.sprintf
       "binding mode `ref`/`own` is allowed only in a match arm pattern (at %s)\n  \
@@ -1405,7 +1404,7 @@ let format_borrow_error (e : borrow_error) : string =
        `%s` borrows the scrutinee only for its match arm, and the closure \
        may outlive the arm. Bind it by value, or match on a `ref` \
        parameter so the loan lasts for the whole function."
-      name (format_span lam_span) name
+      (source_name name) (format_span lam_span) (source_name name)
 
 (** Get span from an expression *)
 let rec expr_span (expr : expr) : Span.t =
@@ -1712,8 +1711,7 @@ let rec check_binder_escape (state : state) (symbols : Symbol.t) (e : expr)
 
 let bound_after (symbols : Symbol.t) (names : (string * Span.t) list) (mr : move_record) : bool =
   (* [mr] is a move of one of [names] recorded at or after that name's
-     binding site, i.e. a move of that binding and not of an outer variable
-     the checker conflates with it by name. *)
+     binding site. *)
   match root_var mr.m_place with
   | None -> false
   | Some s ->
@@ -1738,18 +1736,16 @@ let rec always_returns (e : expr) : bool =
   | _ -> false
 
 (** Option A: drop the moves of [names] recorded since [base] (by physical
-    identity): the names were bound in a scope that is ending, so a later,
-    unrelated binding of the same name (this checker resolves names, not
-    scopes) is not reported as used after move. Moves recorded before the
-    scope are kept. *)
+    identity): the names were bound in a scope that is ending, and the scope
+    is entered afresh if it is checked again (a loop is checked twice). Moves
+    recorded before the scope are kept. *)
 let drop_scoped_moves (state : state) (symbols : Symbol.t)
     (names : (string * Span.t) list) (base : move_record list) : unit =
   state.moved <- List.filter (fun mr ->
     List.memq mr base || not (bound_after symbols names mr)) state.moved
 
 (** Forget the moves of the given names: they are bound afresh (a loop
-    body's own [let]s and patterns on the next iteration). Name-based, like
-    the rest of this checker's symbol lookup. *)
+    body's own [let]s and patterns on the next iteration). *)
 let forget_moves_of_names (state : state) (symbols : Symbol.t)
     (names : (string * Span.t) list) : unit =
   state.moved <- List.filter (fun mr -> not (bound_after symbols names mr)) state.moved
@@ -2113,9 +2109,7 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
        arguments), so the argument count need not match. The first arguments
        get the named function's ownership, so an `own` argument is moved
        either way; arguments past its parameters go to the function it
-       returns, whose ownership is unknown, as for any higher-order call.
-       ([fn_sigs] is keyed by name, so a local shadowing a top-level function
-       is still checked against that function's ownership; pre-existing.) *)
+       returns, whose ownership is unknown, as for any higher-order call. *)
     let param_ownerships =
       List.mapi (fun i _ ->
         match List.nth_opt param_ownerships i with Some o -> o | None -> None) args
@@ -2231,8 +2225,8 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
 
   | ExprLambda lam ->
     (* Collect every free variable referenced in the lambda body —
-       variables that appear in the body but are NOT bound by the lambda's
-       own parameter list.  Each free variable is "captured" by the closure.
+       variables that appear in the body but are bound neither by the lambda's
+       own parameters nor inside the body.  Each free variable is "captured" by the closure.
 
        Borrow-checker contract for captures:
          - We create a Shared borrow for each captured place.  This
@@ -2243,84 +2237,7 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
          - Ownership / linear duplications are caught by the quantity
            checker (quantity.ml ExprLambda scales captures by QOmega),
            so the borrow checker only needs to prevent structural misuse. *)
-    let param_names =
-      List.map (fun (p : param) -> p.p_name.name) lam.elam_params
-    in
-    (* Walk the body collecting every ExprVar name not bound by params. *)
-    let rec collect_free (acc : string list) (expr : expr) : string list =
-      match expr with
-      | ExprVar id ->
-        if List.mem id.name param_names || List.mem id.name acc
-        then acc
-        else id.name :: acc
-      | ExprLambda inner ->
-        (* For nested lambdas, shadow the inner params too. *)
-        let inner_params = List.map (fun (p : param) -> p.p_name.name) inner.elam_params in
-        let outer_free = collect_free acc inner.elam_body in
-        List.filter (fun n -> not (List.mem n inner_params)) outer_free
-      | ExprLit _ | ExprVariant _ -> acc
-      | ExprApp (f, args) ->
-        List.fold_left collect_free (collect_free acc f) args
-      | ExprLet lb ->
-        let acc' = collect_free acc lb.el_value in
-        (match lb.el_body with Some b -> collect_free acc' b | None -> acc')
-      | ExprIf ei ->
-        let acc' = collect_free (collect_free acc ei.ei_cond) ei.ei_then in
-        (match ei.ei_else with Some e -> collect_free acc' e | None -> acc')
-      | ExprMatch em ->
-        let acc' = collect_free acc em.em_scrutinee in
-        List.fold_left (fun a arm ->
-          let a' = match arm.ma_guard with Some g -> collect_free a g | None -> a in
-          collect_free a' arm.ma_body
-        ) acc' em.em_arms
-      | ExprBlock blk ->
-        let acc' = List.fold_left (fun a stmt ->
-          match stmt with
-          | StmtLet sl -> collect_free a sl.sl_value
-          | StmtExpr e -> collect_free a e
-          | StmtAssign (lhs, _, rhs) -> collect_free (collect_free a lhs) rhs
-          | StmtWhile (cond, body) -> collect_free (collect_free a cond) (ExprBlock body)
-          | StmtFor (_, iter, body) -> collect_free (collect_free a iter) (ExprBlock body)
-        ) acc blk.blk_stmts in
-        (match blk.blk_expr with Some e -> collect_free acc' e | None -> acc')
-      | ExprBinary (l, _, r) -> collect_free (collect_free acc l) r
-      | ExprUnary (_, e) | ExprReturn (Some e) | ExprField (e, _)
-      | ExprTupleIndex (e, _) | ExprRowRestrict (e, _) | ExprSpan (e, _) ->
-        collect_free acc e
-      | ExprReturn None | ExprResume None | ExprUnsafe [] -> acc
-      | ExprBreak _ | ExprContinue _ -> acc
-      | ExprResume (Some e) -> collect_free acc e
-      | ExprTuple es | ExprArray es -> List.fold_left collect_free acc es
-      | ExprRecord er ->
-        let acc' = List.fold_left (fun a (_, e_opt) ->
-          match e_opt with Some e -> collect_free a e | None -> a
-        ) acc er.er_fields in
-        (match er.er_spread with Some e -> collect_free acc' e | None -> acc')
-      | ExprIndex (a, i) -> collect_free (collect_free acc a) i
-      | ExprTry et ->
-        let acc' = collect_free acc (ExprBlock et.et_body) in
-        let acc'' = match et.et_catch with
-          | Some arms -> List.fold_left (fun a arm ->
-              let a' = match arm.ma_guard with Some g -> collect_free a g | None -> a in
-              collect_free a' arm.ma_body) acc' arms
-          | None -> acc'
-        in
-        (match et.et_finally with Some b -> collect_free acc'' (ExprBlock b) | None -> acc'')
-      | ExprHandle eh ->
-        let acc' = collect_free acc eh.eh_body in
-        List.fold_left (fun a arm ->
-          match arm with
-          | HandlerReturn (_, b) | HandlerOp (_, _, b) -> collect_free a b
-        ) acc' eh.eh_handlers
-      | ExprUnsafe ops ->
-        List.fold_left (fun a op ->
-          match op with
-          | UnsafeRead e | UnsafeForget e -> collect_free a e
-          | UnsafeWrite (e1, e2) | UnsafeOffset (e1, e2) -> collect_free (collect_free a e1) e2
-          | UnsafeTransmute (_, _, e) -> collect_free a e
-        ) acc ops
-    in
-    let free_names = collect_free [] lam.elam_body in
+    let free_names = List.sort_uniq compare (Ast.free_names (ExprLambda lam)) in
     let borrow_span = expr_span (ExprLambda lam) in
     (* CORE-01 pt3 Slice D / #177: reject capture of a @linear binding.
        A closure may be called 0..N times, so capturing a linear
@@ -2351,7 +2268,12 @@ let rec check_expr (ctx : context) (state : state) (symbols : Symbol.t) (expr : 
       | None -> Ok ()
     ) (Ok ()) free_names in
     (* Walk the body for structural checking (nested borrows / moves). *)
-    check_expr ctx state symbols lam.elam_body
+    let moved_at_entry = state.moved in
+    let* () = check_expr ctx state symbols lam.elam_body in
+    drop_scoped_moves state symbols
+      (List.map (fun (p : param) -> (p.p_name.name, p.p_name.span)) lam.elam_params)
+      moved_at_entry;
+    Ok ()
 
   | ExprLet lb ->
     let* () = reject_binding_modes [ lb.el_pat ] in
@@ -3407,8 +3329,46 @@ let check_function ?(extra_mut_bindings = []) (ctx : context) (symbols : Symbol.
     check_mut_params_restored state
   | FnExtern -> Ok ()  (* No body to borrow-check *)
 
+(** #935: give every variable of a function a name of its own.
+
+    The checker finds a variable by name ({!lookup_symbol_by_name}), and the
+    symbol table no longer has scopes when it runs. Two variables of one name
+    were therefore one variable to it: a move of the first made the second
+    moved, so valid programs were refused, and an assignment to the second
+    revived the first, so a use after move was accepted. After this pass one
+    name is one variable. Names that are bound once keep their spelling, and
+    messages show the source name either way ({!Ast.source_name}).
+
+    Returns the program and a symbol table that also has the new names; the
+    caller's table is not changed. *)
+let separate_names (symbols : Symbol.t) (program : program) : Symbol.t * program =
+  let top = Hashtbl.create 64 in
+  List.iter (function
+    | TopFn fd -> Hashtbl.replace top fd.fd_name.name ()
+    | TopExternFn ef -> Hashtbl.replace top ef.ef_name.name ()
+    | TopConst c -> Hashtbl.replace top c.tc_name.name ()
+    | _ -> ()) program.prog_decls;
+  let symbols = { symbols with
+                  Symbol.all_symbols = Hashtbl.copy symbols.Symbol.all_symbols } in
+  let declare name =
+    match lookup_symbol_by_name symbols (source_name name) with
+    | Some sym ->
+      let sym_id = Symbol.fresh_id symbols in
+      Hashtbl.replace symbols.Symbol.all_symbols sym_id
+        { sym with Symbol.sym_id; sym_name = name }
+    | None -> ()
+  in
+  let decls = List.map (function
+    | TopFn fd ->
+      let fd, added = unique_binders ~taken:(Hashtbl.mem top) fd in
+      List.iter declare added;
+      TopFn fd
+    | d -> d) program.prog_decls in
+  (symbols, { program with prog_decls = decls })
+
 (** Check a program *)
 let check_program (symbols : Symbol.t) (program : program) : unit result =
+  let symbols, program = separate_names symbols program in
   (* Build context with all function signatures *)
   let ctx = build_context program in
   (* #548: collect module-level `const mut <name>` bindings so each
