@@ -1418,6 +1418,20 @@ let js_reserved = [
 let mangle (name : string) : string =
   if List.mem name js_reserved then name ^ "_" else name
 
+(** The JS name of a variable, function, constant, class or constructor of the
+    program (#936; see {!Js_codegen.protect_global}). *)
+let binding_name ctx (name : string) : string =
+  Js_codegen.protect_global ~is_extern:(Hashtbl.mem ctx.externs) ~mangle name
+
+(** How to export the binding of [name]: the prefix of its declaration, and
+    the line to emit after it. A binding {!binding_name} renames is exported
+    under its source name, so JS importers see no difference. *)
+let export_forms ctx ~(public : bool) (name : string) : string * string option =
+  let js = binding_name ctx name in
+  if not public then ("", None)
+  else if js = name || js = mangle name then ("export ", None)
+  else ("", Some (Printf.sprintf "export { %s as %s };" js name))
+
 
 (* ============================================================================
    Top-level name uniqueness (#801)
@@ -1509,7 +1523,7 @@ let resolve_var ctx (name : string) : string =
   | _ ->
       (match Hashtbl.find_opt ctx.renames name with
        | Some js -> js
-       | None -> mangle name)
+       | None -> binding_name ctx name)
 
 (* The Bun host's builtins: Deno's, with the Node-API lowerings below. *)
 let bun_builtins :
@@ -1633,9 +1647,9 @@ let let_renames ctx (binders : string list) (init_js : string) :
     (string * string) list =
   List.filter_map
     (fun n ->
-      if Hashtbl.mem ctx.locals n || mentions_ident init_js (mangle n) then begin
+      if Hashtbl.mem ctx.locals n || mentions_ident init_js (binding_name ctx n) then begin
         incr let_tmp_counter;
-        Some (n, Printf.sprintf "%s$%d" (mangle n) !let_tmp_counter)
+        Some (n, Printf.sprintf "%s$%d" (binding_name ctx n) !let_tmp_counter)
       end else None)
     binders
 
@@ -1922,7 +1936,7 @@ let rec gen_expr ctx (expr : expr) : string =
   | ExprBreak _    -> iife ctx "break;"
   | ExprContinue _ -> iife ctx "continue;"
   | ExprLambda { elam_params; elam_body; elam_ret_ty = _ } ->
-      let ps = List.map (fun (p : param) -> mangle p.p_name.name) elam_params in
+      let ps = List.map (fun (p : param) -> binding_name ctx p.p_name.name) elam_params in
       (* A lambda is a plain (non-async) arrow, so its body must not inherit
          the enclosing async context: inside a synthesised (async) method,
          `(x) => (await ...)` is a SyntaxError in browsers — Bun's parser
@@ -1948,7 +1962,7 @@ let rec gen_expr ctx (expr : expr) : string =
        | _, name when Hashtbl.mem ctx.ctors name ->
            (* The emitted binding: correct for nullary (`Msg::Inc`) and
               for payload ctors applied as calls (`Msg::SetName(s)`). *)
-           mangle name
+           binding_name ctx name
        | _, name   -> Printf.sprintf "({ tag: %S })" name)
   | ExprSpan (inner, _) -> gen_expr ctx inner
   | ExprRowRestrict (e, _) -> gen_expr ctx e
@@ -1984,7 +1998,7 @@ and gen_literal (lit : literal) : string =
 and pattern_binder_js ctx (name : string) : string =
   match Hashtbl.find_opt ctx.pat_renames name with
   | Some js -> js
-  | None -> mangle name
+  | None -> binding_name ctx name
 
 (* The JS for a `let` pattern whose binders [renames] are declared under
    fresh names. *)
@@ -2008,12 +2022,14 @@ and gen_pattern ctx (pat : pattern) : string =
             (* A punned field binds the field's own name. *)
             (match Hashtbl.find_opt ctx.pat_renames n.name with
              | Some js -> mangle n.name ^ ": " ^ js
-             | None -> mangle n.name)
+             | None ->
+               Js_codegen.shorthand_pattern ~field:(mangle n.name)
+                 ~binding:(binding_name ctx n.name))
         | Some sub -> mangle n.name ^ ": " ^ gen_pattern ctx sub
       ) fields in
       "{ " ^ String.concat ", " strs ^ " }"
   | PatAs (id, _)  -> pattern_binder_js ctx id.name
-  | PatCon (id, _) -> mangle id.name
+  | PatCon (id, _) -> binding_name ctx id.name
   | PatOr (p, _)   -> gen_pattern ctx p
 
 and gen_match ctx scrutinee arms =
@@ -2038,7 +2054,7 @@ and gen_match ctx scrutinee arms =
     | [] -> "throw new Error(\"non-exhaustive match\");"
     | arm :: rest ->
         let cond = gen_pattern_test scrut_var arm.ma_pat in
-        let bindings = gen_pattern_bindings scrut_var arm.ma_pat in
+        let bindings = gen_pattern_bindings ctx scrut_var arm.ma_pat in
         (* This arm's binders scope its guard and body only; the arms after
            it are generated outside that scope. *)
         let arm_js = with_locals ctx (pattern_binders arm.ma_pat) @@ fun () ->
@@ -2107,12 +2123,12 @@ and gen_pattern_test scrut pat =
       "((" ^ gen_pattern_test scrut p1 ^ ") || ("
       ^ gen_pattern_test scrut p2 ^ "))"
 
-and gen_pattern_bindings scrut pat =
+and gen_pattern_bindings ctx scrut pat =
   let buf = Buffer.create 64 in
   let rec walk path = function
     | PatWildcard _ | PatLit _ -> ()
     | (PatVar id | PatBind (_, id)) ->
-        Buffer.add_string buf ("const " ^ mangle id.name ^ " = " ^ path ^ "; ")
+        Buffer.add_string buf ("const " ^ binding_name ctx id.name ^ " = " ^ path ^ "; ")
     | PatTuple pats ->
         List.iteri (fun i p -> walk (path ^ "[" ^ string_of_int i ^ "]") p) pats
     | PatRecord (fields, _) ->
@@ -2120,7 +2136,7 @@ and gen_pattern_bindings scrut pat =
           let sub_path = path ^ "." ^ mangle n.name in
           match sub with
           | None -> Buffer.add_string buf
-                      ("const " ^ mangle n.name ^ " = " ^ sub_path ^ "; ")
+                      ("const " ^ binding_name ctx n.name ^ " = " ^ sub_path ^ "; ")
           | Some sub -> walk sub_path sub
         ) fields
     | PatCon (_, args) ->
@@ -2130,7 +2146,7 @@ and gen_pattern_bindings scrut pat =
          | many -> List.iteri (fun i p ->
              walk (path ^ ".values[" ^ string_of_int i ^ "]") p) many)
     | PatAs (id, sub) ->
-        Buffer.add_string buf ("const " ^ mangle id.name ^ " = " ^ path ^ "; ");
+        Buffer.add_string buf ("const " ^ binding_name ctx id.name ^ " = " ^ path ^ "; ");
         walk path sub
     | PatOr (p, _) -> walk path p
   in
@@ -2155,7 +2171,7 @@ and gen_try ctx body catch finally =
     | None | Some [] -> "catch (__e) { throw __e; }"
     | Some (arm :: _) ->
         let bind = match arm.ma_pat with
-          | (PatVar id | PatBind (_, id)) -> "const " ^ mangle id.name ^ " = __e; "
+          | (PatVar id | PatBind (_, id)) -> "const " ^ binding_name ctx id.name ^ " = __e; "
           | _ -> ""
         in
         "catch (__e) { " ^ bind ^ "return "
@@ -2232,7 +2248,7 @@ and gen_match_stmt ctx scrut arms =
   let label = Printf.sprintf "$smatch_%d" !let_tmp_counter in
   let arm_js arm =
     let cond = gen_pattern_test sv arm.ma_pat in
-    let binds = gen_pattern_bindings sv arm.ma_pat in
+    let binds = gen_pattern_bindings ctx sv arm.ma_pat in
     with_locals ctx (pattern_binders arm.ma_pat) (fun () ->
       let guard = Option.map (gen_expr ctx) arm.ma_guard in
       let body = gen_branch ctx arm.ma_body ^ " break " ^ label ^ ";" in
@@ -2297,7 +2313,7 @@ and gen_tail_to ctx (sink : string -> string) e =
          the next arm. *)
       let arm_js arm =
         let cond = gen_pattern_test sv arm.ma_pat in
-        let binds = gen_pattern_bindings sv arm.ma_pat in
+        let binds = gen_pattern_bindings ctx sv arm.ma_pat in
         with_locals ctx (pattern_binders arm.ma_pat) @@ fun () ->
         (* The guard is emitted before the body, against the integer
            tracking the guard actually runs under. *)
@@ -2345,7 +2361,7 @@ and gen_try_stmt ctx body catch finally =
     | None | Some [] -> "catch (__e) { throw __e; }"
     | Some (arm :: _) ->
         let bind = match arm.ma_pat with
-          | (PatVar id | PatBind (_, id)) -> "const " ^ mangle id.name ^ " = __e; " | _ -> ""
+          | (PatVar id | PatBind (_, id)) -> "const " ^ binding_name ctx id.name ^ " = __e; " | _ -> ""
         in
         "catch (__e) { " ^ bind
         ^ with_locals ctx (pattern_binders arm.ma_pat) (fun () -> gen_branch ctx arm.ma_body)
@@ -2483,16 +2499,15 @@ let gen_body ctx (fb : fn_body) : unit =
   | FnExtern -> ()
 
 let gen_function ctx (fd : fn_decl) : unit =
-  let name = mangle fd.fd_name.name in
+  let name = binding_name ctx fd.fd_name.name in
   ignore (claim_top ctx name "");
   let params =
-    List.map (fun (p : param) -> mangle p.p_name.name) fd.fd_params in
+    List.map (fun (p : param) -> binding_name ctx p.p_name.name) fd.fd_params in
   let is_async = fd_is_async fd in
   let async_kw = if is_async then "async " else "" in
-  let kw =
-    if visibility_is_public fd.fd_vis
-    then "export " ^ async_kw ^ "function"
-    else async_kw ^ "function" in
+  let exp, alias =
+    export_forms ctx ~public:(visibility_is_public fd.fd_vis) fd.fd_name.name in
+  let kw = exp ^ async_kw ^ "function" in
   emit_line ctx
     (Printf.sprintf "%s %s(%s) {" kw name (String.concat ", " params));
   let body_ctx =
@@ -2501,6 +2516,7 @@ let gen_function ctx (fd : fn_decl) : unit =
     if is_async then { body_ctx with in_async = true } else body_ctx in
   gen_body body_ctx fd.fd_body;
   emit_line ctx "}";
+  Option.iter (emit_line ctx) alias;
   emit ctx "\n"
 
 (* Head name of a (possibly ref/own/mut/applied) type expression. *)
@@ -2560,7 +2576,7 @@ let gen_method ctx ~(recv_name : string) ~(js_name : string)
     (fd : fn_decl) : unit =
   let rest_params = match fd.fd_params with _ :: t -> t | [] -> [] in
   let params =
-    List.map (fun (p : param) -> mangle p.p_name.name) rest_params in
+    List.map (fun (p : param) -> binding_name ctx p.p_name.name) rest_params in
   let ctx_m = { ctx with self_name = Some recv_name; in_async = true } in
   emit_line ctx_m
     (Printf.sprintf "async %s(%s) {" (mangle js_name)
@@ -2575,7 +2591,7 @@ let gen_method ctx ~(recv_name : string) ~(js_name : string)
    literal becomes [this.f = e;] assignments. *)
 let gen_constructor ctx (fd : fn_decl) : unit =
   let params =
-    List.map (fun (p : param) -> mangle p.p_name.name) fd.fd_params in
+    List.map (fun (p : param) -> binding_name ctx p.p_name.name) fd.fd_params in
   emit_line ctx
     (Printf.sprintf "constructor(%s) {" (String.concat ", " params));
   let body_ctx =
@@ -2625,8 +2641,10 @@ let gen_default_constructor ctx (fields : struct_field list) : unit =
 let gen_class ctx ~(name : string) ~(fields : struct_field list)
     ~(ctor : fn_decl option)
     ~(methods : (string * string * fn_decl) list) : unit =
-  ignore (claim_top ctx name "");
-  emit_line ctx (Printf.sprintf "export class %s {" name);
+  let js = binding_name ctx name in
+  let exp, alias = export_forms ctx ~public:true name in
+  ignore (claim_top ctx js "");
+  emit_line ctx (Printf.sprintf "%sclass %s {" exp js);
   let cls = increase_indent ctx in
   (match ctor with
    | Some fd -> gen_constructor cls fd
@@ -2634,12 +2652,12 @@ let gen_class ctx ~(name : string) ~(fields : struct_field list)
   List.iter (fun (recv_name, js_name, fd) ->
     gen_method cls ~recv_name ~js_name fd) methods;
   emit_line ctx "}";
+  Option.iter (emit_line ctx) alias;
   emit ctx "\n"
 
 let gen_type_decl ctx (td : type_decl) : unit =
   match td.td_body with
   | TyEnum variants ->
-      let exp = if visibility_is_public td.td_vis then "export " else "" in
       (* The runtime preamble (see [prelude]) already declares the foundational
          Option/Result constructors Some/None/Ok/Err. Re-emitting them here for
          a program that *declares* `type Option`/`type Result` (e.g.
@@ -2651,7 +2669,7 @@ let gen_type_decl ctx (td : type_decl) : unit =
       List.iter (fun (vd : variant_decl) ->
         if preamble_ctor_shared td vd then ()
         else begin
-        let name = mangle vd.vd_name.name in
+        let name = binding_name ctx vd.vd_name.name in
         let arity = List.length vd.vd_fields in
         let binding =
           if arity = 0 then
@@ -2668,10 +2686,14 @@ let gen_type_decl ctx (td : type_decl) : unit =
         in
         (* Two enums' identical constructors are one binding (#801), exported
            when any enum that declares it is public. *)
-        let exp =
-          if Hashtbl.mem ctx.public_ctors vd.vd_name.name then "export " else exp
-        in
-        if claim_top ctx name binding then emit_line ctx (exp ^ binding)
+        let public =
+          visibility_is_public td.td_vis
+          || Hashtbl.mem ctx.public_ctors vd.vd_name.name in
+        let exp, alias = export_forms ctx ~public vd.vd_name.name in
+        if claim_top ctx name binding then begin
+          emit_line ctx (exp ^ binding);
+          Option.iter (emit_line ctx) alias
+        end
         end
       ) variants;
       emit ctx "\n"
@@ -2936,16 +2958,18 @@ let generate (host : host_profile) (program : program) (symbols : Symbol.t) : st
           | ImplFn fd -> gen_function ctx fd
           | ImplType _ -> ()) ib.ib_items
     | TopConst { tc_vis; tc_mut; tc_name; tc_value; _ } ->
-        let exp = if visibility_is_public tc_vis then "export " else "" in
+        let js = binding_name ctx tc_name.name in
+        let exp, alias =
+          export_forms ctx ~public:(visibility_is_public tc_vis) tc_name.name in
         (* #548: `const mut` (tc_mut=true) lowers to JS `let` so the
            binding is mutable; writes are plain assignment statements.
            Plain `const` (tc_mut=false) keeps the existing `const`
            emission and JS-enforces immutability. *)
         let kw = if tc_mut then "let" else "const" in
-        ignore (claim_top ctx (mangle tc_name.name) "");
+        ignore (claim_top ctx js "");
         emit_line ctx
-          (Printf.sprintf "%s%s %s = %s;" exp kw (mangle tc_name.name)
-             (gen_expr ctx tc_value))
+          (Printf.sprintf "%s%s %s = %s;" exp kw js (gen_expr ctx tc_value));
+        Option.iter (emit_line ctx) alias
     | TopEffect _ -> emit_line ctx "// effect declaration (erased)"
     | TopTrait _  -> emit_line ctx "// trait declaration (erased)"
   ) program.prog_decls;
