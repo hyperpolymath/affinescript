@@ -250,7 +250,8 @@ let rec token state buf =
        imported functions and constants when it flattens a program (#801),
        and `__div_` for the temporaries [Typecheck.elaborate_division] binds
        when it splits a compound `/=` (#478). The second is spelt so that it
-       is a legal name in every target language (JS, Lua, Julia, Nickel). *)
+       is a legal name in every target language (JS, Lua, Julia, Nickel). The
+       Nickel backend also renames a Nickel keyword under it. *)
     List.iter (fun prefix ->
         let n = String.length prefix in
         if String.length s >= n && String.sub s 0 n = prefix then

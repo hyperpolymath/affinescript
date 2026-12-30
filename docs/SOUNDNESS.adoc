@@ -752,20 +752,23 @@ temporaries elaboration binds for `/=` were named `__div$N`, which is not a
 name in Lua, Julia or Nickel; they are now `__div_N`, and the lexer reserves the
 `__div_` prefix beside `__mod_` (#801), so no source name can capture one or the
 Lua helper. A user function named `div` or `std` cannot capture Julia's
-`div` or Nickel's `std` either: Julia qualifies it, and Nickel renames a
-top-level `std`. An Int division by zero fails on all three, as in the interpreter.
+`div` or Nickel's `std` either: Julia qualifies it, and Nickel renames `std`, as it
+renames each Nickel keyword, under the reserved `__div_` prefix (appending `_`,
+as it did, made `std` and `std_` one name, so `f(std, std_)` added `std_` to
+itself). An Int division by zero fails on all three, as in the interpreter.
 Not covered: Lua's `%` rounds down too (`7 % (0 - 2)` is `-1` there and `1` in
 the interpreter); the Lua backend lowers `+=`, `-=` and `*=` as `=`; its array
 indexing does not add 1 for 1-based tables; and the Nickel backend's fallback
 `(error "...")` is not a Nickel function.
 | `fixed`
-| `test/test_int_div_backends.ml` (22 cases; the run cases execute the output
+| `test/test_int_div_backends.ml` (23 cases; the run cases execute the output
 with Julia, Lua and Nickel and print SKIP when one is not installed. With Julia
 or Lua emitting `/`, or Nickel not truncating, the run and text cases fail;
 with the Lua helper rounding down as `//` does, the Lua run case fails; with
 the `__div_` prefix not reserved, the prefix case fails; with Julia's `div`
 unqualified or Nickel's `std` not renamed, a user function of that name
-captures the division and its case fails; with a backend's
+captures the division and its case fails; with Nickel renaming by
+appending `_`, the `std`/`std_` case fails, without Nickel too; with a backend's
 refusal removed, its refusal case passes the unelaborated `/`)
 
 |===
