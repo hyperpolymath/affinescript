@@ -27,6 +27,9 @@ type codegen_ctx = {
   (* #478: the program's [prog_typed_div]: an [ExprBinary] `/` is an Int
      division only when it is true. *)
   typed_div : bool;
+  (* Names the program declares as [extern fn]: the host binds them, so they
+     are emitted as they are. See {!binding_name}. *)
+  externs : (string, unit) Hashtbl.t;
 }
 
 let create_ctx symbols = {
@@ -35,6 +38,7 @@ let create_ctx symbols = {
   symbols;
   in_function = false;
   typed_div = false;
+  externs = Hashtbl.create 8;
 }
 
 let emit ctx str =
@@ -228,6 +232,49 @@ let mangle (name : string) : string =
   if List.mem name js_reserved then name ^ "_"
   else name
 
+(** #936: the JS globals that the runtimes of the JS-family backends, and the
+    code they emit for expressions, refer to by their bare names. A program
+    may bind the same name (`enum Kind { Number }`, `fn console(..)`), and as a
+    JS binding it would replace the global for the whole module: the runtime
+    then crashes, or takes the wrong path and returns a wrong value.
+    `test/test_js_globals_936.ml` checks that the list is complete. A global
+    reached as `globalThis.x` cannot be shadowed and need not be here. *)
+let runtime_globals = [
+  "Array"; "BigInt"; "Boolean"; "Buffer"; "Bun"; "DataView"; "Date"; "Deno";
+  "Error"; "JSON"; "Map"; "Math"; "MessageChannel"; "NaN"; "Number";
+  "Object"; "Promise"; "RangeError"; "RegExp"; "String"; "TextEncoder";
+  "Uint8Array"; "WebAssembly"; "console"; "crypto"; "document";
+  "globalThis"; "parseFloat"; "parseInt"; "performance"; "process";
+  "require"; "structuredClone"; "undefined";
+]
+
+(** The JS name for a variable, function, constant or constructor of the
+    program: {!mangle}, or with a `$` for one of {!runtime_globals}. `$` cannot
+    occur in an AffineScript identifier, so the new name is always free. Only
+    for bindings: a field, a method and a constructor's [tag] keep their name,
+    because JS callers see it. *)
+let protect_global ~(is_extern : string -> bool) ~(mangle : string -> string)
+    (name : string) : string =
+  if List.mem name runtime_globals && not (is_extern name) then name ^ "$"
+  else mangle name
+
+(** The names [program] declares as [extern fn]. *)
+let declared_externs (program : program) : (string, unit) Hashtbl.t =
+  let t = Hashtbl.create 8 in
+  List.iter (function
+      | TopExternFn { ef_name; _ } -> Hashtbl.replace t ef_name.name ()
+      | TopFn { fd_name; fd_body = FnExtern; _ } ->
+        Hashtbl.replace t fd_name.name ()
+      | _ -> ()) program.prog_decls;
+  t
+
+let binding_name ctx (name : string) : string =
+  protect_global ~is_extern:(Hashtbl.mem ctx.externs) ~mangle name
+
+(** A record-shorthand binder as a JS pattern: `x`, or `x: x$`. *)
+let shorthand_pattern ~(field : string) ~(binding : string) : string =
+  if field = binding then field else field ^ ": " ^ binding
+
 (** Lower a UTF-8 byte string to a JS double-quoted literal that is
     safe under strict-mode ESM.
 
@@ -291,7 +338,7 @@ let js_string_lit (s : string) : string =
 let rec gen_expr ctx (expr : expr) : string =
   match expr with
   | ExprLit lit -> gen_literal lit
-  | ExprVar name -> mangle name.name
+  | ExprVar name -> binding_name ctx name.name
   | ExprApp (func, args) ->
       let func_str = gen_expr ctx func in
       let arg_strs = List.map (gen_expr ctx) args in
@@ -373,7 +420,7 @@ let rec gen_expr ctx (expr : expr) : string =
       let field_strs = List.map (fun (name, e_opt) ->
         let val_str = match e_opt with
           | Some e -> gen_expr ctx e
-          | None   -> mangle name.name  (* punning: { x } -> { x: x } *)
+          | None   -> binding_name ctx name.name  (* punning: { x } -> { x: x } *)
         in
         mangle name.name ^ ": " ^ val_str
       ) er_fields in
@@ -400,7 +447,7 @@ let rec gen_expr ctx (expr : expr) : string =
   | ExprBreak _    -> "(() => { break; })()"
   | ExprContinue _ -> "(() => { continue; })()"
   | ExprLambda { elam_params; elam_body; elam_ret_ty = _ } ->
-      let param_strs = List.map (fun (p : param) -> mangle p.p_name.name) elam_params in
+      let param_strs = List.map (fun (p : param) -> binding_name ctx p.p_name.name) elam_params in
       "((" ^ String.concat ", " param_strs ^ ") => " ^ gen_expr ctx elam_body ^ ")"
   | ExprTry { et_body; et_catch; et_finally } ->
       gen_try ctx et_body et_catch et_finally
@@ -446,7 +493,7 @@ and gen_pattern ctx (pat : pattern) : string =
   (* Used in binder positions: let x = ..., function params, for x in ... *)
   match pat with
   | PatWildcard _ -> "_"
-  | (PatVar name | PatBind (_, name))   -> mangle name.name
+  | (PatVar name | PatBind (_, name))   -> binding_name ctx name.name
   | PatLit _      -> "_"  (* Literal patterns can't bind; only meaningful in match *)
   | PatTuple pats ->
       let pat_strs = List.map (gen_pattern ctx) pats in
@@ -454,12 +501,14 @@ and gen_pattern ctx (pat : pattern) : string =
   | PatRecord (fields, _) ->
       let strs = List.map (fun (n, sub) ->
         match sub with
-        | None     -> mangle n.name
+        | None     ->
+          shorthand_pattern ~field:(mangle n.name)
+            ~binding:(binding_name ctx n.name)
         | Some sub -> mangle n.name ^ ": " ^ gen_pattern ctx sub
       ) fields in
       "{ " ^ String.concat ", " strs ^ " }"
-  | PatAs (id, _) -> mangle id.name
-  | PatCon (id, _) -> mangle id.name  (* approximate *)
+  | PatAs (id, _) -> binding_name ctx id.name
+  | PatCon (id, _) -> binding_name ctx id.name  (* approximate *)
   | PatOr (p, _) -> gen_pattern ctx p
 
 and gen_match ctx scrutinee arms =
@@ -473,7 +522,7 @@ and gen_match ctx scrutinee arms =
         "throw new Error(\"non-exhaustive match\");"
     | arm :: rest ->
         let cond = gen_pattern_test scrut_var arm.ma_pat in
-        let bindings = gen_pattern_bindings scrut_var arm.ma_pat in
+        let bindings = gen_pattern_bindings ctx scrut_var arm.ma_pat in
         let guard = match arm.ma_guard with
           | Some g -> " && (" ^ gen_expr ctx g ^ ")"
           | None   -> ""
@@ -537,7 +586,7 @@ and gen_pattern_test scrut pat =
   | PatOr (p1, p2) ->
       "((" ^ gen_pattern_test scrut p1 ^ ") || (" ^ gen_pattern_test scrut p2 ^ "))"
 
-and gen_pattern_bindings scrut pat =
+and gen_pattern_bindings ctx scrut pat =
   (* Emit `const x = scrut.<path>;` declarations for every binder reachable
      from this pattern, skipping the wildcard and literal cases. *)
   let buf = Buffer.create 64 in
@@ -545,7 +594,7 @@ and gen_pattern_bindings scrut pat =
     | PatWildcard _ | PatLit _ -> ()
     | (PatVar id | PatBind (_, id)) ->
         Buffer.add_string buf
-          ("const " ^ mangle id.name ^ " = " ^ path ^ "; ")
+          ("const " ^ binding_name ctx id.name ^ " = " ^ path ^ "; ")
     | PatTuple pats ->
         List.iteri (fun i p ->
           walk (path ^ "[" ^ string_of_int i ^ "]") p
@@ -556,7 +605,7 @@ and gen_pattern_bindings scrut pat =
           match sub with
           | None     ->
               Buffer.add_string buf
-                ("const " ^ mangle n.name ^ " = " ^ sub_path ^ "; ")
+                ("const " ^ binding_name ctx n.name ^ " = " ^ sub_path ^ "; ")
           | Some sub -> walk sub_path sub
         ) fields
     | PatCon (_, args) ->
@@ -570,7 +619,7 @@ and gen_pattern_bindings scrut pat =
                walk (path ^ ".values[" ^ string_of_int i ^ "]") p
              ) many)
     | PatAs (id, sub) ->
-        Buffer.add_string buf ("const " ^ mangle id.name ^ " = " ^ path ^ "; ");
+        Buffer.add_string buf ("const " ^ binding_name ctx id.name ^ " = " ^ path ^ "; ");
         walk path sub
     | PatOr (p, _) -> walk path p
   in
@@ -597,7 +646,7 @@ and gen_try ctx body catch finally =
     | None | Some [] -> "catch (__e) { throw __e; }"
     | Some (arm :: _) ->
         let bind = match arm.ma_pat with
-          | (PatVar id | PatBind (_, id)) -> "const " ^ mangle id.name ^ " = __e; "
+          | (PatVar id | PatBind (_, id)) -> "const " ^ binding_name ctx id.name ^ " = __e; "
           | _ -> ""
         in
         "catch (__e) { " ^ bind ^ "return " ^ gen_expr ctx arm.ma_body ^ "; }"
@@ -651,8 +700,8 @@ and gen_stmt ctx (stmt : stmt) : string =
    ============================================================================ *)
 
 let gen_function ctx (fd : fn_decl) : unit =
-  let name = mangle fd.fd_name.name in
-  let param_strs = List.map (fun (p : param) -> mangle p.p_name.name) fd.fd_params in
+  let name = binding_name ctx fd.fd_name.name in
+  let param_strs = List.map (fun (p : param) -> binding_name ctx p.p_name.name) fd.fd_params in
   let header = Printf.sprintf "function %s(%s) {" name (String.concat ", " param_strs) in
   emit_line ctx header;
   let ctx_body = increase_indent { ctx with in_function = true } in
@@ -681,7 +730,7 @@ let gen_type_decl ctx (td : type_decl) : unit =
       List.iter (fun (vd : variant_decl) ->
         if List.mem vd.vd_name.name preamble_ctors then ()
         else begin
-        let name = mangle vd.vd_name.name in
+        let name = binding_name ctx vd.vd_name.name in
         let arity = List.length vd.vd_fields in
         if arity = 0 then
           emit_line ctx (Printf.sprintf "const %s = { tag: \"%s\" };" name vd.vd_name.name)
@@ -707,7 +756,7 @@ let gen_top_level ctx (top : top_level) : unit =
   | TopType td   -> gen_type_decl ctx td
   | TopConst { tc_name; tc_value; _ } ->
       emit_line ctx
-        (Printf.sprintf "const %s = %s;" (mangle tc_name.name)
+        (Printf.sprintf "const %s = %s;" (binding_name ctx tc_name.name)
            (gen_expr ctx tc_value))
   | TopEffect _  -> emit_line ctx "// effect declaration (erased)"
   | TopTrait _   -> emit_line ctx "// trait declaration (erased)"
@@ -816,7 +865,8 @@ let refuse_unprovided_builtins ~runtime_provides (program : program) : unit =
    ============================================================================ *)
 
 let generate (program : program) (symbols : Symbol.t) : string =
-  let ctx = { (create_ctx symbols) with typed_div = program.prog_typed_div } in
+  let ctx = { (create_ctx symbols) with typed_div = program.prog_typed_div;
+              externs = declared_externs program } in
 
 
   emit_line ctx "// Generated by AffineScript compiler";
@@ -885,20 +935,20 @@ let generate (program : program) (symbols : Symbol.t) : string =
   (* #832: every runtime name is in [top_names] by now and no program name
      is yet, so membership means "the runtime binds it". *)
   refuse_unprovided_builtins
-    ~runtime_provides:(fun n -> Hashtbl.mem top_names (mangle n)) program;
+    ~runtime_provides:(fun n -> Hashtbl.mem top_names (binding_name ctx n)) program;
   List.iter (fun top ->
       match top with
       | TopFn fd ->
-        ignore (claim (mangle fd.fd_name.name) "");
+        ignore (claim (binding_name ctx fd.fd_name.name) "");
         gen_top_level ctx top
       | TopConst { tc_name; _ } ->
-        ignore (claim (mangle tc_name.name) "");
+        ignore (claim (binding_name ctx tc_name.name) "");
         gen_top_level ctx top
       | TopType ({ td_body = TyEnum variants; _ } as td) ->
         let fresh =
           List.filter (fun (vd : variant_decl) ->
               preamble_ctor_shared td vd
-              || claim (mangle vd.vd_name.name)
+              || claim (binding_name ctx vd.vd_name.name)
                    (* The source name too: `class` and `class_` both emit
                       as `class_` but tag their values differently. *)
                    ("ctor/" ^ vd.vd_name.name ^ "/"
