@@ -36,6 +36,11 @@ local function __div_trunc(a, b)
   if q < 0 and q * b ~= a then q = q + 1 end
   return q
 end
+-- Int `%` takes the sign of the dividend, as in the interpreter; Lua's `%`
+-- rounds down (`7 % -2` is -1 there, 1 here). `math.fmod` truncates and
+-- raises on a zero divisor. It is bound here, under the reserved prefix, so
+-- a user function named `math` cannot replace it.
+local __div_fmod = math.fmod
 local function println(s) print(tostring(s)) end
 local function as_print(s) io.write(tostring(s)) end
 local Some = function(v) return { tag = "Some", value = v } end
@@ -55,6 +60,8 @@ let rec gen_expr (e : expr) : string =
   | ExprBinary (a, OpDiv, b) ->
       require_typed_div ();
       "__div_trunc(" ^ gen_expr a ^ ", " ^ gen_expr b ^ ")"
+  | ExprBinary (a, OpMod, b) ->
+      "__div_fmod(" ^ gen_expr a ^ ", " ^ gen_expr b ^ ")"
   | ExprFloatBinary (a, op, b) | ExprBinary (a, op, b) ->
       let s = match op with
         | OpAdd -> "+" | OpSub -> "-" | OpMul -> "*" | OpDiv -> "/" | OpMod -> "%"
@@ -91,7 +98,10 @@ let rec gen_expr (e : expr) : string =
       (* Lua tables are 1-indexed; AS tuple indices are 0-based. *)
       Printf.sprintf "%s[%d]" (gen_expr e) (n + 1)
   | ExprArray es -> "{" ^ String.concat ", " (List.map gen_expr es) ^ "}"
-  | ExprIndex (a, i) -> gen_expr a ^ "[" ^ gen_expr i ^ "]"
+  | ExprIndex (a, i) ->
+      (* Lua tables are 1-indexed; AS array indices are 0-based, as tuple
+         indices are above. *)
+      gen_expr a ^ "[" ^ gen_expr i ^ " + 1]"
   | ExprRecord { er_fields; _ } ->
       let fs = List.map (fun (id, e_opt) ->
         let v = match e_opt with Some e -> gen_expr e | None -> mangle id.name in
@@ -203,8 +213,18 @@ and gen_stmt = function
       (* #478: elaboration rewrites every `x /= y` to `x = x / y`. *)
       require_typed_div ();
       failwith "internal: a compound division survived elaboration (#478)"
-  | StmtAssign (lhs, _, rhs) ->
+  | StmtAssign (lhs, AssignEq, rhs) ->
       Printf.sprintf "%s = %s;" (gen_expr lhs) (gen_expr rhs)
+  | StmtAssign (lhs, ((AssignAdd | AssignSub | AssignMul) as op), rhs) ->
+      (* Lua has no compound assignment: `x op= y` is `x = x op y`. The
+         place is read and written, so its impure parts are bound first and
+         run once, as elaboration does for `/=`. *)
+      let (pre, place) = Typecheck.hoist_place lhs in
+      let bop = match op with
+        | AssignAdd -> OpAdd | AssignSub -> OpSub | _ -> OpMul in
+      String.concat " " (List.map gen_stmt pre)
+      ^ Printf.sprintf " %s = %s;" (gen_expr place)
+          (gen_expr (ExprBinary (place, bop, rhs)))
   | StmtWhile (cond, body) ->
       Printf.sprintf "while %s do %s end"
         (gen_expr cond)

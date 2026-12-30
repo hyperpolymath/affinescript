@@ -249,7 +249,8 @@ let rec token state buf =
        binder cannot capture one: `__mod_` for the names Module_loader gives
        imported functions and constants when it flattens a program (#801),
        and `__div_` for the temporaries [Typecheck.elaborate_division] binds
-       when it splits a compound `/=` (#478). The second is spelt so that it
+       when it splits a compound `/=` (#478) and for the arithmetic helpers
+       of the Lua runtime. The second is spelt so that it
        is a legal name in every target language (JS, Lua, Julia, Nickel). *)
     List.iter (fun prefix ->
         let n = String.length prefix in
