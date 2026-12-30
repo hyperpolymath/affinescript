@@ -43,6 +43,7 @@ let () =
       ("Deno builtins ↔ stdlib decls consistency", Test_deno_builtins_consistency.tests);
       ("Bun integer block scope", Test_int_scope_bun.tests);
       ("mut parameter write-through or loud failure (#848)", Test_mut_param_848.tests);
+      ("program names never hide a JS global (#936)", Test_js_globals_936.tests);
       ("let of a non-Copy value is a move (#880 ISO-1)", Test_let_move_880.tests);
       ("unify lowers type-variable levels (#898)", Test_unify_levels_898.tests);
       ("forward calls are checked against the signature (#893)", Test_fwd_call_893.tests);

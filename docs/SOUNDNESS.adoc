@@ -4,8 +4,8 @@
 // Freshness stamp — a real main-ancestor commit (survives squash-merge); advance
 // it (and --reseal) in any change that touches a soundness path. See "Keeping
 // this honest" and tools/check-soundness-ledger.sh (property 4).
-:ground-truth-sha: 2c69ba2
-:ground-truth-date: 2026-12-29
+:ground-truth-sha: ff05560
+:ground-truth-date: 2026-12-30
 :stamp-verified-by: tools/check-soundness-ledger.sh
 :toc: macro
 :toclevels: 2
@@ -349,6 +349,20 @@ write, so a user `int_to_string` / `string_slice` does not capture them.
 core wasm; every wasm case fails on `4248912`. Also: an `extern fn` in scope
 keeps the lowering; the lowerings still run; `show`/`slice` are not captured;
 a local and an imported definition win)
+
+| #936
+| On the JS family (Bun-ESM, JS text, userscript) a name the program binds never
+hides a JS global that the emitted code uses. A constructor, function, constant
+or variable used to be emitted under its own name, so `enum Kind { Number }`
+replaced `Number` for the whole module: the JSON runtime crashed, and a
+constructor called `JSON` made `parse_json` return `None` for valid input, with
+no error. Such a binding is now emitted with a `$`, which cannot occur in an
+AffineScript name (`Js_codegen.runtime_globals`, `binding_name`). Exports, tags
+and field names are unchanged, and a declared extern keeps the host's name.
+| `fixed`
+| `test/test_js_globals_936.ml` (8 cases: a scan of every runtime and builtin
+lowering for a global missing from the list, a program that binds all of them,
+and runs on the three backends)
 
 | #848
 | A write to a `mut` parameter reaches the caller, or the program is refused by
