@@ -4,8 +4,8 @@
 // Freshness stamp — a real main-ancestor commit (survives squash-merge); advance
 // it (and --reseal) in any change that touches a soundness path. See "Keeping
 // this honest" and tools/check-soundness-ledger.sh (property 4).
-:ground-truth-sha: 2c69ba2
-:ground-truth-date: 2026-12-29
+:ground-truth-sha: ff05560
+:ground-truth-date: 2026-12-30
 :stamp-verified-by: tools/check-soundness-ledger.sh
 :toc: macro
 :toclevels: 2
@@ -367,6 +367,20 @@ path; the backend fences stay as defence in depth.
 | `fixed` (core wasm); `loud-fail` (Bun-ESM)
 | `test/test_mut_param_848.ml`; `tests/codegen/mut_param_writeback.affine`
 (+ `test_mut_param_writeback.mjs`: `early()` is 5 on `28d949f`, 100 now)
+
+| #937
+| On Bun-ESM an `extern fn` that shares only its name with a builtin is refused.
+The backend lowers a call to a builtin by name, so `extern fn log(message:
+String)` compiled to `Math.log(message)`: the host's `log` was never called and
+nothing said so. The declared parameters are now compared with the builtin's,
+and a declaration that certainly differs (count, or a primitive, array or tuple
+type) is a compile error that names the clash. Core wasm imports the extern as
+declared, and the userscript target already refused it. Not covered: a name
+only the Bun host table knows (`statSize`), which has no builtin type to
+compare with.
+| `loud-fail`
+| `test/test_extern_builtin_937.ml` (13 cases; the 6 refused ones compile on
+`ff05560`)
 
 | #830
 | Core-wasm heap allocations can no longer overwrite string literals. The
