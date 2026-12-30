@@ -4,7 +4,7 @@
 // Freshness stamp — a real main-ancestor commit (survives squash-merge); advance
 // it (and --reseal) in any change that touches a soundness path. See "Keeping
 // this honest" and tools/check-soundness-ledger.sh (property 4).
-:ground-truth-sha: ff05560
+:ground-truth-sha: 7edf1e8
 :ground-truth-date: 2026-12-30
 :stamp-verified-by: tools/check-soundness-ledger.sh
 :toc: macro
@@ -750,6 +750,23 @@ writes the row `f` installed), the
 `tests/codegen-bun/int_div_typed.affine` (with the Float mark dropped, an
 imported module left unelaborated, or the place not hoisted, the interpreter and
 Bun-ESM disagree)
+
+| #935
+| Two variables that share a name are two variables to the borrow checker. It
+finds a variable by name, after the symbol table's scopes are gone, so an inner
+binding used to share the outer one's record. An assignment to the inner one
+then cleared the outer one's move, and a use after move was accepted:
+`let v = mk(); eat(v); { let mut v = mk(); v = mk(); } eat(v)`. The other way
+round, a move of either made the other moved, so valid programs were refused
+(two closures in a row with a parameter of one name). `Borrow.separate_names`
+now gives each binding of a function that repeats a name, or hides a top-level
+one, a name of its own before the check (`Ast.unique_binders`, on the walker
+that import flattening already renames with), and messages show the source
+name. A closure's own local variables are also no longer counted as captured.
+The other name-based passes (quantity, code generation) are unchanged.
+| `fixed`
+| `test/test_scoped_names_935.ml` (21 cases; on `ff05560` the holes H1 and H3
+are accepted and the 10 valid programs A1 to A10 are refused)
 
 |===
 
