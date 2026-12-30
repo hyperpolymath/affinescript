@@ -16,9 +16,24 @@ let nickel_reserved = [
   "if"; "then"; "else"; "let"; "in"; "fun"; "match"; "true"; "false"; "null";
   "import"; "merge"; "default"; "force"; "doc"; "Number"; "String"; "Bool";
   "Array"; "Dyn"; "switch";
+  (* The standard library: the generated record is recursive, so a
+     top-level `std` would shadow it, and with it the `std.number.truncate`
+     an Int division lowers to (#478). *)
+  "std";
 ]
 
 let mangle s = if List.mem s nickel_reserved then s ^ "_" else s
+
+(* #478: the program's [prog_typed_div], set by [codegen_nickel]. When true
+   every [ExprBinary] `/` is an Int division and every Float one is an
+   [ExprFloatBinary]; otherwise a `/` is refused rather than guessed at. *)
+let typed_div = ref false
+
+let require_typed_div () =
+  if not !typed_div then
+    failwith
+      "a division needs a type-checked program: run \
+       Typecheck.elaborate_division on it before code generation (#478)"
 
 let rec gen_expr (e : expr) : string =
   match e with
@@ -27,7 +42,13 @@ let rec gen_expr (e : expr) : string =
   | ExprApp (callee, args) ->
       List.fold_left (fun acc a -> "(" ^ acc ^ " " ^ gen_expr a ^ ")")
         (gen_expr callee) args
-  | ExprBinary (a, op, b) ->
+  | ExprBinary (a, OpDiv, b) ->
+      (* #478: an Int division truncates toward zero. Nickel numbers are
+         exact rationals, so `/` gives the exact quotient and truncating it
+         gives the Int one. *)
+      require_typed_div ();
+      "(std.number.truncate (" ^ gen_expr a ^ " / " ^ gen_expr b ^ "))"
+  | ExprFloatBinary (a, op, b) | ExprBinary (a, op, b) ->
       let s = match op with
         | OpAdd -> "+" | OpSub -> "-" | OpMul -> "*" | OpDiv -> "/" | OpMod -> "%"
         | OpEq  -> "==" | OpNe -> "!="
@@ -85,6 +106,10 @@ and gen_block (blk : block) : string =
     | StmtLet { sl_pat = (PatVar id | PatBind (_, id)); sl_value; _ } :: rest ->
         Printf.sprintf "(let %s = %s in %s)" (mangle id.name)
           (gen_expr sl_value) (fold rest)
+    | StmtAssign (_, AssignDiv, _) :: _ ->
+        (* #478: elaboration rewrites every `x /= y` to `x = x / y`. *)
+        require_typed_div ();
+        failwith "internal: a compound division survived elaboration (#478)"
     | _ :: _ -> "(error \"Nickel: only let-bindings allowed in a block\")"
   in
   fold blk.blk_stmts
@@ -119,7 +144,9 @@ let generate (program : program) (_symbols : Symbol.t) : string =
   Buffer.contents buf
 
 let codegen_nickel (program : program) (symbols : Symbol.t) : (string, string) result =
-  try Ok (generate program symbols)
+  typed_div := program.prog_typed_div;
+  try Ok (Fun.protect ~finally:(fun () -> typed_div := false)
+            (fun () -> generate program symbols))
   with
   | Failure msg -> Error ("Nickel codegen error: " ^ msg)
   | e           -> Error ("Nickel codegen error: " ^ Printexc.to_string e)

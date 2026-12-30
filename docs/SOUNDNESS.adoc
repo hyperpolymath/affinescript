@@ -4,8 +4,8 @@
 // Freshness stamp — a real main-ancestor commit (survives squash-merge); advance
 // it (and --reseal) in any change that touches a soundness path. See "Keeping
 // this honest" and tools/check-soundness-ledger.sh (property 4).
-:ground-truth-sha: 2c69ba2
-:ground-truth-date: 2026-12-29
+:ground-truth-sha: ff05560
+:ground-truth-date: 2026-12-30
 :stamp-verified-by: tools/check-soundness-ledger.sh
 :toc: macro
 :toclevels: 2
@@ -718,8 +718,8 @@ it was not told. The classifier is deleted. A second hole was found on the way:
 compound assignment checked only that its right side had the left side's type,
 never its operator, so `s -= "b"` on a `String` and `b /= false` on a `Bool`
 passed `check`. It is now checked as the binary operation it abbreviates. Not
-covered: the Julia, Lua and Nickel backends also lower `/` to floating-point
-division, and OCaml, ReScript and Gleam need `/.` for Float; an Int result can
+covered: the Julia, Lua and Nickel backends lowered `/` the same way (now #941),
+and OCaml, ReScript and Gleam need `/.` for Float; an Int result can
 be `-0` on the JS family (`0 - 0`, `-1 * 0`, `Math.trunc(-0.5)`), which
 `float()` makes visible; and an Int division by zero gives `Infinity` on the JS
 family where the interpreter errors and wasm traps.
@@ -736,6 +736,37 @@ writes the row `f` installed), the
 `tests/codegen-bun/int_div_typed.affine` (with the Float mark dropped, an
 imported module left unelaborated, or the place not hoisted, the interpreter and
 Bun-ESM disagree)
+| #941
+| The Julia, Lua and Nickel backends emitted a bare `/` for every division, and
+none of them has AffineScript's Int division natively. Julia's `/` on two
+`Int64`s is `Float64` division, so a function declared `-> Int` threw
+`InexactError: Int64(3.5)`; Lua's `/` is float division (`7 / 2` was `3.5`) and
+its `//` rounds down (`-7 // 2` is `-4`); Nickel's numbers are exact rationals
+(`7 / 2` was `7/2`). The interpreter truncates toward zero. They now get the
+elaborated program the JS backends get (#933): a Float `/` stays `/`, and every
+other `/` is an Int division, lowered as Julia `Base.div`, a Lua prelude helper
+`__div_trunc` (floor division corrected toward zero) and Nickel
+`std.number.truncate`, which is exact because the quotient is. Each refuses a
+program whose divisions were not elaborated, and a surviving `/=`. The
+temporaries elaboration binds for `/=` were named `__div$N`, which is not a
+name in Lua, Julia or Nickel; they are now `__div_N`, and the lexer reserves the
+`__div_` prefix beside `__mod_` (#801), so no source name can capture one or the
+Lua helper. A user function named `div` or `std` cannot capture Julia's
+`div` or Nickel's `std` either: Julia qualifies it, and Nickel renames a
+top-level `std`. An Int division by zero fails on all three, as in the interpreter.
+Not covered: Lua's `%` rounds down too (`7 % (0 - 2)` is `-1` there and `1` in
+the interpreter); the Lua backend lowers `+=`, `-=` and `*=` as `=`; its array
+indexing does not add 1 for 1-based tables; and the Nickel backend's fallback
+`(error "...")` is not a Nickel function.
+| `fixed`
+| `test/test_int_div_backends.ml` (22 cases; the run cases execute the output
+with Julia, Lua and Nickel and print SKIP when one is not installed. With Julia
+or Lua emitting `/`, or Nickel not truncating, the run and text cases fail;
+with the Lua helper rounding down as `//` does, the Lua run case fails; with
+the `__div_` prefix not reserved, the prefix case fails; with Julia's `div`
+unqualified or Nickel's `std` not renamed, a user function of that name
+captures the division and its case fails; with a backend's
+refusal removed, its refusal case passes the unelaborated `/`)
 
 |===
 

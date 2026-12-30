@@ -245,15 +245,21 @@ let rec token state buf =
   (* Identifiers *)
   | lower_ident ->
     let s = Sedlexing.Utf8.lexeme buf in
-    (* `__mod_` is reserved for the names Module_loader gives imported
-       functions and constants when it flattens a program (#801).  A source
-       binder spelt that way could capture a rewritten reference. *)
-    if String.length s >= 6 && String.sub s 0 6 = "__mod_" then
-      raise (Lexer_error
-               (Printf.sprintf
-                  "identifier '%s': the prefix `__mod_` is reserved for \
-                   compiler-generated names" s,
-                current_pos state buf));
+    (* Two prefixes are reserved for compiler-generated names, so a source
+       binder cannot capture one: `__mod_` for the names Module_loader gives
+       imported functions and constants when it flattens a program (#801),
+       and `__div_` for the temporaries [Typecheck.elaborate_division] binds
+       when it splits a compound `/=` (#478). The second is spelt so that it
+       is a legal name in every target language (JS, Lua, Julia, Nickel). *)
+    List.iter (fun prefix ->
+        let n = String.length prefix in
+        if String.length s >= n && String.sub s 0 n = prefix then
+          raise (Lexer_error
+                   (Printf.sprintf
+                      "identifier '%s': the prefix `%s` is reserved for \
+                       compiler-generated names" s prefix,
+                    current_pos state buf)))
+      [ "__mod_"; "__div_" ];
     (try Hashtbl.find keywords s with Not_found -> LOWER_IDENT s)
   | upper_ident ->
     let s = Sedlexing.Utf8.lexeme buf in

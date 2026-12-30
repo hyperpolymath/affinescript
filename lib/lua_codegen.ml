@@ -16,7 +16,26 @@ let lua_reserved = [
 
 let mangle s = if List.mem s lua_reserved then s ^ "_" else s
 
+(* #478: the program's [prog_typed_div], set by [codegen_lua]. When true every
+   [ExprBinary] `/` is an Int division and every Float one is an
+   [ExprFloatBinary]; otherwise a `/` is refused rather than guessed at. *)
+let typed_div = ref false
+
+let require_typed_div () =
+  if not !typed_div then
+    failwith
+      "a division needs a type-checked program: run \
+       Typecheck.elaborate_division on it before code generation (#478)"
+
 let prelude = {|-- AffineScript Lua runtime (MVP)
+-- Int `/` truncates toward zero; Lua's `//` rounds down (#478). Needs Lua 5.3+
+-- integers, as the bitwise operators do. The name has the reserved prefix
+-- `__div_`, so no source name can capture it.
+local function __div_trunc(a, b)
+  local q = a // b
+  if q < 0 and q * b ~= a then q = q + 1 end
+  return q
+end
 local function println(s) print(tostring(s)) end
 local function as_print(s) io.write(tostring(s)) end
 local Some = function(v) return { tag = "Some", value = v } end
@@ -33,7 +52,10 @@ let rec gen_expr (e : expr) : string =
   | ExprVar id -> mangle id.name
   | ExprApp (callee, args) ->
       gen_expr callee ^ "(" ^ String.concat ", " (List.map gen_expr args) ^ ")"
-  | ExprBinary (a, op, b) ->
+  | ExprBinary (a, OpDiv, b) ->
+      require_typed_div ();
+      "__div_trunc(" ^ gen_expr a ^ ", " ^ gen_expr b ^ ")"
+  | ExprFloatBinary (a, op, b) | ExprBinary (a, op, b) ->
       let s = match op with
         | OpAdd -> "+" | OpSub -> "-" | OpMul -> "*" | OpDiv -> "/" | OpMod -> "%"
         | OpEq  -> "==" | OpNe -> "~="
@@ -177,6 +199,10 @@ and gen_stmt = function
       Printf.sprintf "local %s = %s;" (mangle id.name) (gen_expr sl_value)
   | StmtLet _ -> ""
   | StmtExpr e -> gen_expr e ^ ";"
+  | StmtAssign (_, AssignDiv, _) ->
+      (* #478: elaboration rewrites every `x /= y` to `x = x / y`. *)
+      require_typed_div ();
+      failwith "internal: a compound division survived elaboration (#478)"
   | StmtAssign (lhs, _, rhs) ->
       Printf.sprintf "%s = %s;" (gen_expr lhs) (gen_expr rhs)
   | StmtWhile (cond, body) ->
@@ -244,7 +270,9 @@ let generate (program : program) (_symbols : Symbol.t) : string =
   Buffer.contents buf
 
 let codegen_lua (program : program) (symbols : Symbol.t) : (string, string) result =
-  try Ok (generate program symbols)
+  typed_div := program.prog_typed_div;
+  try Ok (Fun.protect ~finally:(fun () -> typed_div := false)
+            (fun () -> generate program symbols))
   with
   | Failure msg -> Error ("Lua codegen error: " ^ msg)
   | e           -> Error ("Lua codegen error: " ^ Printexc.to_string e)
