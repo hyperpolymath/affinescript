@@ -780,15 +780,18 @@ divisor, bound in the prelude as `__div_fmod` under the reserved `__div_` prefix
 so a user `math` cannot replace it. A compound assignment lowers to
 `x = x op y`, binding the impure parts of the place first with the
 `Typecheck.hoist_place` that elaboration uses for `/=`, so they run once. An
-array index `a[i]` lowers to `a[i + 1]`, as tuple indices already did. Not
-covered: the Lua backend drops `for` loops silently and lowers `return e` as the
+array index `a[i]` lowers to `a[i + 1]`, as tuple indices already did. A Lua
+keyword used as a name was renamed by appending `_`, so `end` and `end_` were
+one name and `f(end, end_)` added `end_` to itself; a keyword is now renamed
+under the `__div_` prefix, as the Nickel backend's are (#941). Not covered: the Lua backend drops `for` loops silently and lowers `return e` as the
 value `e`; an out-of-bounds read gives `nil` where the interpreter errors; and
 the type checker accepts Float `%`, which the interpreter rejects at run time.
 | `fixed`
-| `test/test_lua_arith.ml` (5 cases; the run case executes the output with Lua
+| `test/test_lua_arith.ml` (6 cases; the run case executes the output with Lua
 and prints SKIP when it is not installed. With `%` emitted bare, the indices
 not shifted, the operator dropped, or the place not hoisted, the run case and
-at least one text case fail, so each is caught without Lua too)
+at least one text case fail, so each is caught without Lua too; with
+keywords renamed by appending `_`, the keyword case fails, without Lua too)
 
 |===
 

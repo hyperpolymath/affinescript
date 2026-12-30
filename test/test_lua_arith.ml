@@ -101,10 +101,30 @@ let index_text () =
      with Not_found -> false);
   Alcotest.(check int) "and called only there" 1 (count ~needle:"= bump(c)" code)
 
+(* A renamed Lua keyword does not collide with a source name: `end` and
+   `end_` stay two parameters (the interpreter gives 5). *)
+let keyword_distinct () =
+  let flat, symbols =
+    B.typed_flat "pub fn f(end: Int, end_: Int) -> Int { end + end_ }\n" in
+  let code = B.ok "Lua" (Lua_codegen.codegen_lua flat symbols) in
+  Alcotest.(check bool) "two distinct parameters" true
+    (contains ~needle:"function f(__div_end, end_)" code);
+  match B.tool "lua" "AFFINESCRIPT_LUA" with
+  | None -> print_endline "SKIP keyword_distinct: lua not installed"
+  | Some lua ->
+    B.in_temp_dir (fun dir ->
+        let file = B.write dir "kw.lua" (code ^ "print(f(2, 3))\n") in
+        match B.run (Filename.quote lua ^ " " ^ Filename.quote file) with
+        | Unix.WEXITED 0, out ->
+          Alcotest.(check (list string)) "f(2, 3)" [ "5" ] (B.lines out)
+        | _, out -> Alcotest.failf "lua failed:\n%s" out)
+
 let tests = [
   Alcotest.test_case "the interpreter gives the expected values" `Quick interp_agrees;
   Alcotest.test_case "Lua computes as the interpreter does" `Quick lua_runs;
   Alcotest.test_case "Int % truncates (math.fmod)" `Quick modulo_text;
   Alcotest.test_case "+=, -= and *= keep their operator" `Quick compound_text;
   Alcotest.test_case "array indices are shifted to 1-based" `Quick index_text;
+  Alcotest.test_case "a renamed keyword stays distinct from source names" `Quick
+    keyword_distinct;
 ]

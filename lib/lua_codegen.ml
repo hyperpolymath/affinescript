@@ -14,7 +14,10 @@ let lua_reserved = [
   "return"; "then"; "true"; "until"; "while";
 ]
 
-let mangle s = if List.mem s lua_reserved then s ^ "_" else s
+(* A reserved word is renamed under the `__div_` prefix, which the lexer
+   refuses in source, so the new name cannot collide with a source name.
+   Appending `_` could: `end` and `end_` both became `end_`. *)
+let mangle s = if List.mem s lua_reserved then "__div_" ^ s else s
 
 (* #478: the program's [prog_typed_div], set by [codegen_lua]. When true every
    [ExprBinary] `/` is an Int division and every Float one is an
