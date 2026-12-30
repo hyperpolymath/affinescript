@@ -171,6 +171,11 @@ pure-extern semantics (Closes #332) (#338)
 
 ==== Fixed
 
+* Borrow checker: variables that share a name are now separate variables. An
+assignment to an inner variable no longer makes a moved outer one usable again
+(a use after move was accepted), and valid programs are no longer refused, such
+as two closures in a row with a parameter of the same name. A closure may also
+reassign and return its own local variables (Closes #935)
 * WASM: a write to a `mut` parameter now reaches the caller. Each `mut`
 parameter is copied out to a write-back global on every return path, and the
 caller stores it into the argument variable; before, the caller kept its old
@@ -178,6 +183,10 @@ value. Arguments that cannot be written back (a field, element or
 dereference), `&mut` expressions, and `mut` parameters on imported functions
 or closures fail with a named error. Bun-ESM fails loudly on `&mut` and on a
 call to a function that reassigns a `mut` parameter (Closes #848)
+* Bun-ESM, JS text and userscript: a constructor, function, constant or variable
+named like a JS global (`Number`, `JSON`, `Math`, `console`) no longer replaces
+that global in the emitted module, which crashed the runtime or gave a wrong
+answer. The emitted binding gets a `$`; exports keep their names (Closes #936)
 * Lexer: token spans start at the token, not at the token before it. The
 start was read before whitespace and comments were skipped, so every parse
 error, hover and goto-definition position was one token early (a parse

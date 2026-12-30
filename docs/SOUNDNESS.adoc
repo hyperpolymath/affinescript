@@ -350,6 +350,20 @@ core wasm; every wasm case fails on `4248912`. Also: an `extern fn` in scope
 keeps the lowering; the lowerings still run; `show`/`slice` are not captured;
 a local and an imported definition win)
 
+| #936
+| On the JS family (Bun-ESM, JS text, userscript) a name the program binds never
+hides a JS global that the emitted code uses. A constructor, function, constant
+or variable used to be emitted under its own name, so `enum Kind { Number }`
+replaced `Number` for the whole module: the JSON runtime crashed, and a
+constructor called `JSON` made `parse_json` return `None` for valid input, with
+no error. Such a binding is now emitted with a `$`, which cannot occur in an
+AffineScript name (`Js_codegen.runtime_globals`, `binding_name`). Exports, tags
+and field names are unchanged, and a declared extern keeps the host's name.
+| `fixed`
+| `test/test_js_globals_936.ml` (8 cases: a scan of every runtime and builtin
+lowering for a global missing from the list, a program that binds all of them,
+and runs on the three backends)
+
 | #848
 | A write to a `mut` parameter reaches the caller, or the program is refused by
 name; it is never silently lost. Core wasm lowered the parameter as a copy, so
@@ -776,6 +790,23 @@ appending `_`, the `std`/`std_` case fails, without Nickel too; with Julia
 writing `Base.div` at the division, the `Base` parameter case and the Julia text
 case fail, without Julia too; with a backend's
 refusal removed, its refusal case passes the unelaborated `/`)
+
+| #935
+| Two variables that share a name are two variables to the borrow checker. It
+finds a variable by name, after the symbol table's scopes are gone, so an inner
+binding used to share the outer one's record. An assignment to the inner one
+then cleared the outer one's move, and a use after move was accepted:
+`let v = mk(); eat(v); { let mut v = mk(); v = mk(); } eat(v)`. The other way
+round, a move of either made the other moved, so valid programs were refused
+(two closures in a row with a parameter of one name). `Borrow.separate_names`
+now gives each binding of a function that repeats a name, or hides a top-level
+one, a name of its own before the check (`Ast.unique_binders`, on the walker
+that import flattening already renames with), and messages show the source
+name. A closure's own local variables are also no longer counted as captured.
+The other name-based passes (quantity, code generation) are unchanged.
+| `fixed`
+| `test/test_scoped_names_935.ml` (21 cases; on `ff05560` the holes H1 and H3
+are accepted and the 10 valid programs A1 to A10 are refused)
 
 |===
 
