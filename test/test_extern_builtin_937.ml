@@ -23,7 +23,7 @@ let compile decl =
   let what = "extern fn " ^ decl in
   let prog, symbols, loader =
     Test_interp_eval.frontend what
-      (what ^ ";\ntype Num = Float;\npub fn main() -> Int { 0 }\n") in
+      (what ^ ";\ntype Num = Float;\neffect Ask;\npub fn main() -> Int { 0 }\n") in
   Codegen_deno.codegen_bun
     (Module_loader.flatten_imports loader (Typecheck.elaborate_division prog))
     symbols
@@ -50,6 +50,9 @@ let tests =
     "string_length(n: Int) -> Int", "(String)";
     "string_from_code_points(s: String) -> String", "([Int])";
     "show(x: Int, y: Int) -> Int", "(_)";
+    "string_length(u: ()) -> Int", "(String)";
+    "string_from_code_points(cps: [String]) -> String", "([Int])";
+    "len() -> Int", "(_)";
     (* From the runtime, not the builtin table. *)
     "println(n: Int) -> ()", "(String)";
     "print(a: String, b: String) -> ()", "(String)";
@@ -63,6 +66,13 @@ let tests =
     "string_from_code_points(cps: [Int]) -> String";
     (* An alias may be the builtin's type: not certainly different. *)
     "sqrt(x: Num) -> Float";
+    (* A type variable of the builtin may be Unit, or a function with an effect
+       the program declares. *)
+    "show(x: Unit) -> String";
+    "show(f: () -{Ask}-> Int) -> String";
+    (* A builtin that takes nothing, declared both ways. *)
+    "read_line() -> Int";
+    "read_line(u: ()) -> Int";
     (* No builtin of this name. *)
     "logg(message: String) -> ()";
   ]

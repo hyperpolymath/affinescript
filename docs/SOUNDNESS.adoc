@@ -379,7 +379,7 @@ declared, and the userscript target already refused it. Not covered: a name
 only the Bun host table knows (`statSize`), which has no builtin type to
 compare with.
 | `loud-fail`
-| `test/test_extern_builtin_937.ml` (13 cases; the 6 refused ones compile on
+| `test/test_extern_builtin_937.ml` (20 cases; the 9 refused ones compile on
 `ff05560`)
 
 | #830

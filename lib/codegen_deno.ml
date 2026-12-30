@@ -1736,23 +1736,27 @@ let builtin_arity : (string, int) Hashtbl.t Lazy.t = lazy (
     (Lazy.force builtin_types);
   arities)
 
-(** Are [a] and [b] certainly different types? Ownership is ignored. A type
-    variable, or a name that is not a primitive type (it may be an alias), may
-    stand for anything, so it never makes them differ. *)
-let rec types_differ (a : Types.ty) (b : Types.ty) : bool =
+(** Does a parameter declared as [declared] certainly not fit a builtin's
+    parameter of type [builtin]? Ownership is ignored. A type variable, or a
+    name that is not a primitive type (it may be an alias), may stand for
+    anything, so it never differs. The declaration is read as it is written:
+    the type checker has accepted it already, in a context (effects, module
+    names) that this backend does not have. *)
+let rec param_differs (declared : type_expr) (builtin : Types.ty) : bool =
   let primitive n =
     List.mem n [ "Int"; "Float"; "Bool"; "Char"; "String"; "Unit" ] in
-  match a, b with
-  | (Types.TOwn a | TRef a | TMut a), b | a, (TOwn b | TRef b | TMut b) ->
-    types_differ a b
-  | TCon m, TCon n -> primitive m && primitive n && m <> n
-  | TCon n, (TTuple _ | TArrow _ | TApp (TCon "Array", _))
-  | (TTuple _ | TArrow _ | TApp (TCon "Array", _)), TCon n -> primitive n
-  | TApp (TCon m, xs), TApp (TCon n, ys)
-    when m = n && List.length xs = List.length ys ->
-    List.exists2 types_differ xs ys
-  | TTuple xs, TTuple ys ->
-    List.length xs <> List.length ys || List.exists2 types_differ xs ys
+  match declared, builtin with
+  | (TyOwn d | TyRef (_, d) | TyMut (_, d)), b | d, (TOwn b | TRef b | TMut b) ->
+    param_differs d b
+  | TyTuple [], TCon n -> primitive n && n <> "Unit"
+  | TyCon m, TCon n -> primitive m.name && primitive n && m.name <> n
+  | TyCon m, (TTuple _ | TArrow _ | TApp (TCon "Array", _)) -> primitive m.name
+  | TyApp ({ name = "Array"; _ }, [ TyArg d ]), TApp (TCon "Array", [ b ]) ->
+    param_differs d b
+  | (TyTuple _ | TyArrow _ | TyApp ({ name = "Array"; _ }, _)), TCon n ->
+    primitive n
+  | TyTuple ds, TTuple bs ->
+    List.length ds <> List.length bs || List.exists2 param_differs ds bs
   | _ -> false
 
 (** #937: the parameters of the builtin that an [extern fn] of this name and these
@@ -1769,16 +1773,17 @@ let mistaken_builtin (name : string) (params : param list) : string option =
       | Types.TArrow (p, _, r, _) -> p :: builtin_params r
       | _ -> []
     in
-    (* No parameter and one of type Unit are both called as `f()`. *)
-    let normal = function [ (Types.TNullary | TCon "Unit") ] -> [] | ps -> ps in
-    let tctx = Typecheck.create_context (Symbol.create ()) in
-    let declared =
-      normal (List.map (fun (p : param) -> Typecheck.lower_type_expr tctx p.p_ty)
-                params) in
-    let builtin = normal (builtin_params ty) in
-    if List.length declared <> List.length builtin
-       || List.exists2 types_differ declared builtin
-    then
+    let builtin = builtin_params ty in
+    let declared = List.map (fun (p : param) -> p.p_ty) params in
+    let differs =
+      match declared, builtin with
+      (* A builtin that takes nothing has one parameter in its type. *)
+      | [], [ (Types.TNullary | TCon "Unit") ] -> false
+      | _ ->
+        List.length declared <> List.length builtin
+        || List.exists2 param_differs declared builtin
+    in
+    if differs then
       let rec spell = function
         | Types.TCon n -> n
         | TApp (TCon "Array", [ t ]) -> "[" ^ spell t ^ "]"
