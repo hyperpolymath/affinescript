@@ -173,6 +173,15 @@ let parse_file (face : Affinescript.Face.face) path =
         Affinescript.Span.pp_short span msg;
       `Error (false, "Parse error")
 
+(** #478: the targets that lower `/` by the type the checker gave it. Their
+    native division is floating point (JS, Julia, Nickel) or rounds down
+    (Lua's `//`), so they get the program with its Float divisions marked,
+    and every other `/` is an Int division they truncate. Each of them
+    refuses a program that was not elaborated. *)
+let divides_by_type ~userscript ~bun_esm output =
+  userscript || bun_esm
+  || List.exists (Filename.check_suffix output) [ ".js"; ".jl"; ".lua"; ".ncl" ]
+
 (** Build the loader for a source file: rooted at its package root when its
     `module` declaration matches its directories, with its own directory
     still searchable (#642).  See [Module_loader.config_for_file]. *)
@@ -646,14 +655,9 @@ let compile_file face json wasm_gc vscode_ext vscode_adapter vscode_no_lc
                own module-system implementation. The Wasm and Wasm-GC paths
                use the original [prog] because they handle imports natively
                via Codegen.gen_imports / the import section. *)
-            (* #478: the JS-family targets divide in floating point, so they
-               get the program with its Float divisions marked; every other
-               `/` is then an Int division they truncate. *)
-            let divides_in_float =
-              userscript || bun_esm || Filename.check_suffix output ".js" in
             let flat_prog =
               Affinescript.Module_loader.flatten_imports loader
-                (if divides_in_float
+                (if divides_by_type ~userscript ~bun_esm output
                  then Affinescript.Typecheck.elaborate_division prog
                  else prog) in
             let is_bun = bun_esm || Filename.check_suffix output ".bun.js" in
@@ -920,14 +924,9 @@ let compile_file face json wasm_gc vscode_ext vscode_adapter vscode_no_lc
             (* See JSON-path notes above for the [flat_prog] rationale: inline
                cross-module imports for backends that don't have native
                module-system support. Wasm/Wasm-GC keep the original [prog]. *)
-            (* #478: the JS-family targets divide in floating point, so they
-               get the program with its Float divisions marked; every other
-               `/` is then an Int division they truncate. *)
-            let divides_in_float =
-              userscript || bun_esm || Filename.check_suffix output ".js" in
             let flat_prog =
               Affinescript.Module_loader.flatten_imports loader
-                (if divides_in_float
+                (if divides_by_type ~userscript ~bun_esm output
                  then Affinescript.Typecheck.elaborate_division prog
                  else prog) in
             let is_bun = bun_esm || Filename.check_suffix output ".bun.js" in
