@@ -4,8 +4,8 @@
 // Freshness stamp — a real main-ancestor commit (survives squash-merge); advance
 // it (and --reseal) in any change that touches a soundness path. See "Keeping
 // this honest" and tools/check-soundness-ledger.sh (property 4).
-:ground-truth-sha: 970eedf
-:ground-truth-date: 2026-12-29
+:ground-truth-sha: e4dd12f
+:ground-truth-date: 2026-12-30
 :stamp-verified-by: tools/check-soundness-ledger.sh
 :toc: macro
 :toclevels: 2
@@ -349,6 +349,20 @@ write, so a user `int_to_string` / `string_slice` does not capture them.
 core wasm; every wasm case fails on `4248912`. Also: an `extern fn` in scope
 keeps the lowering; the lowerings still run; `show`/`slice` are not captured;
 a local and an imported definition win)
+
+| #936
+| On the JS family (Bun-ESM, JS text, userscript) a name the program binds never
+hides a JS global that the emitted code uses. A constructor, function, constant
+or variable used to be emitted under its own name, so `enum Kind { Number }`
+replaced `Number` for the whole module: the JSON runtime crashed, and a
+constructor called `JSON` made `parse_json` return `None` for valid input, with
+no error. Such a binding is now emitted with a `$`, which cannot occur in an
+AffineScript name (`Js_codegen.runtime_globals`, `binding_name`). Exports, tags
+and field names are unchanged, and a declared extern keeps the host's name.
+| `fixed`
+| `test/test_js_globals_936.ml` (8 cases: a scan of every runtime and builtin
+lowering for a global missing from the list, a program that binds all of them,
+and runs on the three backends)
 
 | #848
 | A write to a `mut` parameter reaches the caller, or the program is refused by
@@ -697,6 +711,124 @@ outside those modules can produce such a value today.
 | `fixed`
 | `test/test_type_identity.ml` (17 cases; with `type_identity` returning the
 bare name the 7 forging cases are accepted)
+
+| #933
+| JS has one number type, so the Bun, Deno, JS and userscript backends must
+truncate an Int `/` themselves. They chose which `/` to truncate by the shape
+of its operands (`Int_div_classifier`, #478), and an Int division the
+classifier could not prove was lowered as a floating-point one: a struct field,
+an enum or `Option` binder, a tuple part, a lambda parameter and `n /= 2` all
+gave a fraction from a function typed `-> Int` (`7 / 2` was `3.5` on Bun; the
+interpreter and core wasm give `3`). The type checker already told them apart:
+a `/` whose left operand is not already Float is typed `Int -> Int -> Int`.
+Now `Typecheck.elaborate_division` marks each Float division as
+`ExprFloatBinary` and rewrites `x /= y` as `x = x / y`, binding the impure parts
+of the place first so they run once. It runs on each module right after that
+module is checked, before flattening rebuilds the nodes, and refuses a program
+that `check_program` did not accept. The four backends truncate every other `/`
+and refuse a program that was not elaborated (`prog_typed_div`), as the
+flattener refuses an import that was not, so no path can lower a `/` whose type
+it was not told. The classifier is deleted. A second hole was found on the way:
+compound assignment checked only that its right side had the left side's type,
+never its operator, so `s -= "b"` on a `String` and `b /= false` on a `Bool`
+passed `check`. It is now checked as the binary operation it abbreviates. Not
+covered: the Julia, Lua and Nickel backends lowered `/` the same way (now #941),
+and OCaml, ReScript and Gleam need `/.` for Float; an Int result can
+be `-0` on the JS family (`0 - 0`, `-1 * 0`, `Math.trunc(-0.5)`), which
+`float()` makes visible; and an Int division by zero gives `Infinity` on the JS
+family where the interpreter errors and wasm traps.
+| `fixed`
+| `test/test_int_div_typed.ml` (27 cases; with the Bun, JS or userscript
+refusal removed, or `elaborate_division` accepting an unchecked program, a
+refusal case passes the unelaborated `/`; with compound assignment typed by its
+right side alone, the 3 ill-typed cases are accepted and a Float `/=` is
+truncated; with `expr_contains_return` blind to `ExprFloatBinary`, a
+`return` inside a Float division is lowered into an IIFE instead of refused;
+with a pure base left unbound before an effectful index, `rows[0][f(rows)] /=`
+writes the row `f` installed), the
+`division follows types (#478)` case of `test/test_interp_eval.ml`, and
+`tests/codegen-bun/int_div_typed.affine` (with the Float mark dropped, an
+imported module left unelaborated, or the place not hoisted, the interpreter and
+Bun-ESM disagree)
+| #941
+| The Julia, Lua and Nickel backends emitted a bare `/` for every division, and
+none of them has AffineScript's Int division natively. Julia's `/` on two
+`Int64`s is `Float64` division, so a function declared `-> Int` threw
+`InexactError: Int64(3.5)`; Lua's `/` is float division (`7 / 2` was `3.5`) and
+its `//` rounds down (`-7 // 2` is `-4`); Nickel's numbers are exact rationals
+(`7 / 2` was `7/2`). The interpreter truncates toward zero. They now get the
+elaborated program the JS backends get (#933): a Float `/` stays `/`, and every
+other `/` is an Int division, lowered as Julia `Base.div` (bound once at the top
+of the file as `__div_div`), a Lua prelude helper
+`__div_trunc` (floor division corrected toward zero) and Nickel
+`std.number.truncate`, which is exact because the quotient is. Each refuses a
+program whose divisions were not elaborated, and a surviving `/=`. The
+temporaries elaboration binds for `/=` were named `__div$N`, which is not a
+name in Lua, Julia or Nickel; they are now `__div_N`, and the lexer reserves the
+`__div_` prefix beside `__mod_` (#801), so no source name can capture one or the
+Lua helper. A user function named `div` or `std` cannot capture Julia's
+`div` or Nickel's `std` either: Julia's is bound under the reserved
+prefix, so a parameter named `Base` cannot capture it either, and Nickel
+renames `std`, as it
+renames each Nickel keyword, under the reserved `__div_` prefix (appending `_`,
+as it did, made `std` and `std_` one name, so `f(std, std_)` added `std_` to
+itself). An Int division by zero fails on all three, as in the interpreter.
+Not covered: the Julia backend renames no name at all, so a top-level
+function named `Base`, or a Julia keyword used as a name, does not run; and the
+Nickel backend's fallback `(error "...")` is not a Nickel function. Three Lua
+holes found here (`%`, compound assignment, indexing) are #943.
+| `fixed`
+| `test/test_int_div_backends.ml` (24 cases; the run cases execute the output
+with Julia, Lua and Nickel and print SKIP when one is not installed. With Julia
+or Lua emitting `/`, or Nickel not truncating, the run and text cases fail;
+with the Lua helper rounding down as `//` does, the Lua run case fails; with
+the `__div_` prefix not reserved, the prefix case fails; with Julia's `div`
+unqualified or Nickel's `std` not renamed, a user function of that name
+captures the division and its case fails; with Nickel renaming by
+appending `_`, the `std`/`std_` case fails, without Nickel too; with Julia
+writing `Base.div` at the division, the `Base` parameter case and the Julia text
+case fail, without Julia too; with a backend's
+refusal removed, its refusal case passes the unelaborated `/`)
+| #943
+| The Lua backend computed three things differently from the interpreter.
+Lua's `%` rounds down, so `7 % (0 - 2)` was `-1` where the interpreter gives
+`1`; `x += y`, `-=` and `*=` were emitted as `x = y`, dropping the operator
+(`n = 5; n += 3; n -= 1; n *= 2` gave `2`, not `14`); and an array index was
+not shifted for Lua's 1-based tables, so `xs[0]` was `nil` and arithmetic on it
+crashed. Int `%` now lowers to `math.fmod`, which truncates and raises on a zero
+divisor, bound in the prelude as `__div_fmod` under the reserved `__div_` prefix
+so a user `math` cannot replace it. A compound assignment lowers to
+`x = x op y`, binding the impure parts of the place first with the
+`Typecheck.hoist_place` that elaboration uses for `/=`, so they run once. An
+array index `a[i]` lowers to `a[i + 1]`, as tuple indices already did. A Lua
+keyword used as a name was renamed by appending `_`, so `end` and `end_` were
+one name and `f(end, end_)` added `end_` to itself; a keyword is now renamed
+under the `__div_` prefix, as the Nickel backend's are (#941). Not covered: the Lua backend drops `for` loops silently and lowers `return e` as the
+value `e`; an out-of-bounds read gives `nil` where the interpreter errors; and
+the type checker accepts Float `%`, which the interpreter rejects at run time.
+| `fixed`
+| `test/test_lua_arith.ml` (6 cases; the run case executes the output with Lua
+and prints SKIP when it is not installed. With `%` emitted bare, the indices
+not shifted, the operator dropped, or the place not hoisted, the run case and
+at least one text case fail, so each is caught without Lua too; with
+keywords renamed by appending `_`, the keyword case fails, without Lua too)
+
+| #935
+| Two variables that share a name are two variables to the borrow checker. It
+finds a variable by name, after the symbol table's scopes are gone, so an inner
+binding used to share the outer one's record. An assignment to the inner one
+then cleared the outer one's move, and a use after move was accepted:
+`let v = mk(); eat(v); { let mut v = mk(); v = mk(); } eat(v)`. The other way
+round, a move of either made the other moved, so valid programs were refused
+(two closures in a row with a parameter of one name). `Borrow.separate_names`
+now gives each binding of a function that repeats a name, or hides a top-level
+one, a name of its own before the check (`Ast.unique_binders`, on the walker
+that import flattening already renames with), and messages show the source
+name. A closure's own local variables are also no longer counted as captured.
+The other name-based passes (quantity, code generation) are unchanged.
+| `fixed`
+| `test/test_scoped_names_935.ml` (21 cases; on `ff05560` the holes H1 and H3
+are accepted and the 10 valid programs A1 to A10 are refused)
 
 |===
 

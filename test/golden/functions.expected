@@ -207,5 +207,5 @@
                             file = "test/golden/functions.affine" })))
               })
          })
-    ]
-  }
+    ];
+  prog_typed_div = false }

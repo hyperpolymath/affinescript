@@ -115,7 +115,8 @@ let bun_available () = Sys.command "bun --version > /dev/null 2>&1" = 0
 (** Compile the program with the Bun-ESM backend and run it; return its
     stdout lines. *)
 let bun_lines what (prog, symbols, loader) =
-  let flat = Module_loader.flatten_imports loader prog in
+  let flat =
+    Module_loader.flatten_imports loader (Typecheck.elaborate_division prog) in
   match Codegen_deno.codegen_bun flat symbols with
   | Error e -> Alcotest.failf "%s: Bun-ESM codegen: %s" what e
   | Ok js ->
@@ -225,6 +226,45 @@ pub fn main() -> () {
   let mut s = 0;
   for x in [1, 2, 3] { s += x; }
   println(int_to_string(s));
+}
+|}
+
+(* #478: the interpreter and Bun-ESM divide alike wherever the operands come
+   from, including an imported module and a place whose index has an effect.
+   Before the fix, Bun-ESM printed 3.5 for every Int case but the last two. *)
+let division_by_type =
+  agrees "division follows types (#478)"
+    [ "3"; "3"; "3"; "4"; "-4"; "4"; "4"; "41"; "3.5"; "3.5"; "4.5"; "5.5" ]
+    ~files:[ ("divmod.affine", {|module divmod;
+pub fn half(n: Int) -> Int { n / 2 }
+pub fn ratio(a: Float, b: Float) -> Float { a / b }
+|}) ]
+    {|
+use prelude::{Some, None};
+use divmod::{half, ratio};
+struct P { x: Int, y: Int }
+enum Box { B(Int) }
+fn apply(f: fn(Int) -> Int, n: Int) -> Int { f(n) }
+fn bump(mut c: [Int]) -> Int { c[0] = c[0] + 1; 0 }
+pub fn main() -> () {
+  let p: P = #{ x: 7, y: 2 };
+  println(int_to_string(p.x / p.y));
+  println(int_to_string(match B(7) { B(n) => n / 2 }));
+  let t = (7, 2);
+  println(int_to_string(t.0 / t.1));
+  println(int_to_string(apply(fn(n: Int) => n / 2, 9)));
+  println(int_to_string(match Some(0 - 9) { Some(n) => n / 2, None => 0 }));
+  println(int_to_string(half(9)));
+  let mut n = 9; n /= 2;
+  println(int_to_string(n));
+  let mut c = [0]; let mut xs = [9, 8]; xs[bump(c)] /= 2;
+  println(int_to_string(xs[0] * 10 + c[0]));
+  println(float_to_string(7.0 / 2.0));
+  println(float_to_string(ratio(7.0, 2.0)));
+  let mut x = 9.0; x /= 2.0;
+  println(float_to_string(x));
+  let mut d = [0]; let mut ys = [9.0]; ys[bump(d)] /= 2.0;
+  println(float_to_string(ys[0] + float(d[0])));
 }
 |}
 
@@ -401,6 +441,7 @@ let tests = [
   Alcotest.test_case "let mut in a while loop" `Quick let_mut_while;
   Alcotest.test_case "let mut in a for loop" `Quick let_mut_for;
   Alcotest.test_case "compound assignment" `Quick compound_assignment;
+  Alcotest.test_case "division follows types (#478)" `Quick division_by_type;
   Alcotest.test_case "array / record / tuple assignment" `Quick aggregate_assignment;
   Alcotest.test_case "shadowed let mut" `Quick shadowed_mut;
   Alcotest.test_case "a read of a let mut is a value" `Quick cell_does_not_escape;

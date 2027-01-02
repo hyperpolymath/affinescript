@@ -135,7 +135,8 @@ let run_julia_pipeline path =
   let open Result in
   let ( let* ) = bind in
   let* (prog, resolve_ctx) = run_frontend path in
-  let* julia_code = julia_codegen prog resolve_ctx.symbols in
+  let* julia_code =
+    julia_codegen (Typecheck.elaborate_division prog) resolve_ctx.symbols in
   Ok julia_code
 
 (** Run full pipeline through interpreter *)
@@ -987,8 +988,9 @@ let test_full_pipeline_all_stages () =
        Alcotest.(check bool) "WASM binary non-empty" true
          (stat.Unix.st_size > 0)));
 
-  (* Stage 5b: Julia codegen *)
-  (match Julia_codegen.codegen_julia prog resolve_ctx.symbols with
+  (* Stage 5b: Julia codegen, on the program with its divisions typed (#478) *)
+  (match Julia_codegen.codegen_julia (Typecheck.elaborate_division prog)
+           resolve_ctx.symbols with
    | Error e ->
      Alcotest.fail (Printf.sprintf "Julia codegen: %s" e)
    | Ok code ->

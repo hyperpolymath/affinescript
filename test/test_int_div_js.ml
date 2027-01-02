@@ -2,11 +2,11 @@
 (* Copyright (c) 2026 Jonathan D.A. Jewell <jonathan.jewell@open.ac.uk> *)
 
 (** #478 — JS-text backend (`lib/js_codegen.ml`) must emit `Math.trunc(a/b)`
-    for `Int / Int` and keep plain `/` for `Float / Float`. The Deno-ESM
-    backend already does this via the inline classifier in
-    `lib/codegen_deno.ml`; this test pins the same behaviour for the
+    for `Int / Int` and keep plain `/` for `Float / Float`, on the
     `--js` / `*.js`-suffix code path that goes through
-    [Js_codegen.codegen_js].
+    [Js_codegen.codegen_js]. Which divisions are Float is decided by the
+    type checker ([Typecheck.elaborate_division], #933); the wider cases
+    are pinned by [test_int_div_typed.ml].
 
     Strategy: compile a tiny snippet through the full frontend
     (parse -> resolve -> typecheck -> js_codegen) and grep the output
@@ -45,7 +45,7 @@ let compile_js (src : string) : (string, string) result =
     | Ok _ -> Ok ()
     | Error e -> Error ("Type error: " ^ Typecheck.format_type_error e)
   in
-  Js_codegen.codegen_js prog resolve_ctx.symbols
+  Js_codegen.codegen_js (Typecheck.elaborate_division prog) resolve_ctx.symbols
 
 let contains ~needle s =
   let nl = String.length needle and sl = String.length s in
@@ -103,9 +103,7 @@ let let_bound_int_truncates () =
     Alcotest.(check bool) "Math.trunc emitted for let-bound Int / 2"
       true (contains ~needle:"Math.trunc" js)
 
-(* 5. Int-returning fn call as operand -> truncating. The forward call
-   in a single program must be recognised because we register all
-   Int-returning fns before emitting any body. *)
+(* 5. Int-returning fn call as operand -> truncating. *)
 let int_returning_call_truncates () =
   let src =
     "pub fn abs_i(x: Int) -> Int { if x < 0 { -x } else { x } }\n\
@@ -117,9 +115,8 @@ let int_returning_call_truncates () =
     Alcotest.(check bool) "Math.trunc emitted for Int-returning call / 4"
       true (contains ~needle:"Math.trunc" js)
 
-(* 6. Mixed program: float-div and int-div coexist. Verifies the
-   classifier is per-function and doesn't accidentally apply to the
-   float path. *)
+(* 6. Mixed program: float-div and int-div coexist, and only the Int
+   one truncates. *)
 let mixed_int_and_float_in_same_program () =
   let src =
     "pub fn idiv(a: Int, b: Int) -> Int { a / b }\n\

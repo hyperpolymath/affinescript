@@ -37,12 +37,18 @@ let () =
       ("Module mut (#548)", Test_module_mut.tests);
       ("Interpreter runs what the checker accepts (#833)", Test_interp_eval.tests);
       ("Int-div on JS-text backend (#478)", Test_int_div_js.tests);
+      ("Division follows types (#478)", Test_int_div_typed.tests);
+      ("Division follows types on Julia, Lua, Nickel (#478)",
+       Test_int_div_backends.tests);
+      ("Lua backend arithmetic and indexing", Test_lua_arith.tests);
       ("JS-text backend refuses unprovided builtins (#832)", Test_js_builtin_refusal.tests);
       ("Bun-ESM let rebinding (#827)", Test_let_rebind_bun.tests);
       ("Deno builtins ↔ stdlib decls consistency", Test_deno_builtins_consistency.tests);
       ("Bun integer block scope", Test_int_scope_bun.tests);
       ("mut parameter write-through or loud failure (#848)", Test_mut_param_848.tests);
+      ("program names never hide a JS global (#936)", Test_js_globals_936.tests);
       ("let of a non-Copy value is a move (#880 ISO-1)", Test_let_move_880.tests);
+      ("variables that share a name are separate (#935)", Test_scoped_names_935.tests);
       ("unify lowers type-variable levels (#898)", Test_unify_levels_898.tests);
       ("forward calls are checked against the signature (#893)", Test_fwd_call_893.tests);
       ("Copy: structural, extern copy marker, where T: Copy (A1)", Test_copy_marker.tests);

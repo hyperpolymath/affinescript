@@ -121,5 +121,5 @@
                 vd_ret_ty = None }
               ])
          })
-    ]
-  }
+    ];
+  prog_typed_div = false }

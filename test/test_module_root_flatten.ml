@@ -386,8 +386,15 @@ let compile_deno src =
   let ld = Module_loader.create (Module_loader.default_config ()) in
   match Resolve.resolve_program_with_loader prog ld with
   | Error (e, _) -> Error ("resolve: " ^ Resolve.show_resolve_error e)
-  | Ok (rctx, _) ->
-    Codegen_deno.codegen_deno (Module_loader.flatten_imports ld prog) rctx.symbols
+  | Ok (rctx, tctx) ->
+    (* #478: divisions are told apart by type, as the compiler does it. *)
+    match Typecheck.check_program ~import_types:tctx.Typecheck.name_types
+            rctx.symbols prog with
+    | Error e -> Error ("type: " ^ Typecheck.format_type_error e)
+    | Ok _ ->
+      Codegen_deno.codegen_deno
+        (Module_loader.flatten_imports ld (Typecheck.elaborate_division prog))
+        rctx.symbols
 
 let guards_wildcards_and_temporaries () =
   if not (node_available ()) then

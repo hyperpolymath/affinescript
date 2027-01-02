@@ -769,10 +769,16 @@ let prelude_for (prog : program) : string =
 type ctx = {
   output : Buffer.t;                (** top-level output *)
   symbols : Symbol.t;
-  idc : Int_div_classifier.state;
+  typed_div : bool;
+    (** #478: the program's [prog_typed_div]; an [ExprBinary] `/` is an
+        Int division only when it is true. *)
+  externs : (string, unit) Hashtbl.t;
+    (** {!Js_codegen.declared_externs}; see {!binding_name}. *)
 }
 
-let create_ctx symbols = { output = Buffer.create 4096; symbols; idc = Int_div_classifier.create () }
+let create_ctx symbols =
+  { output = Buffer.create 4096; symbols; typed_div = false;
+    externs = Hashtbl.create 8 }
 
 let emit ctx str = Buffer.add_string ctx.output str
 let emit_line ctx str = emit ctx (str ^ "\n")
@@ -793,6 +799,11 @@ let js_reserved = [
 
 let mangle (name : string) : string =
   if List.mem name js_reserved then name ^ "_" else name
+
+(** The JS name of a binding of the program (#936; see
+    {!Js_codegen.protect_global}). *)
+let binding_name ctx (name : string) : string =
+  Js_codegen.protect_global ~is_extern:(Hashtbl.mem ctx.externs) ~mangle name
 
 (** UTF-8 -> JS string literal with [\uXXXX] escapes: identical to
     {!Js_codegen.js_string_lit} (octal-escape avoidance, #460). *)
@@ -848,18 +859,20 @@ let preamble_ctors = [ "Some"; "None"; "Ok"; "Err" ]
 let rec gen_pattern ctx (pat : pattern) : string =
   match pat with
   | PatWildcard _ -> "_"
-  | (PatVar name | PatBind (_, name)) -> mangle name.name
+  | (PatVar name | PatBind (_, name)) -> binding_name ctx name.name
   | PatLit _ -> "_"
   | PatTuple pats -> "[" ^ String.concat ", " (List.map (gen_pattern ctx) pats) ^ "]"
   | PatRecord (fields, _) ->
     let strs = List.map (fun (n, sub) ->
         match sub with
-        | None -> mangle n.name
+        | None ->
+          Js_codegen.shorthand_pattern ~field:(mangle n.name)
+            ~binding:(binding_name ctx n.name)
         | Some sub -> mangle n.name ^ ": " ^ gen_pattern ctx sub) fields
     in
     "{ " ^ String.concat ", " strs ^ " }"
-  | PatAs (id, _) -> mangle id.name
-  | PatCon (id, _) -> mangle id.name
+  | PatAs (id, _) -> binding_name ctx id.name
+  | PatCon (id, _) -> binding_name ctx id.name
   | PatOr (p, _) -> gen_pattern ctx p
 
 and gen_literal (lit : literal) : string =
@@ -890,7 +903,7 @@ let payload_field (id : ident) : string =
 let rec gen_expr ctx (expr : expr) : string =
   match expr with
   | ExprLit lit -> gen_literal lit
-  | ExprVar name -> mangle name.name
+  | ExprVar name -> binding_name ctx name.name
   | ExprApp (func, args) ->
     let arg_strs = List.map (gen_expr ctx) args in
     (match func with
@@ -915,9 +928,11 @@ let rec gen_expr ctx (expr : expr) : string =
           failwith (Printf.sprintf
                       "userscript target: no lowering for extern `%s`" id.name))
      | _ -> gen_expr ctx func ^ "(" ^ String.concat ", " arg_strs ^ ")")
-  | ExprBinary (e1, OpDiv, e2)
-    when Int_div_classifier.expr_is_int ctx.idc e1
-      && Int_div_classifier.expr_is_int ctx.idc e2 ->
+  | ExprBinary (e1, OpDiv, e2) ->
+    (* #478: an unmarked `/` in a typed program is an Int division. *)
+    if not ctx.typed_div then
+      failwith "userscript target: a division needs a type-checked program \
+                (Typecheck.elaborate_division, #478)";
     "Math.trunc((" ^ gen_expr ctx e1 ^ ") / (" ^ gen_expr ctx e2 ^ "))"
   | ExprBinary (e1, op, e2) ->
     let op_str = match op with
@@ -978,7 +993,7 @@ let rec gen_expr ctx (expr : expr) : string =
     let field_strs = List.map (fun (name, e_opt) ->
         let val_str = match e_opt with
           | Some e -> gen_expr ctx e
-          | None -> mangle name.name
+          | None -> binding_name ctx name.name
         in
         mangle name.name ^ ": " ^ val_str) er_fields
     in
@@ -1002,10 +1017,10 @@ let rec gen_expr ctx (expr : expr) : string =
   | ExprContinue _ ->
     failwith "userscript target: `continue` in expression position has no lowering"
   | ExprLambda { elam_params; elam_body; _ } ->
-    let params = List.map (fun (p : param) -> mangle p.p_name.name) elam_params in
+    let params = List.map (fun (p : param) -> binding_name ctx p.p_name.name) elam_params in
     "((" ^ String.concat ", " params ^ ") => " ^ gen_expr ctx elam_body ^ ")"
   | ExprTry { et_body; et_catch; et_finally } -> gen_try ctx et_body et_catch et_finally
-  | ExprVariant (_, ctor) -> mangle ctor.name
+  | ExprVariant (_, ctor) -> binding_name ctx ctor.name
   | ExprSpan (inner, _) -> gen_expr ctx inner
   | ExprRowRestrict (e, _) -> gen_expr ctx e
   | ExprHandle _ ->
@@ -1021,7 +1036,7 @@ and gen_match ctx scrutinee arms =
     | [] -> "throw new Error(\"non-exhaustive match\");"
     | arm :: rest ->
       let cond = gen_pattern_test scrut arm.ma_pat in
-      let bindings = gen_pattern_bindings scrut arm.ma_pat in
+      let bindings = gen_pattern_bindings ctx scrut arm.ma_pat in
       let guard = match arm.ma_guard with
         | Some g -> " && (" ^ gen_expr ctx g ^ ")"
         | None -> ""
@@ -1063,18 +1078,18 @@ and gen_pattern_test scrut (pat : pattern) : string =
   | PatOr (p1, p2) ->
     "((" ^ gen_pattern_test scrut p1 ^ ") || (" ^ gen_pattern_test scrut p2 ^ "))"
 
-and gen_pattern_bindings scrut (pat : pattern) : string =
+and gen_pattern_bindings ctx scrut (pat : pattern) : string =
   let buf = Buffer.create 64 in
   let rec walk path = function
     | PatWildcard _ | PatLit _ -> ()
-    | (PatVar id | PatBind (_, id)) -> Buffer.add_string buf ("const " ^ mangle id.name ^ " = " ^ path ^ "; ")
+    | (PatVar id | PatBind (_, id)) -> Buffer.add_string buf ("const " ^ binding_name ctx id.name ^ " = " ^ path ^ "; ")
     | PatTuple pats ->
       List.iteri (fun i p -> walk (path ^ "[" ^ string_of_int i ^ "]") p) pats
     | PatRecord (fields, _) ->
       List.iter (fun (n, sub) ->
           let sub_path = path ^ "." ^ mangle n.name in
           match sub with
-          | None -> Buffer.add_string buf ("const " ^ mangle n.name ^ " = " ^ sub_path ^ "; ")
+          | None -> Buffer.add_string buf ("const " ^ binding_name ctx n.name ^ " = " ^ sub_path ^ "; ")
           | Some sub -> walk sub_path sub) fields
     | PatCon (id, args) ->
       (match args with
@@ -1083,7 +1098,7 @@ and gen_pattern_bindings scrut (pat : pattern) : string =
        | many ->
          List.iteri (fun i p -> walk (path ^ ".values[" ^ string_of_int i ^ "]") p) many)
     | PatAs (id, sub) ->
-      Buffer.add_string buf ("const " ^ mangle id.name ^ " = " ^ path ^ "; ");
+      Buffer.add_string buf ("const " ^ binding_name ctx id.name ^ " = " ^ path ^ "; ");
       walk path sub
     | PatOr (p, _) -> walk path p
   in
@@ -1107,7 +1122,7 @@ and gen_try ctx body catch finally =
     | None | Some [] -> "catch (__e) { throw __e; }"
     | Some (arm :: _) ->
       let bind = match arm.ma_pat with
-        | (PatVar id | PatBind (_, id)) -> "const " ^ mangle id.name ^ " = __e; "
+        | (PatVar id | PatBind (_, id)) -> "const " ^ binding_name ctx id.name ^ " = __e; "
         | _ -> ""
       in
       "catch (__e) { " ^ bind ^ "return " ^ gen_expr ctx arm.ma_body ^ "; }"
@@ -1163,7 +1178,7 @@ and gen_match_stmt ctx scrut arms =
     | [] -> "throw new Error(\"non-exhaustive match\");"
     | arm :: rest ->
       let cond = gen_pattern_test sv arm.ma_pat in
-      let binds = gen_pattern_bindings sv arm.ma_pat in
+      let binds = gen_pattern_bindings ctx sv arm.ma_pat in
       let guard = match arm.ma_guard with
         | Some g -> " && (" ^ gen_expr ctx g ^ ")"
         | None -> ""
@@ -1179,7 +1194,7 @@ and gen_try_stmt ctx body catch finally =
     | None | Some [] -> "catch (__e) { throw __e; }"
     | Some (arm :: _) ->
       let bind = match arm.ma_pat with
-        | (PatVar id | PatBind (_, id)) -> "const " ^ mangle id.name ^ " = __e; "
+        | (PatVar id | PatBind (_, id)) -> "const " ^ binding_name ctx id.name ^ " = __e; "
         | _ -> ""
       in
       "catch (__e) { " ^ bind ^ gen_branch ctx arm.ma_body ^ " }"
@@ -1196,27 +1211,19 @@ and gen_stmt ctx (stmt : stmt) : string =
   | StmtLet { sl_pat; sl_value; sl_mut; _ } ->
     let kw = if sl_mut then "let" else "const" in
     let js = kw ^ " " ^ gen_pattern ctx sl_pat ^ " = " ^ gen_expr ctx sl_value ^ ";" in
-    (match Int_div_classifier.pat_var_name sl_pat with
-     | Some n ->
-       Int_div_classifier.track_int_binding ctx.idc n sl_value;
-       Int_div_classifier.track_int_array_binding ctx.idc n sl_value
-     | None -> ());
     js
   | StmtExpr e -> gen_stmt_expr ctx e
+  | StmtAssign (_, AssignDiv, _) ->
+    (* #478: {!Typecheck.elaborate_division} rewrites `x /= y` to `x = x / y`;
+       one that is left was never elaborated. *)
+    failwith "userscript target: a compound division needs a type-checked \
+              program (Typecheck.elaborate_division, #478)"
   | StmtAssign (lhs, op, rhs) ->
-    let div_int = op = AssignDiv
-                  && Int_div_classifier.expr_is_int ctx.idc lhs
-                  && Int_div_classifier.expr_is_int ctx.idc rhs in
-    if div_int then begin
-      let t = gen_expr ctx lhs in
-      t ^ " = Math.trunc(" ^ t ^ " / (" ^ gen_expr ctx rhs ^ "));"
-    end else begin
-      let op_str = match op with
-        | AssignEq -> "=" | AssignAdd -> "+=" | AssignSub -> "-="
-        | AssignMul -> "*=" | AssignDiv -> "/="
-      in
-      gen_expr ctx lhs ^ " " ^ op_str ^ " " ^ gen_expr ctx rhs ^ ";"
-    end
+    let op_str = match op with
+      | AssignEq -> "=" | AssignAdd -> "+=" | AssignSub -> "-="
+      | AssignMul -> "*=" | AssignDiv -> "/="
+    in
+    gen_expr ctx lhs ^ " " ^ op_str ^ " " ^ gen_expr ctx rhs ^ ";"
   | StmtWhile (cond, body) ->
     let cond_js = gen_expr ctx cond in
     let body_js = gen_stmt_seq ctx body in
@@ -1231,8 +1238,8 @@ and gen_stmt ctx (stmt : stmt) : string =
    ============================================================================ *)
 
 let gen_function ctx (fd : fn_decl) : unit =
-  let name = mangle fd.fd_name.name in
-  let params = List.map (fun (p : param) -> mangle p.p_name.name) fd.fd_params in
+  let name = binding_name ctx fd.fd_name.name in
+  let params = List.map (fun (p : param) -> binding_name ctx p.p_name.name) fd.fd_params in
   let is_async = match fd.fd_eff with
     | Some (EffVar id) | Some (EffCon (id, _)) -> id.name = "Async"
     | Some (EffUnion _) | None -> false
@@ -1242,7 +1249,6 @@ let gen_function ctx (fd : fn_decl) : unit =
       (if is_async then "async " else "") name (String.concat ", " params)
   in
   emit_line ctx header;
-  Int_div_classifier.enter_fn_scope ctx.idc fd.fd_params;
   (match fd.fd_body with
    | FnExpr body ->
      emit_line ctx ("  return " ^ gen_expr ctx body ^ ";")
@@ -1259,7 +1265,7 @@ let gen_type_decl ctx (td : type_decl) : unit =
   match td.td_body with
   | TyEnum variants ->
     List.iter (fun (vd : variant_decl) ->
-        let name = mangle vd.vd_name.name in
+        let name = binding_name ctx vd.vd_name.name in
         if List.mem vd.vd_name.name preamble_ctors then
           (* Some/None/Ok/Err come from the runtime prelude. *)
           ()
@@ -1292,7 +1298,7 @@ let gen_top_level ctx (top : top_level) : unit =
   | TopConst { tc_name; tc_mut; tc_value; _ } ->
     emit_line ctx
       (Printf.sprintf "%s %s = %s;"
-         (if tc_mut then "let" else "const") (mangle tc_name.name)
+         (if tc_mut then "let" else "const") (binding_name ctx tc_name.name)
          (gen_expr ctx tc_value))
   | TopExternFn { ef_name; _ } ->
     emit_line ctx (Printf.sprintf "// extern fn %s (lowered at call sites)" ef_name.name)
@@ -1333,24 +1339,8 @@ try {
                    with module provenance). *)
 let generate ?(banner = "") (program : program) (symbols : Symbol.t) : string =
   let program = prune_to_entry program in
-  let ctx = create_ctx symbols in
-  (* Register every Int-returning fn before any body is emitted so a forward
-     or self-recursive call counts as an integer operand (#478). *)
-  List.iter (function
-      | TopFn fd ->
-        (match fd.fd_ret_ty with
-         | Some t when Int_div_classifier.type_head_is_int t ->
-           Int_div_classifier.register_int_fn ctx.idc fd.fd_name.name
-         | _ -> ())
-      | TopImpl ib ->
-        List.iter (function
-            | ImplFn fd ->
-              (match fd.fd_ret_ty with
-               | Some t when Int_div_classifier.type_head_is_int t ->
-                 Int_div_classifier.register_int_fn ctx.idc fd.fd_name.name
-               | _ -> ())
-            | ImplType _ -> ()) ib.ib_items
-      | _ -> ()) program.prog_decls;
+  let ctx = { (create_ctx symbols) with typed_div = program.prog_typed_div;
+              externs = Js_codegen.declared_externs program } in
 
   if banner <> "" then begin
     emit ctx banner;
