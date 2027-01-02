@@ -774,10 +774,9 @@ renames each Nickel keyword, under the reserved `__div_` prefix (appending `_`,
 as it did, made `std` and `std_` one name, so `f(std, std_)` added `std_` to
 itself). An Int division by zero fails on all three, as in the interpreter.
 Not covered: the Julia backend renames no name at all, so a top-level
-function named `Base`, or a Julia keyword used as a name, does not run; Lua's `%` rounds down too (`7 % (0 - 2)` is `-1` there and `1` in
-the interpreter); the Lua backend lowers `+=`, `-=` and `*=` as `=`; its array
-indexing does not add 1 for 1-based tables; and the Nickel backend's fallback
-`(error "...")` is not a Nickel function.
+function named `Base`, or a Julia keyword used as a name, does not run; and the
+Nickel backend's fallback `(error "...")` is not a Nickel function. Three Lua
+holes found here (`%`, compound assignment, indexing) are #943.
 | `fixed`
 | `test/test_int_div_backends.ml` (24 cases; the run cases execute the output
 with Julia, Lua and Nickel and print SKIP when one is not installed. With Julia
@@ -790,6 +789,29 @@ appending `_`, the `std`/`std_` case fails, without Nickel too; with Julia
 writing `Base.div` at the division, the `Base` parameter case and the Julia text
 case fail, without Julia too; with a backend's
 refusal removed, its refusal case passes the unelaborated `/`)
+| #943
+| The Lua backend computed three things differently from the interpreter.
+Lua's `%` rounds down, so `7 % (0 - 2)` was `-1` where the interpreter gives
+`1`; `x += y`, `-=` and `*=` were emitted as `x = y`, dropping the operator
+(`n = 5; n += 3; n -= 1; n *= 2` gave `2`, not `14`); and an array index was
+not shifted for Lua's 1-based tables, so `xs[0]` was `nil` and arithmetic on it
+crashed. Int `%` now lowers to `math.fmod`, which truncates and raises on a zero
+divisor, bound in the prelude as `__div_fmod` under the reserved `__div_` prefix
+so a user `math` cannot replace it. A compound assignment lowers to
+`x = x op y`, binding the impure parts of the place first with the
+`Typecheck.hoist_place` that elaboration uses for `/=`, so they run once. An
+array index `a[i]` lowers to `a[i + 1]`, as tuple indices already did. A Lua
+keyword used as a name was renamed by appending `_`, so `end` and `end_` were
+one name and `f(end, end_)` added `end_` to itself; a keyword is now renamed
+under the `__div_` prefix, as the Nickel backend's are (#941). Not covered: the Lua backend drops `for` loops silently and lowers `return e` as the
+value `e`; an out-of-bounds read gives `nil` where the interpreter errors; and
+the type checker accepts Float `%`, which the interpreter rejects at run time.
+| `fixed`
+| `test/test_lua_arith.ml` (6 cases; the run case executes the output with Lua
+and prints SKIP when it is not installed. With `%` emitted bare, the indices
+not shifted, the operator dropped, or the place not hoisted, the run case and
+at least one text case fail, so each is caught without Lua too; with
+keywords renamed by appending `_`, the keyword case fails, without Lua too)
 
 | #935
 | Two variables that share a name are two variables to the borrow checker. It
