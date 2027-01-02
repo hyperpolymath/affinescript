@@ -1726,23 +1726,85 @@ let rec lowers_to_statements = function
   | ExprMatch _ | ExprIf _ | ExprBlock _ -> true
   | _ -> false
 
+(** The type of each builtin that the type checker binds by name. *)
+let builtin_types : (string, Types.ty) Hashtbl.t Lazy.t = lazy (
+  let tctx = Typecheck.create_context (Symbol.create ()) in
+  Typecheck.register_builtins tctx;
+  let types = Hashtbl.create 128 in
+  Hashtbl.iter (fun name (sc : Types.scheme) ->
+      Hashtbl.replace types name sc.sc_body) tctx.Typecheck.name_types;
+  types)
+
 (** Arity of each builtin, read from its type in the type checker's
     builtin table ([Typecheck.register_builtins]): one source of truth, so
     no arity list is kept here by hand. A builtin used as a value is wrapped
     in an arrow of this many parameters (owner ruling 2026-12-01:
     first-class intrinsics on Bun). *)
 let builtin_arity : (string, int) Hashtbl.t Lazy.t = lazy (
-  let tctx = Typecheck.create_context (Symbol.create ()) in
-  Typecheck.register_builtins tctx;
   let arities = Hashtbl.create 128 in
   let rec arrows = function
     | Types.TArrow (_, _, r, _) -> 1 + arrows r
     | _ -> 0
   in
-  Hashtbl.iter (fun name (sc : Types.scheme) ->
-      Hashtbl.replace arities name (arrows sc.sc_body))
-    tctx.Typecheck.name_types;
+  Hashtbl.iter (fun name ty -> Hashtbl.replace arities name (arrows ty))
+    (Lazy.force builtin_types);
   arities)
+
+(** Does a parameter declared as [declared] certainly not fit a builtin's
+    parameter of type [builtin]? Ownership is ignored. A type variable, or a
+    name that is not a primitive type (it may be an alias), may stand for
+    anything, so it never differs. The declaration is read as it is written:
+    the type checker has accepted it already, in a context (effects, module
+    names) that this backend does not have. *)
+let rec param_differs (declared : type_expr) (builtin : Types.ty) : bool =
+  let primitive n =
+    List.mem n [ "Int"; "Float"; "Bool"; "Char"; "String"; "Unit" ] in
+  match declared, builtin with
+  | (TyOwn d | TyRef (_, d) | TyMut (_, d)), b | d, (TOwn b | TRef b | TMut b) ->
+    param_differs d b
+  | TyTuple [], TCon n -> primitive n && n <> "Unit"
+  | TyCon m, TCon n -> primitive m.name && primitive n && m.name <> n
+  | TyCon m, (TTuple _ | TArrow _ | TApp (TCon "Array", _)) -> primitive m.name
+  | TyApp ({ name = "Array"; _ }, [ TyArg d ]), TApp (TCon "Array", [ b ]) ->
+    param_differs d b
+  | (TyTuple _ | TyArrow _ | TyApp ({ name = "Array"; _ }, _)), TCon n ->
+    primitive n
+  | TyTuple ds, TTuple bs ->
+    List.length ds <> List.length bs || List.exists2 param_differs ds bs
+  | _ -> false
+
+(** #937: the parameters of the builtin that an [extern fn] of this name and these
+    parameters is confused with. This backend lowers a call by its name, so
+    a program's own `extern fn log(message: String)` would run the builtin
+    `log` (the logarithm), whatever its declared type says. A declaration that
+    fits the builtin is how a program reaches it, and gives [None]. The result
+    type is not compared: it does not change which function is meant. *)
+let mistaken_builtin (name : string) (params : param list) : string option =
+  match Hashtbl.find_opt (Lazy.force builtin_types) name with
+  | None -> None
+  | Some ty ->
+    let rec builtin_params = function
+      | Types.TArrow (p, _, r, _) -> p :: builtin_params r
+      | _ -> []
+    in
+    let builtin = builtin_params ty in
+    let declared = List.map (fun (p : param) -> p.p_ty) params in
+    let differs =
+      match declared, builtin with
+      (* A builtin that takes nothing has one parameter in its type. *)
+      | [], [ (Types.TNullary | TCon "Unit") ] -> false
+      | _ ->
+        List.length declared <> List.length builtin
+        || List.exists2 param_differs declared builtin
+    in
+    if differs then
+      let rec spell = function
+        | Types.TCon n -> n
+        | TApp (TCon "Array", [ t ]) -> "[" ^ spell t ^ "]"
+        | _ -> "_"
+      in
+      Some ("(" ^ String.concat ", " (List.map spell builtin) ^ ")")
+    else None
 
 (* A builtin lowering wrapped as a JS arrow of [arity] parameters, or
    [None] when its lowering awaits: an async wrapper would also need every
@@ -2857,6 +2919,27 @@ let generate (host : host_profile) (program : program) (symbols : Symbol.t) : st
      a program binding of a helper's name is refused (#801) whichever helpers
      the body reaches. *)
   claim_runtime ctx runtime;
+  let refuse_mistaken_builtin name params =
+    (* Provided by the builtin table, or by the runtime (`println`). *)
+    if (Hashtbl.mem (builtins_for ctx) name || Hashtbl.mem ctx.top_names name)
+       && not (Hashtbl.mem ctx.local_fns name)
+    then
+      Option.iter (fun takes ->
+          failwith
+            (Printf.sprintf
+               "`extern fn %s` has the name of a builtin but not its \
+                parameters, which are %s. A call would run the \
+                builtin, not the host's `%s` (#937). Declare it under another \
+                name."
+               name takes name))
+        (mistaken_builtin name params)
+  in
+  List.iter (function
+    | TopExternFn { ef_name; ef_params; _ } ->
+      refuse_mistaken_builtin ef_name.name ef_params
+    | TopFn { fd_name; fd_params; fd_body = FnExtern; _ } ->
+      refuse_mistaken_builtin fd_name.name fd_params
+    | _ -> ()) program.prog_decls;
   (* An extern with no intrinsic lowering is called by its emitted name,
      which must then be the host symbol: when [mangle] escapes it (an extern
      `class` is called as `class_`), reserve that name, so a program binding

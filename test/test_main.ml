@@ -42,6 +42,7 @@ let () =
        Test_int_div_backends.tests);
       ("Lua backend arithmetic and indexing", Test_lua_arith.tests);
       ("JS-text backend refuses unprovided builtins (#832)", Test_js_builtin_refusal.tests);
+      ("an extern is not mistaken for a builtin (#937)", Test_extern_builtin_937.tests);
       ("Bun-ESM let rebinding (#827)", Test_let_rebind_bun.tests);
       ("Deno builtins ↔ stdlib decls consistency", Test_deno_builtins_consistency.tests);
       ("Bun integer block scope", Test_int_scope_bun.tests);

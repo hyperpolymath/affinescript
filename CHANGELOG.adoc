@@ -201,6 +201,9 @@ with an inline shortest round-trip printer, and the interpreter now prints
 the same text as Bun's `String(x)`: `3.0` gives "3" (was "3."), and 17
 significant digits are kept where needed (was 12). All three backends agree
 (Closes #643)
+* Bun-ESM: an `extern fn` with the name of a builtin but other parameters, such
+as `extern fn log(message: String)`, is now a compile error. Calls used to run
+the builtin (`Math.log`) without a word (Closes #937)
 * Bun-ESM: every module carried the whole runtime (~300 host helpers),
 including a `document.body.innerHTML` setter that add-on linters flag. Only
 the helpers a module reaches are emitted now, in their original order
