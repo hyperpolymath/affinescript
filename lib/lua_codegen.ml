@@ -30,6 +30,17 @@ let require_typed_div () =
       "a division needs a type-checked program: run \
        Typecheck.elaborate_division on it before code generation (#478)"
 
+(* #478: the program's [prog_typed_div], set by [codegen_lua]. When true every
+   [ExprBinary] `/` is an Int division and every Float one is an
+   [ExprFloatBinary]; otherwise a `/` is refused rather than guessed at. *)
+let typed_div = ref false
+
+let require_typed_div () =
+  if not !typed_div then
+    failwith
+      "a division needs a type-checked program: run \
+       Typecheck.elaborate_division on it before code generation (#478)"
+
 let prelude = {|-- AffineScript Lua runtime (MVP)
 -- Int `/` truncates toward zero; Lua's `//` rounds down (#478). Needs Lua 5.3+
 -- integers, as the bitwise operators do. The name has the reserved prefix
