@@ -29,5 +29,5 @@ permissions:
   pull-requests: write
 jobs:
   hypatia:
-    uses: hyperpolymath/standards/.github/workflows/hypatia-scan-reusable.yml@571cc734cd69fb846032ec77a662aa8ee4fc32cd
+    uses: metadatastician/standards/.github/workflows/hypatia-scan-reusable.yml@de59a42e2b9ab1ea69209663a09117c4f51dfb70
     secrets: inherit

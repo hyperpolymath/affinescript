@@ -2195,12 +2195,13 @@ let rec pure_expr (e : expr) : bool =
 let hoist_counter = ref 0
 
 (** Bind [e] to a fresh name unless it is pure and not [force]d. The name
-    cannot be written in a program: source identifiers do not contain `$`. *)
+    cannot be written in a program: the lexer reserves the `__div_` prefix.
+    It is a legal name in every target language. *)
 let hoist_value ?(force = false) (e : expr) : stmt list * expr =
   if (not force) && pure_expr e then ([], e)
   else begin
     incr hoist_counter;
-    let id = { name = Printf.sprintf "__div$%d" !hoist_counter; span = Span.dummy } in
+    let id = { name = Printf.sprintf "__div_%d" !hoist_counter; span = Span.dummy } in
     ([ StmtLet { sl_mut = false; sl_quantity = None; sl_pat = PatVar id;
                  sl_ty = None; sl_value = e } ],
      ExprVar id)
